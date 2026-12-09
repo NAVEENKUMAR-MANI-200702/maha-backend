@@ -1,6 +1,6 @@
 # maha-backend
 
-Standalone Node.js + TypeScript + Express REST API backed by **AWS DynamoDB** (`ap-south-1`, Single-Table Design) serving both the Mahaasportal mobile app and website.
+Standalone Node.js + TypeScript + Express REST API backed by **AWS DynamoDB** (`ap-south-1`, Single-Table Design) serving both the Mahaas mobile app and website.
 
 ## Setup
 
@@ -31,10 +31,14 @@ Standalone Node.js + TypeScript + Express REST API backed by **AWS DynamoDB** (`
 .\infra\provision-dynamodb.ps1 -TableName maha-productionDb -Region ap-south-1
 ```
 
-Or deploy serverless via AWS SAM (`infra/template.yaml`):
+Or deploy serverless via AWS SAM (`infra/template.yaml`, configured for Free Tier with `PROVISIONED` capacity and `EnablePITR=false`):
 ```bash
 npm run build
-sam deploy --template-file infra/template.yaml --stack-name mahaas-staging --region ap-south-1 --resolve-s3 --capabilities CAPABILITY_IAM --parameter-overrides EnvironmentName=staging TableName=maha-stagingDb
+# Staging (1 RCU/WCU × 4 = 4 RCU/WCU)
+sam deploy --template-file infra/template.yaml --stack-name mahaas-staging --region ap-south-1 --resolve-s3 --capabilities CAPABILITY_IAM --parameter-overrides EnvironmentName=staging TableName=maha-stagingDb ReadCapacityUnits=1 WriteCapacityUnits=1
+
+# Production (5 RCU/WCU × 4 = 20 RCU/WCU; combined total 24/25 Free Tier)
+sam deploy --template-file infra/template.yaml --stack-name mahaas-production --region ap-south-1 --resolve-s3 --capabilities CAPABILITY_IAM --parameter-overrides EnvironmentName=production TableName=maha-productionDb ReadCapacityUnits=5 WriteCapacityUnits=5
 ```
 
 ## Firestore → DynamoDB Migration

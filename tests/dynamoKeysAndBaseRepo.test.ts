@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { docClient } from "../src/config/dynamodb";
+import { docClient, TABLE_NAME } from "../src/config/dynamodb";
 import {
   orderKeys,
   scheduleKeys,
@@ -68,7 +68,7 @@ describe("batchWriteAll", () => {
       .spyOn(docClient, "send")
       .mockResolvedValueOnce({
         UnprocessedItems: {
-          MahaasPortal: [requests[0]],
+          [TABLE_NAME]: [requests[0]],
         },
       } as never)
       .mockResolvedValue({
@@ -82,6 +82,6 @@ describe("batchWriteAll", () => {
     const firstCallInput = sendSpy.mock.calls[0][0].input as {
       RequestItems: Record<string, BatchWriteRequest[]>;
     };
-    expect(firstCallInput.RequestItems.MahaasPortal).toHaveLength(25);
+    expect(firstCallInput.RequestItems[TABLE_NAME]).toHaveLength(25);
   });
 });

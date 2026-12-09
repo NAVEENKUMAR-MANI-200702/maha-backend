@@ -1,5 +1,5 @@
 param(
-    [string]$TableName = "MahaasPortal",
+    [string]$TableName = "maha-stagingDb",
     [string]$Region = "ap-south-1",
     [string]$EndpointUrl = ""
 )

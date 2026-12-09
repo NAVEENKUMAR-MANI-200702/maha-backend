@@ -5,10 +5,10 @@ dotenv.config();
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
-  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  NODE_ENV: z.enum(["development", "staging", "test", "production"]).default("development"),
   CORS_ORIGIN: z.string().default("*"),
   AWS_REGION: z.string().min(1).default("ap-south-1"),
-  DYNAMODB_TABLE_NAME: z.string().min(1).default("MahaasPortal"),
+  DYNAMODB_TABLE_NAME: z.string().min(1).default("maha-stagingDb"),
   DYNAMODB_ENDPOINT: z.string().optional(),
   FIREBASE_PROJECT_ID: z.string().optional(),
   FIREBASE_CLIENT_EMAIL: z.string().optional(),

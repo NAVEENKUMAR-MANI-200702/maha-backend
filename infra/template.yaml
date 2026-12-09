@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Mahaasportal DynamoDB Single-Table & Serverless Express API (ap-south-1)
+Description: Mahaas DynamoDB Single-Table & Serverless Express API (ap-south-1)
 
 Parameters:
   EnvironmentName:
@@ -9,7 +9,19 @@ Parameters:
     AllowedValues: [development, staging, production]
   TableName:
     Type: String
-    Default: MahaasPortal
+    Default: maha-productionDb
+  ReadCapacityUnits:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  WriteCapacityUnits:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  EnablePITR:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
   FirebaseProjectId:
     Type: String
     Default: ""
@@ -24,6 +36,10 @@ Parameters:
     Type: String
     Default: "*"
 
+Conditions:
+  UsePITR: !Equals [!Ref EnablePITR, "true"]
+  IsProduction: !Equals [!Ref EnvironmentName, "production"]
+
 Globals:
   Function:
     Timeout: 29
@@ -33,13 +49,17 @@ Globals:
       - arm64
 
 Resources:
-  MahaasPortalTable:
+  MahaasTable:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: !Ref TableName
-      BillingMode: PAY_PER_REQUEST
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref ReadCapacityUnits
+        WriteCapacityUnits: !Ref WriteCapacityUnits
+      DeletionProtectionEnabled: !If [IsProduction, true, false]
       PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
+        PointInTimeRecoveryEnabled: !If [UsePITR, true, false]
       AttributeDefinitions:
         - AttributeName: PK
           AttributeType: S
@@ -71,6 +91,9 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: !Ref ReadCapacityUnits
+            WriteCapacityUnits: !Ref WriteCapacityUnits
         - IndexName: GSI2
           KeySchema:
             - AttributeName: GSI2PK
@@ -79,6 +102,9 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: !Ref ReadCapacityUnits
+            WriteCapacityUnits: !Ref WriteCapacityUnits
         - IndexName: GSI3
           KeySchema:
             - AttributeName: GSI3PK
@@ -87,6 +113,9 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: !Ref ReadCapacityUnits
+            WriteCapacityUnits: !Ref WriteCapacityUnits
 
   MahaasHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -106,16 +135,24 @@ Resources:
           - DELETE
           - OPTIONS
 
+  MahaasApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: 14
+
   MahaasApiFunction:
     Type: AWS::Serverless::Function
+    DependsOn: MahaasApiLogGroup
     Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
       CodeUri: ../
       Handler: dist/src/lambda.handler
-      Description: Mahaasportal Node.js Express API backed by DynamoDB
+      Description: Mahaas Node.js Express API backed by DynamoDB
       Environment:
         Variables:
           NODE_ENV: !Ref EnvironmentName
-          DYNAMODB_TABLE_NAME: !Ref MahaasPortalTable
+          DYNAMODB_TABLE_NAME: !Ref MahaasTable
           CORS_ORIGIN: !Ref CorsOrigin
           FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
           FIREBASE_CLIENT_EMAIL: !Ref FirebaseClientEmail
@@ -123,7 +160,7 @@ Resources:
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref MahaasPortalTable
+            TableName: !Ref MahaasTable
       Events:
         ProxyRoot:
           Type: HttpApi
@@ -144,7 +181,7 @@ Outputs:
     Value: !Sub "https://${MahaasHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   DynamoDBTableName:
     Description: Provisioned DynamoDB table name
-    Value: !Ref MahaasPortalTable
+    Value: !Ref MahaasTable
   DynamoDBTableArn:
     Description: Provisioned DynamoDB table ARN
-    Value: !GetAtt MahaasPortalTable.Arn
+    Value: !GetAtt MahaasTable.Arn

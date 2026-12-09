@@ -1,0 +1,17 @@
+.git/
+.gitignore
+.env
+.env.*
+firebase-service-account.json
+*.pem
+*.key
+infra/
+tests/
+scripts/
+src/
+coverage/
+README.md
+Dockerfile
+tsconfig.json
+*.ts
+!dist/**
