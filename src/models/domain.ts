@@ -1,0 +1,192 @@
+export type UserRole = "user" | "admin" | "delivery-agent";
+export type AddressType = "Home" | "Work" | "Other";
+export type AddressApprovalStatus = "pending" | "approved" | "declined";
+export type RoutineType = "morning" | "evening" | "both";
+export type DeliverySlot = "morning" | "evening";
+export type RecurrenceType = "none" | "custom" | `${number}days`;
+export type OrderStatus = "pending" | "in-progress" | "delivered" | "cancelled";
+export type PaymentType = "card" | "upi" | "cod";
+export type SlotDeliveryStatus = "pending" | "not_activated" | "delivered" | "skipped";
+export type DeliveryOutcome = SlotDeliveryStatus;
+
+export interface DistancePricingRow {
+  minKm: number | null;
+  maxKm: number | null;
+  price: number;
+}
+
+export interface QuantityPricing {
+  maxDistanceKm?: number | null;
+  distancePricing: DistancePricingRow[];
+}
+
+export interface Product {
+  id: string;
+  name: string;
+  mainImage: string;
+  quantities: Record<string, QuantityPricing>;
+  additionalImages?: string[];
+  price: number;
+  originalPrice: number;
+  discount?: string;
+  description: string;
+  highlightText?: string;
+  isRecurringOrder: boolean;
+  isOutOfStock?: boolean;
+  createdAt: string;
+  updatedAt?: string | null;
+  deletedAt?: string | null;
+}
+
+export interface Address {
+  id: string;
+  customName: string;
+  contactName: string;
+  phoneNumber: string;
+  houseNumber: string;
+  locality: string;
+  landmark?: string;
+  city: string;
+  country: string;
+  state: string;
+  postalCode: string;
+  latitude?: string;
+  longitude?: string;
+  addressType: AddressType;
+  isDefault?: boolean;
+  isApproved?: AddressApprovalStatus;
+  createdAt?: string;
+  updatedAt?: string | null;
+}
+
+export interface User {
+  id: string;
+  uid: string;
+  name: string;
+  email: string;
+  notificationToken: string;
+  role: UserRole;
+  phoneNumber: string;
+  photoURL: string;
+  isBlocked: boolean;
+  notificationsEnabled?: boolean;
+  Version?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  addresses?: Address[];
+}
+
+export interface Payment {
+  id: string;
+  userId: string;
+  amount: number;
+  method: PaymentType;
+  paidAt: string | null;
+  success: boolean;
+  createdAt?: string;
+}
+
+export interface OrderPricingSnapshot {
+  distanceKm: number | null;
+  quantityPrices: Record<string, number>;
+}
+
+export interface OrderItem {
+  productId: string;
+  quantityKey?: string;
+  productName?: string;
+  quantity: number | string;
+  price: number;
+  totalPrice: number;
+  durationDays?: number;
+}
+
+export interface DeliveryStatusValue {
+  status: SlotDeliveryStatus;
+  quantity?: number;
+  quantityChange?: {
+    from: number;
+    to: number;
+    fromQuantityKey?: string;
+    toQuantityKey?: string;
+    fromUnitPrice?: number;
+    toUnitPrice?: number;
+    changedAt?: string;
+    changedBy: string;
+  };
+  quantityKey?: string;
+  unitPrice?: number;
+  deliveredBy: string | null;
+  deliveredAt: string | null;
+  note: string | null;
+}
+
+export interface Order {
+  id: string;
+  userId: string;
+  orderItems: OrderItem[];
+  totalPrice: number;
+  deliveredQuantity?: number;
+  deliveredPrice?: number;
+  durationDays?: number;
+  orderDate: string;
+  completedAt?: string | null;
+  cancelledAt?: string | null;
+  updatedAt?: string | null;
+  cancellationReason?: string | null;
+  cancelledBy?: string | null;
+  cancelledDates?: Record<string, { morning?: boolean; evening?: boolean }>;
+  deliveredDates?: Record<string, { morning?: boolean; evening?: boolean }>;
+  deliveryDates?: Record<string, { morning?: number; evening?: number }>;
+  deliveryStatus?: Record<
+    string,
+    {
+      morning?: DeliveryStatusValue;
+      evening?: DeliveryStatusValue;
+    }
+  >;
+  requestedStartDate?: number | null;
+  activationDate: number | null;
+  endDate?: number | null;
+  status: OrderStatus;
+  isRecurring: boolean;
+  recurrenceType: RecurrenceType;
+  quantity?: string;
+  routineType?: RoutineType;
+  assignedTo: string | null;
+  deliveredBy: string | null;
+  address: Address;
+  paymentId: string;
+  paymentDetails?: Omit<Payment, "paidAt"> & { paidAt?: string | null };
+  pricingSnapshot?: OrderPricingSnapshot;
+}
+
+export interface DeliveryScheduleEntry {
+  orderId: string;
+  userId: string;
+  date: string;
+  slot: DeliverySlot;
+  slotStatus: SlotDeliveryStatus;
+  quantity: number;
+  addressIsApproved: AddressApprovalStatus;
+  orderStatus: OrderStatus;
+  updatedAt: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  userId: string;
+  title: string;
+  body: string;
+  type: string;
+  orderId?: string;
+  addressId?: string;
+  orderIds?: string[];
+  read: boolean;
+  createdAt: string;
+}
+
+export interface HubLocation {
+  latitude: number;
+  longitude: number;
+}

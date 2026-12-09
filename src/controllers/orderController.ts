@@ -1,0 +1,146 @@
+import { NextFunction, Request, Response } from "express";
+import { orderService } from "../services/orderService";
+
+export const orderController = {
+  async listMyOrders(req: Request, res: Response, next: NextFunction) {
+    try {
+      const limit = Number(req.query.limit ?? 20);
+      const cursor = typeof req.query.cursor === "string" ? req.query.cursor : null;
+      const result = await orderService.listMyOrders(req.auth!.uid, limit, cursor);
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async listOrdersByUser(req: Request, res: Response, next: NextFunction) {
+    try {
+      const orders = await orderService.listAllOrdersForUser(String(req.params.userId));
+      res.json({ data: orders });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async listAll(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const orders = await orderService.listAllOrders();
+      res.json({ data: orders });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async listPendingApprovals(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const orders = await orderService.listPendingApprovals();
+      res.json({ data: orders });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async getById(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.getOrderById(
+        String(req.params.orderId),
+        req.auth!.uid,
+        req.auth!.user!.role,
+      );
+      res.json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async placeOneTime(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.placeOneTimeOrder(req.auth!.uid, req.body);
+      res.status(201).json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async placeRecurring(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.placeRecurringOrder(req.auth!.uid, req.body);
+      res.status(201).json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async markAsDelivered(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await orderService.markAsDelivered({
+        orderId: String(req.params.orderId),
+        delivererId: req.body.delivererId ?? req.auth!.uid,
+        routineType: req.body.routineType,
+        dateString: req.body.dateString,
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async skipSlot(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await orderService.skipDeliverySlot({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+        routineType: req.body.routineType,
+        selectedDate: req.body.selectedDate,
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async restoreSlot(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await orderService.restoreDeliverySlot({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+        routineType: req.body.routineType,
+        selectedDate: req.body.selectedDate,
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async updateQuantity(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.updateOrderQuantity({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+        selectedSlotModify: req.body.selectedSlotModify,
+        selectedDateModify: req.body.selectedDateModify,
+        newQuantity: req.body.newQuantity,
+      });
+      res.json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async cancelCompletely(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.cancelOrderCompletely({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+      });
+      res.json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+};

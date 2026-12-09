@@ -1,0 +1,341 @@
+import dayjs from "dayjs";
+import { DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
+
+export const ADDRESS_DECLINED_MESSAGE =
+  "Sorry, delivery is not available to this address. Please contact 9600900258.";
+
+export function parseQuantityToMl(
+  quantity: string | number | null | undefined,
+): number {
+  if (quantity === null || quantity === undefined) return 0;
+  if (typeof quantity === "number") return quantity;
+
+  const normalized = quantity.toString().trim().toLowerCase();
+  if (!normalized) return 0;
+
+  const kgMatch = normalized.match(
+    /^(\d+(?:\.\d+)?)\s*(kg|kilogram|kilograms)$/,
+  );
+  if (kgMatch) return Math.round(Number(kgMatch[1]) * 1000);
+
+  const gMatch = normalized.match(/^(\d+(?:\.\d+)?)\s*(g|gram|grams|gm|gms)$/);
+  if (gMatch) return Number(gMatch[1]);
+
+  const mlMatch = normalized.match(
+    /^(\d+(?:\.\d+)?)\s*(ml|millilitre|milliliter|millilitres|milliliters)$/,
+  );
+  if (mlMatch) return Number(mlMatch[1]);
+
+  const litreMatch = normalized.match(/^(\d+(?:\.\d+)?)\s*(l|litre|liter)$/);
+  if (litreMatch) return Math.round(Number(litreMatch[1]) * 1000);
+
+  const bareNumberMatch = normalized.match(/^(\d+(?:\.\d+)?)$/);
+  if (bareNumberMatch) return Number(bareNumberMatch[1]);
+
+  const numberInTextMatch = normalized.match(/(\d+(?:\.\d+)?)/);
+  if (numberInTextMatch) {
+    const value = Number(numberInTextMatch[1]);
+    if (normalized.includes("kg") || normalized.includes("l")) {
+      return Math.round(value * 1000);
+    }
+    return value;
+  }
+
+  return 0;
+}
+
+export function calculateDistanceKm(
+  latitude1: number,
+  longitude1: number,
+  latitude2: number,
+  longitude2: number,
+): number {
+  const toRadians = (value: number) => (value * Math.PI) / 180;
+  const earthRadiusKm = 6371;
+  const latitudeDelta = toRadians(latitude2 - latitude1);
+  const longitudeDelta = toRadians(longitude2 - longitude1);
+  const value =
+    Math.sin(latitudeDelta / 2) ** 2 +
+    Math.cos(toRadians(latitude1)) *
+      Math.cos(toRadians(latitude2)) *
+      Math.sin(longitudeDelta / 2) ** 2;
+  return earthRadiusKm * 2 * Math.atan2(Math.sqrt(value), Math.sqrt(1 - value));
+}
+
+export function resolveDistancePrice(
+  quantityPricing: QuantityPricing | undefined,
+  distanceKm: number | null,
+) {
+  const rows = quantityPricing?.distancePricing ?? [];
+  const fallback = rows[rows.length - 1] ?? null;
+  const normalizedDistance = distanceKm ?? 0;
+  const match = rows.find((row) => {
+    const minimum = Number(row.minKm ?? 0);
+    const maximum = row.maxKm == null ? Infinity : Number(row.maxKm);
+    return normalizedDistance >= minimum && normalizedDistance <= maximum;
+  });
+  const row = match ?? fallback;
+  const exceedsMaximum =
+    distanceKm !== null &&
+    quantityPricing?.maxDistanceKm != null &&
+    distanceKm > Number(quantityPricing.maxDistanceKm);
+
+  return {
+    price: Number(row?.price ?? 0),
+    isAvailable:
+      rows.length > 0 &&
+      !exceedsMaximum &&
+      (distanceKm === null || Boolean(match)),
+    matchedRange: match
+      ? { minKm: match.minKm, maxKm: match.maxKm }
+      : null,
+  };
+}
+
+export function resolveProductQuantityPrice(
+  product: Product,
+  quantityKey: string,
+  distanceKm: number | null,
+) {
+  const pricing = product.quantities?.[quantityKey];
+  if (!pricing) return { price: null, isAvailable: false };
+  const resolved = resolveDistancePrice(pricing, distanceKm);
+  return {
+    price: resolved.isAvailable ? resolved.price : null,
+    isAvailable: resolved.isAvailable,
+    matchedRange: resolved.matchedRange,
+  };
+}
+
+export function buildQuantityPriceSnapshot(
+  product: Product,
+  distanceKm: number | null,
+): Record<string, number> {
+  return Object.fromEntries(
+    Object.keys(product.quantities ?? {}).flatMap((quantityKey) => {
+      const resolved = resolveProductQuantityPrice(product, quantityKey, distanceKm);
+      return resolved.price === null ? [] : [[quantityKey, resolved.price]];
+    }),
+  );
+}
+
+export function generateAvailableDates(
+  startDate: number | Date | string,
+  orderDays: number,
+) {
+  const orderDay = dayjs(startDate).startOf("day");
+  const today = dayjs();
+  const dates: { label: string; value: string }[] = [];
+
+  for (let i = 0; i < orderDays; i++) {
+    const deliveryDay = orderDay.add(i, "day");
+    if (deliveryDay.isBefore(today, "day")) {
+      continue;
+    }
+    dates.push({
+      label: deliveryDay.format("ddd, DD MMM"),
+      value: deliveryDay.format("YYYY-MM-DD"),
+    });
+  }
+
+  return dates;
+}
+
+type DeliveryStatusMap = NonNullable<Order["deliveryStatus"]>;
+
+export function calculateDeliveredMetrics(
+  order: Order,
+  deliveryStatus: DeliveryStatusMap,
+) {
+  const item = order.orderItems?.[0];
+  if (!item) return { quantity: 0, price: 0 };
+
+  const packageQuantity = parseQuantityToMl(item.quantity);
+  return Object.entries(deliveryStatus).reduce(
+    (total, [date, status]) => {
+      const scheduled = order.deliveryDates?.[date];
+      if (!scheduled) return total;
+
+      const deliveredSlot = (slot: "morning" | "evening") => {
+        if (status[slot]?.status !== "delivered") {
+          return { quantity: 0, price: 0 };
+        }
+        const quantity = scheduled[slot] ?? 0;
+        if (quantity <= 0) return { quantity: 0, price: 0 };
+        const unitPrice = Number(status[slot]?.unitPrice);
+        const quantityKey =
+          status[slot]?.quantityKey ?? item.quantityKey ?? String(item.quantity);
+        const snapshotPrice = order.pricingSnapshot?.quantityPrices?.[quantityKey];
+        const price =
+          Number.isFinite(unitPrice) && unitPrice >= 0
+            ? unitPrice
+            : snapshotPrice !== undefined &&
+                Number.isFinite(Number(snapshotPrice))
+              ? Number(snapshotPrice)
+              : packageQuantity > 0
+                ? (quantity / packageQuantity) * Number(item.price ?? 0)
+                : 0;
+        return { quantity, price };
+      };
+
+      const morning = deliveredSlot("morning");
+      const evening = deliveredSlot("evening");
+      return {
+        quantity: total.quantity + morning.quantity + evening.quantity,
+        price: total.price + morning.price + evening.price,
+      };
+    },
+    { quantity: 0, price: 0 },
+  );
+}
+
+export function calculateScheduledItemsTotal(order: Order): number | null {
+  const item = order.orderItems?.[0];
+  const packageQuantity = parseQuantityToMl(item?.quantity);
+  const unitPrice = Number(item?.price);
+  const scheduledDates = Object.entries(order.deliveryDates ?? {});
+
+  if (
+    !item ||
+    packageQuantity <= 0 ||
+    !Number.isFinite(unitPrice) ||
+    scheduledDates.length === 0
+  ) {
+    return null;
+  }
+
+  const scheduledSlotPrices = scheduledDates.reduce((total, [date, slots]) => {
+    const priceForSlot = (slot: "morning" | "evening") => {
+      if (order.cancelledDates?.[date]?.[slot]) return 0;
+      const quantity = slots[slot] ?? 0;
+      if (quantity <= 0) return 0;
+      const deliveryStatus = order.deliveryStatus?.[date]?.[slot];
+      const savedUnitPrice = Number(deliveryStatus?.unitPrice);
+      if (Number.isFinite(savedUnitPrice) && savedUnitPrice >= 0) {
+        return savedUnitPrice;
+      }
+      const quantityKey =
+        deliveryStatus?.quantityKey ??
+        item.quantityKey ??
+        String(item.quantity);
+      const snapshotPrice = order.pricingSnapshot?.quantityPrices?.[quantityKey];
+      if (Number.isFinite(Number(snapshotPrice)) && snapshotPrice != null) {
+        return Number(snapshotPrice);
+      }
+      return packageQuantity > 0 ? (quantity / packageQuantity) * unitPrice : 0;
+    };
+    return total + priceForSlot("morning") + priceForSlot("evening");
+  }, 0);
+
+  return Math.round(scheduledSlotPrices * 100) / 100;
+}
+
+export function isDeliveryPlanComplete(
+  order: Order,
+  deliveryStatus: DeliveryStatusMap,
+): boolean {
+  const scheduledSlots = Object.entries(order.deliveryDates ?? {}).flatMap(
+    ([date, slots]) =>
+      (["morning", "evening"] as const).flatMap((slot) =>
+        Number(slots[slot] ?? 0) > 0 ? [{ date, slot }] : [],
+      ),
+  );
+
+  if (scheduledSlots.length === 0) {
+    const expectedSlots =
+      order.routineType === "both"
+        ? (["morning", "evening"] as const)
+        : order.routineType
+          ? ([order.routineType] as const)
+          : (["morning", "evening"] as const);
+    const completedDays = new Set<string>();
+    const days = new Set([
+      ...Object.keys(deliveryStatus),
+      ...Object.keys(order.cancelledDates ?? {}),
+    ]);
+    for (const date of days) {
+      const dayComplete = expectedSlots.every(
+        (slot) =>
+          deliveryStatus[date]?.[slot]?.status === "delivered" ||
+          deliveryStatus[date]?.[slot]?.status === "skipped" ||
+          order.cancelledDates?.[date]?.[slot] === true,
+      );
+      if (dayComplete) completedDays.add(date);
+    }
+    return Boolean(
+      order.durationDays && completedDays.size >= order.durationDays,
+    );
+  }
+
+  return scheduledSlots.every(({ date, slot }) => {
+    const status = deliveryStatus[date]?.[slot]?.status;
+    return (
+      status === "delivered" ||
+      status === "skipped" ||
+      order.cancelledDates?.[date]?.[slot] === true
+    );
+  });
+}
+
+export function reconcileDeliverySchedule(
+  order: Order,
+  activationDate: number,
+): NonNullable<Order["deliveryStatus"]> {
+  const activationDay = dayjs(activationDate).startOf("day");
+  const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
+
+  Object.entries(order.deliveryDates ?? {}).forEach(([dateKey, slots]) => {
+    const existingStatus = order.deliveryStatus?.[dateKey] ?? {};
+    const dateIsActive = !dayjs(dateKey).startOf("day").isBefore(activationDay);
+    const statusEntry: NonNullable<Order["deliveryStatus"]>[string] = {};
+
+    (Object.keys(slots) as Array<"morning" | "evening">).forEach((slot) => {
+      const previous = existingStatus[slot];
+      const status = previous?.status;
+      statusEntry[slot] = {
+        ...(previous ?? {
+          deliveredBy: "N/A",
+          deliveredAt: null,
+          note: "N/A",
+        }),
+        status:
+          status === "skipped" || status === "delivered"
+            ? status
+            : dateIsActive
+              ? "pending"
+              : "not_activated",
+      };
+    });
+
+    deliveryStatus[dateKey] = statusEntry;
+  });
+
+  return deliveryStatus;
+}
+
+export function paymentConfirmationBody(
+  orderItems: Array<{ productName?: string }>,
+): string {
+  const productNames = [
+    ...new Set(orderItems.map((item) => item.productName).filter(Boolean)),
+  ].join(", ");
+  return productNames
+    ? `Your payment for ${productNames} has been confirmed. Thank you for choosing Mahaas!`
+    : "Your payment has been confirmed. Thank you for choosing Mahaas!";
+}
+
+export function buildDefaultSlotStatus(
+  quantity: number,
+  quantityKey: string | undefined,
+  unitPrice: number,
+): DeliveryStatusValue {
+  return {
+    status: "pending",
+    quantity,
+    ...(quantityKey ? { quantityKey } : {}),
+    unitPrice,
+    deliveredBy: "N/A",
+    deliveredAt: null,
+    note: "N/A",
+  };
+}

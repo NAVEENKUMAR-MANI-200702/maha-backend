@@ -1,0 +1,178 @@
+import { Router } from "express";
+import { z } from "zod";
+import { orderController } from "../controllers/orderController";
+import { authenticate } from "../middleware/auth";
+import {
+  requireNotBlocked,
+  requireRole,
+  requireSelfOrAdmin,
+  requireUserProfile,
+} from "../middleware/requireRole";
+import { validate } from "../middleware/validate";
+
+const router = Router();
+
+const orderItemSchema = z.object({
+  productId: z.string().min(1),
+  quantityKey: z.string().optional(),
+  productName: z.string().optional(),
+  quantity: z.union([z.number(), z.string()]),
+  price: z.number(),
+  totalPrice: z.number(),
+  durationDays: z.number().optional(),
+});
+
+const addressSnapshotSchema = z.object({
+  id: z.string().min(1),
+  customName: z.string(),
+  contactName: z.string(),
+  phoneNumber: z.string(),
+  houseNumber: z.string(),
+  locality: z.string(),
+  landmark: z.string().optional(),
+  city: z.string(),
+  country: z.string(),
+  state: z.string(),
+  postalCode: z.string(),
+  latitude: z.string().optional(),
+  longitude: z.string().optional(),
+  addressType: z.enum(["Home", "Work", "Other"]),
+  isDefault: z.boolean().optional(),
+  isApproved: z.enum(["pending", "approved", "declined"]).optional(),
+  updatedAt: z.string().nullable().optional(),
+});
+
+const paymentDetailsSchema = z.object({
+  userId: z.string().optional(),
+  amount: z.number(),
+  method: z.enum(["card", "upi", "cod"]),
+  success: z.boolean().default(false),
+});
+
+router.get("/my", authenticate, requireUserProfile, orderController.listMyOrders);
+router.get(
+  "/pending-approvals",
+  authenticate,
+  requireRole("admin"),
+  orderController.listPendingApprovals,
+);
+router.get(
+  "/user/:userId",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  orderController.listOrdersByUser,
+);
+router.get("/", authenticate, requireRole("admin"), orderController.listAll);
+router.get("/:orderId", authenticate, requireUserProfile, orderController.getById);
+
+router.post(
+  "/one-time",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      orderItems: z.array(orderItemSchema).min(1),
+      totalPrice: z.number().nonnegative(),
+      activationDate: z.number().nullable(),
+      address: addressSnapshotSchema,
+      paymentDetails: paymentDetailsSchema,
+    }),
+  }),
+  orderController.placeOneTime,
+);
+
+router.post(
+  "/recurring",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      orderItems: z.array(orderItemSchema).min(1),
+      totalPrice: z.number().nonnegative(),
+      recurrenceType: z.string(),
+      quantity: z.string().optional(),
+      routineType: z.enum(["morning", "evening", "both"]),
+      activationDate: z.number().nullable(),
+      endDate: z.number().nullable().optional(),
+      durationDays: z.number().int().positive(),
+      address: addressSnapshotSchema,
+      paymentDetails: paymentDetailsSchema,
+      pricingSnapshot: z
+        .object({
+          distanceKm: z.number().nullable(),
+          quantityPrices: z.record(z.string(), z.number()),
+        })
+        .optional(),
+    }),
+  }),
+  orderController.placeRecurring,
+);
+
+router.post(
+  "/:orderId/deliver",
+  authenticate,
+  requireRole("admin", "delivery-agent"),
+  validate({
+    body: z.object({
+      delivererId: z.string().optional(),
+      routineType: z.enum(["morning", "evening", "both"]),
+      dateString: z.string().min(1),
+    }),
+  }),
+  orderController.markAsDelivered,
+);
+
+router.post(
+  "/:orderId/skip",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      routineType: z.enum(["morning", "evening", "both"]),
+      selectedDate: z.string().min(1),
+    }),
+  }),
+  orderController.skipSlot,
+);
+
+router.post(
+  "/:orderId/restore",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      routineType: z.enum(["morning", "evening", "both"]),
+      selectedDate: z.string().min(1),
+    }),
+  }),
+  orderController.restoreSlot,
+);
+
+router.patch(
+  "/:orderId/quantity",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      selectedSlotModify: z.enum(["morning", "evening", "both"]),
+      selectedDateModify: z.string().min(1),
+      newQuantity: z.union([z.number(), z.string()]),
+    }),
+  }),
+  orderController.updateQuantity,
+);
+
+router.post(
+  "/:orderId/cancel",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  orderController.cancelCompletely,
+);
+
+export default router;

@@ -1,0 +1,283 @@
+import { randomUUID } from "node:crypto";
+import dayjs from "dayjs";
+import { TABLE_NAME } from "../config/dynamodb";
+import { AppError } from "../middleware/errorHandler";
+import { Address, AddressApprovalStatus, Order } from "../models/domain";
+import { addressKeys, orderKeys } from "../models/dynamoKeys";
+import { transactWrite } from "../repositories/baseRepository";
+import { deliveryRepository } from "../repositories/deliveryRepository";
+import { orderRepository } from "../repositories/orderRepository";
+import { userRepository } from "../repositories/userRepository";
+import {
+  ADDRESS_DECLINED_MESSAGE,
+  reconcileDeliverySchedule,
+} from "../utils/pricing";
+import { notificationService } from "./notificationService";
+
+export const addressService = {
+  async addAddress(
+    uid: string,
+    addressInput: Omit<Address, "id" | "isApproved" | "createdAt" | "updatedAt">,
+    setAsDefault = false,
+  ) {
+    const existingAddresses = await userRepository.getAddresses(uid);
+    const shouldBeDefault = setAsDefault || existingAddresses.length === 0;
+    const now = new Date().toISOString();
+
+    const newAddress: Address = {
+      ...addressInput,
+      id: randomUUID(),
+      isDefault: shouldBeDefault,
+      isApproved: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (addressInput.phoneNumber) {
+      await userRepository.updateUserFields(uid, {
+        phoneNumber: addressInput.phoneNumber,
+      });
+    }
+
+    await userRepository.saveAddress(
+      uid,
+      newAddress,
+      shouldBeDefault ? existingAddresses : [],
+    );
+
+    return userRepository.getUserWithAddresses(uid);
+  },
+
+  async editAddress(
+    uid: string,
+    addressId: string,
+    updates: Partial<Address>,
+    setAsDefault = false,
+  ) {
+    const existing = await userRepository.getAddressById(uid, addressId);
+    if (!existing) {
+      throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
+    }
+
+    const allAddresses = await userRepository.getAddresses(uid);
+    const updatedAddress: Address = {
+      ...existing,
+      ...updates,
+      id: addressId,
+      // Any user edit requires admin re-review
+      isApproved: "pending",
+      isDefault: setAsDefault ? true : (updates.isDefault ?? existing.isDefault),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await userRepository.saveAddress(
+      uid,
+      updatedAddress,
+      setAsDefault ? allAddresses : [],
+    );
+
+    return userRepository.getUserWithAddresses(uid);
+  },
+
+  async deleteAddress(uid: string, addressId: string) {
+    const addresses = await userRepository.getAddresses(uid);
+    const target = addresses.find((a) => a.id === addressId);
+    if (!target) {
+      throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
+    }
+
+    const remaining = addresses.filter((a) => a.id !== addressId);
+    const usable = remaining.filter((a) => a.isApproved !== "declined");
+    const existingDefault = usable.find((a) => a.isDefault === true);
+    const nextDefaultId = existingDefault?.id ?? usable[0]?.id ?? null;
+
+    await userRepository.deleteAddress(uid, addressId, nextDefaultId, remaining);
+    return userRepository.getUserWithAddresses(uid);
+  },
+
+  async setDefaultAddress(uid: string, addressId: string) {
+    const addresses = await userRepository.getAddresses(uid);
+    const target = addresses.find((a) => a.id === addressId);
+    if (!target) {
+      throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
+    }
+
+    await userRepository.setDefaultAddress(uid, addressId, addresses);
+    return userRepository.getUserWithAddresses(uid);
+  },
+
+  async reviewAddressApproval(params: {
+    userId: string;
+    addressId: string;
+    isApproved: AddressApprovalStatus;
+    orderIds: string[];
+  }) {
+    const { userId, addressId, isApproved, orderIds } = params;
+    const isAddressApproved = isApproved === "approved";
+    const isAddressDeclined = isApproved === "declined";
+    const reviewedAt = new Date().toISOString();
+
+    const address = await userRepository.getAddressById(userId, addressId);
+    if (!address) {
+      throw new AppError("The address request no longer exists.", 404, "ADDRESS_NOT_FOUND");
+    }
+
+    if ((address.isApproved ?? "pending") !== "pending") {
+      throw new AppError(
+        "This address request was already reviewed. Refresh the list and try again.",
+        409,
+        "ALREADY_REVIEWED",
+      );
+    }
+
+    const uniqueOrderIds = [...new Set(orderIds)];
+    if (uniqueOrderIds.length > 95) {
+      throw new AppError(
+        "This address has too many pending orders to review in one transaction.",
+        400,
+        "TOO_MANY_ORDERS",
+      );
+    }
+
+    const fetchedOrders = await orderRepository.getByIds(uniqueOrderIds);
+    const eligibleOrders = fetchedOrders.filter(
+      (order) =>
+        order.userId === userId &&
+        order.address?.id === addressId &&
+        (order.address?.isApproved ?? "pending") === "pending" &&
+        order.status === "pending",
+    );
+
+    const approvalDate = dayjs().startOf("day");
+    const activationDates: number[] = [];
+    const processedOrderIds: string[] = [];
+    const updatedOrders: Order[] = [];
+
+    const updatedAddress: Address = {
+      ...address,
+      isApproved,
+      updatedAt: reviewedAt,
+    };
+
+    const transactItems: any[] = [
+      {
+        Put: {
+          TableName: TABLE_NAME,
+          Item: {
+            ...updatedAddress,
+            ...addressKeys(userId, addressId),
+          },
+          ConditionExpression: "attribute_exists(PK) AND (attribute_not_exists(isApproved) OR isApproved = :pending)",
+          ExpressionAttributeValues: { ":pending": "pending" },
+        },
+      },
+    ];
+
+    for (const order of eligibleOrders) {
+      const requestedStartDate = order.requestedStartDate ?? null;
+      const activationDate = isAddressApproved
+        ? Math.max(requestedStartDate ?? 0, approvalDate.valueOf())
+        : null;
+      const deliveryStatus =
+        isAddressApproved && order.isRecurring && activationDate !== null
+          ? reconcileDeliverySchedule(order, activationDate)
+          : order.deliveryStatus;
+
+      if (isAddressApproved && activationDate !== null) {
+        activationDates.push(activationDate);
+      }
+      processedOrderIds.push(order.id);
+
+      const nextStatus = isAddressApproved
+        ? ("in-progress" as const)
+        : isAddressDeclined
+          ? ("cancelled" as const)
+          : ("pending" as const);
+
+      const nextOrder: Order = {
+        ...order,
+        address: {
+          ...order.address,
+          isApproved,
+          updatedAt: reviewedAt,
+        },
+        activationDate,
+        status: nextStatus,
+        updatedAt: reviewedAt,
+        ...(deliveryStatus ? { deliveryStatus } : {}),
+        ...(isAddressDeclined
+          ? {
+              cancelledAt: reviewedAt,
+              cancelledBy: "admin",
+              cancellationReason: ADDRESS_DECLINED_MESSAGE,
+            }
+          : {}),
+      };
+
+      if (isAddressApproved && activationDate !== null) {
+        delete nextOrder.requestedStartDate;
+      }
+
+      updatedOrders.push(nextOrder);
+      transactItems.push({
+        Put: {
+          TableName: TABLE_NAME,
+          Item: {
+            ...nextOrder,
+            ...orderKeys(nextOrder.id, nextOrder.userId, nextOrder.status, nextOrder.orderDate),
+          },
+          ConditionExpression: "attribute_exists(PK) AND #status = :pending",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":pending": "pending" },
+        },
+      });
+    }
+
+    await transactWrite(transactItems);
+
+    // Sync schedule adjacency records for affected recurring orders
+    await Promise.all(
+      updatedOrders
+        .filter((order) => order.isRecurring)
+        .map((order) => deliveryRepository.syncOrderSchedule(order)),
+    );
+
+    const customer = await userRepository.getProfileById(userId);
+    const firstActivationDate = activationDates.length
+      ? Math.min(...activationDates)
+      : null;
+
+    const notificationTitle = isAddressApproved
+      ? "Address Approved ✅"
+      : isAddressDeclined
+        ? "Order cancelled: delivery unavailable"
+        : "Address approval updated";
+    const notificationBody = isAddressApproved
+      ? firstActivationDate
+        ? `Your address is approved. Your orders will start from ${dayjs(firstActivationDate).format("DD MMM YYYY")}.`
+        : "Your address has been approved."
+      : isAddressDeclined
+        ? ADDRESS_DECLINED_MESSAGE
+        : "Your address is waiting for approval.";
+
+    try {
+      await notificationService.notifyUser({
+        userId,
+        userToken: customer?.notificationToken,
+        title: notificationTitle,
+        body: notificationBody,
+        type: isAddressDeclined ? "address_declined" : "address_approval",
+        addressId,
+        orderIds: processedOrderIds,
+      });
+    } catch (error) {
+      console.warn("Address approval notification failed:", error);
+    }
+
+    return {
+      address: updatedAddress,
+      processedOrderIds,
+      activationDates,
+    };
+  },
+};

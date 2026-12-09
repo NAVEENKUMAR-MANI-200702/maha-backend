@@ -1,0 +1,154 @@
+import { Router } from "express";
+import { z } from "zod";
+import { userController } from "../controllers/userController";
+import { authenticate } from "../middleware/auth";
+import {
+  requireNotBlocked,
+  requireRole,
+  requireSelfOrAdmin,
+  requireUserProfile,
+} from "../middleware/requireRole";
+import { validate } from "../middleware/validate";
+
+const router = Router();
+
+const addressBodySchema = z.object({
+  customName: z.string().min(1),
+  contactName: z.string().min(1),
+  phoneNumber: z.string().min(1),
+  houseNumber: z.string().min(1),
+  locality: z.string().default(""),
+  landmark: z.string().optional(),
+  city: z.string().min(1),
+  country: z.string().min(1),
+  state: z.string().min(1),
+  postalCode: z.string().min(1),
+  latitude: z.string().optional(),
+  longitude: z.string().optional(),
+  addressType: z.enum(["Home", "Work", "Other"]),
+  isDefault: z.boolean().optional(),
+  setAsDefault: z.boolean().optional(),
+});
+
+router.post(
+  "/bootstrap",
+  authenticate,
+  validate({
+    body: z.object({
+      name: z.string().optional(),
+      email: z.string().optional(),
+      phoneNumber: z.string().optional(),
+      photoURL: z.string().optional(),
+      notificationToken: z.string().optional(),
+      Version: z.string().optional(),
+    }),
+  }),
+  userController.bootstrap,
+);
+
+router.get("/me", authenticate, requireUserProfile, userController.getMe);
+
+router.patch(
+  "/me",
+  authenticate,
+  requireUserProfile,
+  validate({
+    body: z.object({
+      name: z.string().optional(),
+      phoneNumber: z.string().optional(),
+      notificationToken: z.string().optional(),
+      notificationsEnabled: z.boolean().optional(),
+      Version: z.string().optional(),
+    }),
+  }),
+  userController.updateMe,
+);
+
+router.delete("/me", authenticate, requireUserProfile, userController.deleteMe);
+
+router.get("/", authenticate, requireRole("admin"), userController.listAllUsers);
+
+router.get(
+  "/:userId",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  userController.getUserById,
+);
+
+router.patch(
+  "/:userId/role",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      role: z.enum(["user", "admin", "delivery-agent"]),
+    }),
+  }),
+  userController.updateRole,
+);
+
+router.patch(
+  "/:userId/block",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      block: z.boolean(),
+    }),
+  }),
+  userController.blockUser,
+);
+
+router.post(
+  "/:userId/addresses",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  requireNotBlocked,
+  validate({ body: addressBodySchema }),
+  userController.addAddress,
+);
+
+router.patch(
+  "/:userId/addresses/:addressId",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      updates: addressBodySchema.partial(),
+      setAsDefault: z.boolean().optional(),
+    }),
+  }),
+  userController.editAddress,
+);
+
+router.delete(
+  "/:userId/addresses/:addressId",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  requireNotBlocked,
+  userController.deleteAddress,
+);
+
+router.patch(
+  "/:userId/addresses/:addressId/default",
+  authenticate,
+  requireSelfOrAdmin("userId"),
+  requireNotBlocked,
+  userController.setDefaultAddress,
+);
+
+router.post(
+  "/:userId/addresses/:addressId/approval",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      isApproved: z.enum(["pending", "approved", "declined"]),
+      orderIds: z.array(z.string()).default([]),
+    }),
+  }),
+  userController.reviewAddressApproval,
+);
+
+export default router;

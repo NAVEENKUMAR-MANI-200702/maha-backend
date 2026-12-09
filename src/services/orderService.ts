@@ -1,0 +1,1159 @@
+import { randomUUID } from "node:crypto";
+import dayjs from "dayjs";
+import { AppError } from "../middleware/errorHandler";
+import {
+  DeliveryStatusValue,
+  Order,
+  OrderItem,
+  OrderPricingSnapshot,
+  Payment,
+  RoutineType,
+  UserRole,
+} from "../models/domain";
+import { configRepository } from "../repositories/configRepository";
+import { deliveryRepository } from "../repositories/deliveryRepository";
+import { orderRepository } from "../repositories/orderRepository";
+import { productRepository } from "../repositories/productRepository";
+import { userRepository } from "../repositories/userRepository";
+import {
+  ADDRESS_DECLINED_MESSAGE,
+  buildDefaultSlotStatus,
+  buildQuantityPriceSnapshot,
+  calculateDeliveredMetrics,
+  calculateDistanceKm,
+  calculateScheduledItemsTotal,
+  generateAvailableDates,
+  isDeliveryPlanComplete,
+  parseQuantityToMl,
+  resolveProductQuantityPrice,
+} from "../utils/pricing";
+import { notificationService } from "./notificationService";
+
+function assertOrderAccess(
+  order: Order,
+  requesterUid: string,
+  requesterRole: UserRole,
+) {
+  if (requesterRole !== "admin" && order.userId !== requesterUid) {
+    throw new AppError("Insufficient permissions", 403, "FORBIDDEN");
+  }
+}
+
+export const orderService = {
+  async listMyOrders(uid: string, limit = 20, cursor?: string | null) {
+    return orderRepository.listByUserPaginated(uid, limit, cursor);
+  },
+
+  async listAllOrdersForUser(uid: string): Promise<Order[]> {
+    return orderRepository.listAllByUser(uid);
+  },
+
+  async listAllOrders(): Promise<Order[]> {
+    return orderRepository.listAll();
+  },
+
+  async listPendingApprovals(): Promise<Order[]> {
+    const pendingOrders = await orderRepository.listByStatus("pending");
+    return pendingOrders.filter(
+      (order) =>
+        order.address?.isApproved === "pending" && order.status === "pending",
+    );
+  },
+
+  async getOrderById(
+    orderId: string,
+    requesterUid: string,
+    requesterRole: UserRole,
+  ): Promise<Order> {
+    const order = await orderRepository.getById(orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+    if (
+      requesterRole !== "admin" &&
+      requesterRole !== "delivery-agent" &&
+      order.userId !== requesterUid
+    ) {
+      throw new AppError("Insufficient permissions", 403, "FORBIDDEN");
+    }
+    return order;
+  },
+
+  async placeOneTimeOrder(
+    uid: string,
+    payload: {
+      orderItems: OrderItem[];
+      totalPrice: number;
+      activationDate: number | null;
+      address: Order["address"];
+      paymentDetails: Omit<Payment, "id" | "paidAt">;
+    },
+  ): Promise<Order> {
+    if (payload.address.isApproved === "declined") {
+      throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
+    }
+
+    const orderId = randomUUID();
+    const paymentId = randomUUID();
+    const nowIso = new Date().toISOString();
+
+    const products = await productRepository.getByIds(
+      payload.orderItems.map((item) => item.productId),
+    );
+    const productsById = new Map(products.map((p) => [p.id, p]));
+
+    const orderItems: OrderItem[] = payload.orderItems.map((item) => ({
+      ...item,
+      productName:
+        productsById.get(item.productId)?.name ??
+        item.productName ??
+        "Unknown Product",
+    }));
+
+    const payment: Payment = {
+      ...payload.paymentDetails,
+      id: paymentId,
+      userId: uid,
+      paidAt: null,
+      success: false,
+      createdAt: nowIso,
+    };
+
+    const order: Order = {
+      id: orderId,
+      userId: uid,
+      orderItems,
+      totalPrice: payload.totalPrice,
+      deliveredQuantity: 0,
+      deliveredPrice: 0,
+      orderDate: nowIso,
+      status:
+        payload.address.isApproved === "approved" ? "in-progress" : "pending",
+      requestedStartDate: payload.activationDate ?? null,
+      activationDate:
+        payload.address.isApproved === "approved" ? payload.activationDate : null,
+      isRecurring: false,
+      recurrenceType: "none",
+      completedAt: null,
+      assignedTo: null,
+      deliveredBy: null,
+      address: payload.address,
+      paymentId,
+      paymentDetails: payment,
+    };
+
+    await orderRepository.saveOrderAndPayment(order, payment);
+
+    // Fire-and-forget notifications (failures do not roll back saved order)
+    try {
+      const customer = await userRepository.getProfileById(uid);
+      const userName = customer?.name ?? "User";
+      const itemCount = order.orderItems.reduce(
+        (acc, cur) => acc + Number(cur.quantity ?? 0),
+        0,
+      );
+      await notificationService.notifyAdmins({
+        title: `${userName} - New Order`,
+        body: `${userName} placed an order with ${itemCount} item${itemCount === 1 ? "" : "s"}. Order ID: ${orderId}`,
+        type: "new_order",
+        orderId,
+      });
+      await notificationService.notifyUser({
+        userId: uid,
+        userToken: customer?.notificationToken,
+        title: "Order Placed ✅",
+        body: `Your order (ID: ${orderId}) with ${itemCount} item${itemCount === 1 ? "" : "s"} has been placed and is now ${order.status}. Thank you for choosing Mahaas!`,
+        type: "order_placed",
+        orderId,
+        persistInApp: false,
+      });
+    } catch (error) {
+      console.warn("Order saved, but notifications failed:", error);
+    }
+
+    return order;
+  },
+
+  async placeRecurringOrder(
+    uid: string,
+    payload: {
+      orderItems: OrderItem[];
+      totalPrice: number;
+      recurrenceType: Order["recurrenceType"];
+      quantity?: string;
+      routineType?: RoutineType;
+      activationDate: number | null;
+      endDate?: number | null;
+      durationDays?: number;
+      address: Order["address"];
+      paymentDetails: Omit<Payment, "id" | "paidAt">;
+      pricingSnapshot?: OrderPricingSnapshot;
+    },
+  ): Promise<Order> {
+    if (payload.address.isApproved === "declined") {
+      throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
+    }
+
+    const orderId = randomUUID();
+    const paymentId = randomUUID();
+    const nowIso = new Date().toISOString();
+
+    const products = await productRepository.getByIds(
+      payload.orderItems.map((item) => item.productId),
+    );
+    const productsById = new Map(products.map((p) => [p.id, p]));
+
+    const orderItems: OrderItem[] = payload.orderItems.map((item) => ({
+      ...item,
+      productName:
+        productsById.get(item.productId)?.name ??
+        item.productName ??
+        "Unknown Product",
+    }));
+
+    const productName = orderItems[0]?.productName ?? "Subscription";
+    const tomorrow = dayjs().add(1, "day");
+    const durationDays = payload.durationDays ?? 1;
+    const endDate =
+      payload.endDate ??
+      (payload.activationDate !== null
+        ? dayjs(payload.activationDate)
+            .add(durationDays - 1, "day")
+            .valueOf()
+        : payload.address.isApproved === "approved"
+          ? tomorrow.add(durationDays - 1, "day").valueOf()
+          : null);
+
+    const initialItem = orderItems[0];
+    const initialQuantityKey = String(
+      initialItem?.quantityKey ?? initialItem?.quantity ?? "",
+    );
+
+    const pricingSnapshot: OrderPricingSnapshot | undefined =
+      payload.pricingSnapshot
+        ? {
+            ...payload.pricingSnapshot,
+            quantityPrices: {
+              ...payload.pricingSnapshot.quantityPrices,
+              ...(initialQuantityKey
+                ? { [initialQuantityKey]: Number(initialItem?.price ?? 0) }
+                : {}),
+            },
+          }
+        : undefined;
+
+    const payment: Payment = {
+      ...payload.paymentDetails,
+      id: paymentId,
+      userId: uid,
+      paidAt: null,
+      success: false,
+      createdAt: nowIso,
+    };
+
+    const order: Order = {
+      id: orderId,
+      userId: uid,
+      orderItems,
+      ...(pricingSnapshot ? { pricingSnapshot } : {}),
+      totalPrice: payload.totalPrice,
+      deliveredQuantity: 0,
+      deliveredPrice: 0,
+      durationDays,
+      orderDate: nowIso,
+      status:
+        payload.address.isApproved === "approved" ? "in-progress" : "pending",
+      activationDate:
+        payload.address.isApproved === "approved"
+          ? (payload.activationDate ?? tomorrow.valueOf())
+          : null,
+      endDate,
+      requestedStartDate: payload.activationDate ?? null,
+      isRecurring: true,
+      recurrenceType: payload.recurrenceType,
+      quantity: payload.quantity,
+      routineType: payload.routineType,
+      completedAt: null,
+      assignedTo: null,
+      deliveredBy: null,
+      address: payload.address,
+      paymentId,
+      paymentDetails: payment,
+    };
+
+    const requestedStartDate =
+      order.requestedStartDate ?? order.activationDate ?? null;
+    const startMs =
+      order.activationDate ?? requestedStartDate ?? tomorrow.valueOf();
+
+    if (durationDays > 0) {
+      const totalDays = generateAvailableDates(startMs, durationDays);
+      const qty = parseQuantityToMl(order.orderItems?.[0]?.quantity);
+      const deliveryDates: NonNullable<Order["deliveryDates"]> = {};
+      const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
+      const initialUnitPrice = Number(initialItem?.price ?? 0);
+
+      for (const day of totalDays) {
+        const entry: { morning?: number; evening?: number } = {};
+        const statusEntry: {
+          morning?: DeliveryStatusValue;
+          evening?: DeliveryStatusValue;
+        } = {};
+        if (order.routineType === "morning" || order.routineType === "both") {
+          entry.morning = qty;
+          statusEntry.morning = buildDefaultSlotStatus(
+            qty,
+            initialQuantityKey || undefined,
+            initialUnitPrice,
+          );
+        }
+        if (order.routineType === "evening" || order.routineType === "both") {
+          entry.evening = qty;
+          statusEntry.evening = buildDefaultSlotStatus(
+            qty,
+            initialQuantityKey || undefined,
+            initialUnitPrice,
+          );
+        }
+        if (Object.keys(entry).length > 0) {
+          deliveryDates[day.value] = entry;
+          deliveryStatus[day.value] = statusEntry;
+        }
+      }
+
+      order.deliveryDates = deliveryDates;
+      order.deliveryStatus = deliveryStatus;
+    }
+
+    await orderRepository.saveOrderAndPayment(order, payment);
+    await deliveryRepository.syncOrderSchedule(order);
+
+    try {
+      const customer = await userRepository.getProfileById(uid);
+      const userName = customer?.name ?? "User";
+      const routineDisplay =
+        order.routineType === "both"
+          ? "morning & evening"
+          : (order.routineType ?? "selected times");
+      const startDateDisplay = order.activationDate
+        ? dayjs(order.activationDate).format("DD MMM YYYY")
+        : tomorrow.format("DD MMM YYYY");
+
+      await notificationService.notifyAdmins({
+        title: `${userName} - New Subscription`,
+        body: `${userName} created a ${productName} new subscription. Order ID: ${orderId}`,
+        type: "new_subscription",
+        orderId,
+      });
+
+      await notificationService.notifyUser({
+        userId: uid,
+        userToken: customer?.notificationToken,
+        title: "Subscription Scheduled 🔁",
+        body:
+          order.address.isApproved === "approved"
+            ? `Your ${productName} subscription is set to start on ${startDateDisplay} for ${routineDisplay}. We'll notify you on each delivery.`
+            : `Your ${productName} subscription is under review. We'll notify you once it's approved.`,
+        type: "subscription_scheduled",
+        orderId,
+        persistInApp: false,
+      });
+    } catch (error) {
+      console.warn("Subscription saved, but notifications failed:", error);
+    }
+
+    return order;
+  },
+
+  async markAsDelivered(params: {
+    orderId: string;
+    delivererId: string;
+    routineType: RoutineType;
+    dateString: string;
+  }): Promise<{ order: Order; message: string }> {
+    const order = await orderRepository.getById(params.orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+
+    const formattedDate = dayjs(params.dateString).format("YYYY-MM-DD");
+    const deliveredAtIso = dayjs(params.dateString).isValid()
+      ? dayjs(params.dateString).toISOString()
+      : new Date().toISOString();
+
+    const nextDeliveryStatus: NonNullable<Order["deliveryStatus"]> = {
+      ...(order.deliveryStatus ?? {}),
+      [formattedDate]: {
+        ...(order.deliveryStatus?.[formattedDate] ?? {}),
+        ...(params.routineType === "morning" || params.routineType === "both"
+          ? {
+              morning: {
+                ...(order.deliveryStatus?.[formattedDate]?.morning ?? {}),
+                status: "delivered",
+                deliveredBy: params.delivererId,
+                deliveredAt: deliveredAtIso,
+                note: "delivered",
+              },
+            }
+          : {}),
+        ...(params.routineType === "evening" || params.routineType === "both"
+          ? {
+              evening: {
+                ...(order.deliveryStatus?.[formattedDate]?.evening ?? {}),
+                status: "delivered",
+                deliveredBy: params.delivererId,
+                deliveredAt: deliveredAtIso,
+                note: "delivered",
+              },
+            }
+          : {}),
+      },
+    };
+
+    const isFinalDelivery = order.isRecurring
+      ? isDeliveryPlanComplete(order, nextDeliveryStatus)
+      : true;
+    const deliveredMetrics = calculateDeliveredMetrics(order, nextDeliveryStatus);
+
+    const nextDeliveredDates = {
+      ...(order.deliveredDates ?? {}),
+      ...(order.isRecurring
+        ? {
+            [formattedDate]: {
+              ...(order.deliveredDates?.[formattedDate] ?? {}),
+              ...(params.routineType === "morning" ||
+              params.routineType === "both"
+                ? { morning: true }
+                : {}),
+              ...(params.routineType === "evening" ||
+              params.routineType === "both"
+                ? { evening: true }
+                : {}),
+            },
+          }
+        : {}),
+    };
+
+    const updatedOrder: Order = {
+      ...order,
+      deliveredBy: params.delivererId,
+      deliveryStatus: nextDeliveryStatus,
+      deliveredDates: nextDeliveredDates,
+      deliveredQuantity: deliveredMetrics.quantity,
+      deliveredPrice: deliveredMetrics.price,
+      ...(isFinalDelivery
+        ? { status: "delivered", completedAt: deliveredAtIso }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await orderRepository.saveOrder(updatedOrder);
+    if (updatedOrder.isRecurring) {
+      await deliveryRepository.syncOrderSchedule(updatedOrder);
+    }
+
+    const customer = await userRepository.getProfileById(order.userId);
+    let message = "Non-recurring order marked completely!";
+    if (order.isRecurring) {
+      if (isFinalDelivery) {
+        message = "Recurring order marked completely!";
+        await notificationService.notifyUser({
+          userId: order.userId,
+          userToken: customer?.notificationToken,
+          title: "Order Completed",
+          body: `Your subscription (Order ID: ${order.id}) scheduled for ${dayjs(formattedDate).format("DD MMM YYYY")} ${params.routineType === "both" ? "(morning & evening)" : params.routineType} has been delivered. Thank you for choosing Mahaas!`,
+          type: "order_completed",
+          orderId: order.id,
+          persistInApp: false,
+        });
+      } else {
+        message = "Recurring order marked as delivered for today!";
+        await notificationService.notifyUser({
+          userId: order.userId,
+          userToken: customer?.notificationToken,
+          title: "Delivery Update",
+          body: `Your daily order (Order ID: ${order.id}) has been delivered for ${dayjs(formattedDate).format("DD MMM YYYY")} ${params.routineType}.`,
+          type: "delivery_update",
+          orderId: order.id,
+          persistInApp: false,
+        });
+      }
+    }
+
+    return { order: updatedOrder, message };
+  },
+
+  async skipDeliverySlot(params: {
+    orderId: string;
+    requesterUid: string;
+    requesterRole: UserRole;
+    routineType: RoutineType;
+    selectedDate: string;
+  }): Promise<{ order: Order; changed: boolean; message: string }> {
+    const order = await orderRepository.getById(params.orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+    assertOrderAccess(order, params.requesterUid, params.requesterRole);
+
+    const formattedDate = dayjs(params.selectedDate).format("YYYY-MM-DD");
+    const dayEntry = order.deliveryDates?.[formattedDate];
+    const alreadyCancelled =
+      dayEntry !== undefined &&
+      ((params.routineType === "both" &&
+        dayEntry.morning === 0 &&
+        dayEntry.evening === 0) ||
+        (params.routineType === "morning" && dayEntry.morning === 0) ||
+        (params.routineType === "evening" && dayEntry.evening === 0));
+
+    if (alreadyCancelled) {
+      return {
+        order,
+        changed: false,
+        message: "Tomorrow’s delivery is already cancelled.",
+      };
+    }
+
+    const updatedDeliveryDates = Object.fromEntries(
+      Object.entries(order.deliveryDates ?? {}).map(([date, slots]) => [
+        date,
+        { ...slots },
+      ]),
+    ) as NonNullable<Order["deliveryDates"]>;
+    const updatedDeliveryStatus = Object.fromEntries(
+      Object.entries(order.deliveryStatus ?? {}).map(([date, slots]) => [
+        date,
+        { ...slots },
+      ]),
+    ) as NonNullable<Order["deliveryStatus"]>;
+
+    const currentDelivery = updatedDeliveryDates[formattedDate] ?? {};
+    const currentStatuses = updatedDeliveryStatus[formattedDate] ?? {};
+    updatedDeliveryDates[formattedDate] = { ...currentDelivery };
+    updatedDeliveryStatus[formattedDate] = { ...currentStatuses };
+
+    const skippedSlots: string[] = [];
+    const skipSlot = (slot: "morning" | "evening") => {
+      const quantity = Number(currentDelivery[slot] ?? 0);
+      const statusEntry = currentStatuses[slot];
+      if (
+        quantity <= 0 ||
+        statusEntry?.status === "skipped" ||
+        statusEntry?.status === "delivered"
+      ) {
+        return;
+      }
+      updatedDeliveryDates[formattedDate][slot] = 0;
+      updatedDeliveryStatus[formattedDate][slot] = {
+        ...statusEntry,
+        status: "skipped",
+        quantity,
+        deliveredBy: "N/A",
+        deliveredAt: null,
+        note: "skipped",
+      };
+      skippedSlots.push(`${formattedDate} ${slot}`);
+    };
+
+    if (params.routineType === "morning" || params.routineType === "both") {
+      skipSlot("morning");
+    }
+    if (params.routineType === "evening" || params.routineType === "both") {
+      skipSlot("evening");
+    }
+
+    if (skippedSlots.length === 0) {
+      return {
+        order,
+        changed: false,
+        message: "No scheduled delivery is available to skip.",
+      };
+    }
+
+    const interimOrder: Order = {
+      ...order,
+      deliveryDates: updatedDeliveryDates,
+      deliveryStatus: updatedDeliveryStatus,
+    };
+    const scheduledTotal = order.isRecurring
+      ? calculateScheduledItemsTotal(interimOrder)
+      : null;
+
+    const updatedOrder: Order = {
+      ...interimOrder,
+      ...(scheduledTotal !== null
+        ? {
+            totalPrice: scheduledTotal,
+            paymentDetails: {
+              ...order.paymentDetails,
+              userId: order.userId,
+              id: order.paymentId,
+              method: order.paymentDetails?.method ?? "cod",
+              success: order.paymentDetails?.success ?? false,
+              amount: scheduledTotal,
+            },
+            orderItems: order.orderItems.map((item, index) =>
+              index === 0 ? { ...item, totalPrice: scheduledTotal } : item,
+            ),
+          }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (scheduledTotal !== null && order.paymentId) {
+      await orderRepository.saveOrderWithPaymentAmount(
+        updatedOrder,
+        order.paymentId,
+        scheduledTotal,
+      );
+    } else {
+      await orderRepository.saveOrder(updatedOrder);
+    }
+
+    if (updatedOrder.isRecurring) {
+      await deliveryRepository.syncOrderSchedule(updatedOrder);
+    }
+
+    try {
+      const customer = await userRepository.getProfileById(order.userId);
+      const userName = customer?.name ?? "User";
+      const productNames = order.orderItems
+        .map((item) => item.productName ?? item.productId)
+        .join(", ");
+      await notificationService.notifyAdmins({
+        title: `${userName} - Delivery Skipped`,
+        body: `${userName} skipped ${productNames} ${skippedSlots.join(", ")}.`,
+        type: "delivery_skipped",
+        orderId: order.id,
+      });
+    } catch (error) {
+      console.warn("Skip saved, but admin notification failed:", error);
+    }
+
+    return {
+      order: updatedOrder,
+      changed: true,
+      message: "Tomorrow’s delivery cancelled.",
+    };
+  },
+
+  async restoreDeliverySlot(params: {
+    orderId: string;
+    requesterUid: string;
+    requesterRole: UserRole;
+    routineType: RoutineType;
+    selectedDate: string;
+  }): Promise<{ order: Order; changed: boolean; message: string }> {
+    const order = await orderRepository.getById(params.orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+    assertOrderAccess(order, params.requesterUid, params.requesterRole);
+
+    const formattedDate = dayjs(params.selectedDate).format("YYYY-MM-DD");
+    const updatedDeliveryDates = Object.fromEntries(
+      Object.entries(order.deliveryDates ?? {}).map(([date, slots]) => [
+        date,
+        { ...slots },
+      ]),
+    ) as NonNullable<Order["deliveryDates"]>;
+    const updatedDeliveryStatus = Object.fromEntries(
+      Object.entries(order.deliveryStatus ?? {}).map(([date, slots]) => [
+        date,
+        { ...slots },
+      ]),
+    ) as NonNullable<Order["deliveryStatus"]>;
+
+    const currentDelivery = updatedDeliveryDates[formattedDate] ?? {};
+    const currentStatuses = updatedDeliveryStatus[formattedDate] ?? {};
+    updatedDeliveryDates[formattedDate] = { ...currentDelivery };
+    updatedDeliveryStatus[formattedDate] = { ...currentStatuses };
+
+    const restoredSlots: string[] = [];
+    const restoreSlot = (slot: "morning" | "evening") => {
+      const statusEntry = currentStatuses[slot];
+      const isLegacySkipped =
+        statusEntry?.status === undefined && currentDelivery[slot] === 0;
+      if (statusEntry?.status !== "skipped" && !isLegacySkipped) return;
+
+      const savedQuantity = Number(statusEntry?.quantity ?? 0);
+      const currentQty = Number(currentDelivery[slot] ?? 0);
+      const quantity =
+        savedQuantity > 0
+          ? savedQuantity
+          : currentQty > 0
+            ? currentQty
+            : parseQuantityToMl(order.orderItems?.[0]?.quantity);
+      if (!Number.isFinite(quantity) || quantity <= 0) return;
+
+      const restoredStatus =
+        order.activationDate !== null &&
+        dayjs(formattedDate).isBefore(dayjs(order.activationDate), "day")
+          ? ("not_activated" as const)
+          : ("pending" as const);
+
+      updatedDeliveryDates[formattedDate][slot] = quantity;
+      updatedDeliveryStatus[formattedDate][slot] = {
+        ...statusEntry,
+        status: restoredStatus,
+        quantity,
+        deliveredBy: "N/A",
+        deliveredAt: null,
+        note: "N/A",
+      };
+      restoredSlots.push(`${formattedDate} ${slot}`);
+    };
+
+    if (params.routineType === "morning" || params.routineType === "both") {
+      restoreSlot("morning");
+    }
+    if (params.routineType === "evening" || params.routineType === "both") {
+      restoreSlot("evening");
+    }
+
+    if (restoredSlots.length === 0) {
+      return {
+        order,
+        changed: false,
+        message: "No skipped delivery is available to restore.",
+      };
+    }
+
+    const interimOrder: Order = {
+      ...order,
+      deliveryDates: updatedDeliveryDates,
+      deliveryStatus: updatedDeliveryStatus,
+    };
+    const scheduledTotal = order.isRecurring
+      ? calculateScheduledItemsTotal(interimOrder)
+      : null;
+
+    const updatedOrder: Order = {
+      ...interimOrder,
+      ...(scheduledTotal !== null
+        ? {
+            totalPrice: scheduledTotal,
+            paymentDetails: {
+              ...order.paymentDetails,
+              userId: order.userId,
+              id: order.paymentId,
+              method: order.paymentDetails?.method ?? "cod",
+              success: order.paymentDetails?.success ?? false,
+              amount: scheduledTotal,
+            },
+            orderItems: order.orderItems.map((item, index) =>
+              index === 0 ? { ...item, totalPrice: scheduledTotal } : item,
+            ),
+          }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (scheduledTotal !== null && order.paymentId) {
+      await orderRepository.saveOrderWithPaymentAmount(
+        updatedOrder,
+        order.paymentId,
+        scheduledTotal,
+      );
+    } else {
+      await orderRepository.saveOrder(updatedOrder);
+    }
+
+    if (updatedOrder.isRecurring) {
+      await deliveryRepository.syncOrderSchedule(updatedOrder);
+    }
+
+    try {
+      const customer = await userRepository.getProfileById(order.userId);
+      const userName = customer?.name ?? "User";
+      const productNames = order.orderItems
+        .map((item) => item.productName ?? item.productId)
+        .join(", ");
+
+      await notificationService.notifyAdmins({
+        title: `${userName} - Delivery Restored`,
+        body: `${userName} restored ${productNames} ${restoredSlots.join(", ")}.`,
+        type: "delivery_restored",
+        orderId: order.id,
+      });
+
+      const routineDisplay =
+        params.routineType === "both" ? "morning & evening" : params.routineType;
+      await notificationService.notifyUser({
+        userId: order.userId,
+        userToken: customer?.notificationToken,
+        title: "Delivery Restored ✅",
+        body: `Your ${routineDisplay} delivery for ${formattedDate} has been restored.`,
+        type: "delivery_restored",
+        orderId: order.id,
+        persistInApp: false,
+      });
+    } catch (error) {
+      console.warn("Restore saved, but notifications failed:", error);
+    }
+
+    return {
+      order: updatedOrder,
+      changed: true,
+      message: "Delivery restored successfully.",
+    };
+  },
+
+  async updateOrderQuantity(params: {
+    orderId: string;
+    requesterUid: string;
+    requesterRole: UserRole;
+    selectedSlotModify: RoutineType;
+    selectedDateModify: string;
+    newQuantity: number | string;
+  }): Promise<Order> {
+    const order = await orderRepository.getById(params.orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+    assertOrderAccess(order, params.requesterUid, params.requesterRole);
+
+    const item = order.orderItems?.[0];
+    const targetQuantityKey = String(
+      params.newQuantity ?? item?.quantityKey ?? item?.quantity ?? "",
+    );
+    const quantityMl = parseQuantityToMl(targetQuantityKey);
+    let updatedPricingSnapshot = order.pricingSnapshot;
+    let targetUnitPrice =
+      updatedPricingSnapshot?.quantityPrices?.[targetQuantityKey];
+
+    const effectiveDate = dayjs(params.selectedDateModify).startOf("day");
+    const slots =
+      params.selectedSlotModify === "both"
+        ? (["morning", "evening"] as const)
+        : ([params.selectedSlotModify] as const);
+
+    const eligibleSlots = Object.entries(order.deliveryDates ?? {}).flatMap(
+      ([dateKey, delivery]) => {
+        if (!dayjs(dateKey).startOf("day").isSame(effectiveDate, "day")) {
+          return [];
+        }
+        return slots.filter((slot) => {
+          if (delivery[slot] === undefined) return false;
+          const status = order.deliveryStatus?.[dateKey]?.[slot]?.status;
+          return (
+            status !== "skipped" &&
+            status !== "delivered" &&
+            !(status === undefined && delivery[slot] === 0)
+          );
+        });
+      },
+    );
+
+    if (eligibleSlots.length === 0) {
+      throw new AppError(
+        "No editable delivery slots were found for this date.",
+        400,
+        "NO_EDITABLE_SLOTS",
+      );
+    }
+
+    const originalQuantityKey = String(item?.quantityKey ?? item?.quantity ?? "");
+    if (
+      targetUnitPrice === undefined &&
+      targetQuantityKey === originalQuantityKey &&
+      Number.isFinite(Number(item?.price))
+    ) {
+      targetUnitPrice = Number(item?.price ?? 0);
+    }
+
+    if (targetUnitPrice === undefined) {
+      const productId = item?.productId;
+      if (!productId) {
+        throw new AppError(
+          "The product for this subscription could not be found.",
+          404,
+          "PRODUCT_NOT_FOUND",
+        );
+      }
+
+      const productData = await productRepository.getById(productId);
+      if (!productData?.quantities?.[targetQuantityKey]) {
+        throw new AppError(
+          `The ${targetQuantityKey} size is no longer available for this product.`,
+          400,
+          "QUANTITY_UNAVAILABLE",
+        );
+      }
+
+      let pricingDistanceKm = updatedPricingSnapshot?.distanceKm ?? null;
+      if (pricingDistanceKm === null) {
+        const addrLat = Number(order.address?.latitude);
+        const addrLng = Number(order.address?.longitude);
+        if (!Number.isFinite(addrLat) || !Number.isFinite(addrLng)) {
+          throw new AppError(
+            "This older subscription has no saved delivery distance. Update its address location before changing quantity.",
+            400,
+            "MISSING_LOCATION",
+          );
+        }
+
+        const hubLocation = await configRepository.getHubLocation();
+        if (
+          !hubLocation ||
+          !Number.isFinite(hubLocation.latitude) ||
+          !Number.isFinite(hubLocation.longitude)
+        ) {
+          throw new AppError(
+            "The delivery distance could not be calculated. Please try again later.",
+            500,
+            "MISSING_HUB_LOCATION",
+          );
+        }
+
+        pricingDistanceKm = calculateDistanceKm(
+          addrLat,
+          addrLng,
+          hubLocation.latitude,
+          hubLocation.longitude,
+        );
+      }
+
+      const resolvedPrice = resolveProductQuantityPrice(
+        productData,
+        targetQuantityKey,
+        pricingDistanceKm,
+      );
+      if (resolvedPrice.price === null) {
+        throw new AppError(
+          `No ${targetQuantityKey} price is configured for this delivery distance.`,
+          400,
+          "PRICE_NOT_CONFIGURED",
+        );
+      }
+
+      const currentCatalogPrices = buildQuantityPriceSnapshot(
+        productData,
+        pricingDistanceKm,
+      );
+      const savedPrices = updatedPricingSnapshot?.quantityPrices ?? {};
+      updatedPricingSnapshot = {
+        distanceKm: pricingDistanceKm,
+        quantityPrices: {
+          ...currentCatalogPrices,
+          ...savedPrices,
+          ...(originalQuantityKey && Number.isFinite(Number(item?.price))
+            ? { [originalQuantityKey]: Number(item?.price ?? 0) }
+            : {}),
+          [targetQuantityKey]: resolvedPrice.price,
+        },
+      };
+      targetUnitPrice = resolvedPrice.price;
+    }
+
+    if (!Number.isFinite(targetUnitPrice) || quantityMl <= 0) {
+      throw new AppError(
+        "A valid quantity and price are required to update delivery.",
+        400,
+        "INVALID_QUANTITY",
+      );
+    }
+
+    const updatedDeliveryDates = Object.fromEntries(
+      Object.entries(order.deliveryDates ?? {}).map(([date, delivery]) => [
+        date,
+        { ...delivery },
+      ]),
+    ) as NonNullable<Order["deliveryDates"]>;
+    const updatedDeliveryStatus = Object.fromEntries(
+      Object.entries(order.deliveryStatus ?? {}).map(([date, statuses]) => [
+        date,
+        { ...statuses },
+      ]),
+    ) as NonNullable<Order["deliveryStatus"]>;
+
+    const changedSlots: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const [dateKey, delivery] of Object.entries(order.deliveryDates ?? {})) {
+      if (!dayjs(dateKey).startOf("day").isSame(effectiveDate, "day")) continue;
+
+      for (const slot of slots) {
+        if (delivery[slot] === undefined) continue;
+        const statusEntry = order.deliveryStatus?.[dateKey]?.[slot];
+        const status = statusEntry?.status;
+        if (
+          status === "skipped" ||
+          status === "delivered" ||
+          (status === undefined && delivery[slot] === 0)
+        ) {
+          continue;
+        }
+
+        const previousQuantity = delivery[slot] ?? 0;
+        const previousQuantityKey = String(
+          statusEntry?.quantityKey ??
+            item?.quantityKey ??
+            item?.quantity ??
+            "",
+        );
+        const previousUnitPrice = Number(
+          statusEntry?.unitPrice ??
+            order.pricingSnapshot?.quantityPrices?.[previousQuantityKey] ??
+            item?.price ??
+            0,
+        );
+        const quantityChanged =
+          previousQuantity !== quantityMl ||
+          previousQuantityKey !== targetQuantityKey;
+
+        if (quantityChanged) {
+          updatedDeliveryDates[dateKey][slot] = quantityMl;
+          changedSlots.push(`${dateKey} ${slot}`);
+        }
+
+        updatedDeliveryStatus[dateKey] ??= {};
+        updatedDeliveryStatus[dateKey][slot] = {
+          ...statusEntry,
+          status: status ?? "pending",
+          quantity: quantityMl,
+          quantityKey: targetQuantityKey,
+          unitPrice: targetUnitPrice,
+          deliveredBy: statusEntry?.deliveredBy ?? "N/A",
+          deliveredAt: statusEntry?.deliveredAt ?? null,
+          note: statusEntry?.note ?? "N/A",
+          ...(quantityChanged
+            ? {
+                quantityChange: {
+                  from: previousQuantity,
+                  to: quantityMl,
+                  fromQuantityKey: previousQuantityKey,
+                  toQuantityKey: targetQuantityKey,
+                  fromUnitPrice: previousUnitPrice,
+                  toUnitPrice: targetUnitPrice,
+                  changedAt: nowIso,
+                  changedBy: params.requesterUid,
+                },
+              }
+            : {}),
+        };
+      }
+    }
+
+    const interimOrder: Order = {
+      ...order,
+      deliveryDates: updatedDeliveryDates,
+      deliveryStatus: updatedDeliveryStatus,
+      ...(updatedPricingSnapshot ? { pricingSnapshot: updatedPricingSnapshot } : {}),
+    };
+
+    const scheduledTotal = order.isRecurring
+      ? calculateScheduledItemsTotal(interimOrder)
+      : null;
+
+    const updatedOrder: Order = {
+      ...interimOrder,
+      ...(scheduledTotal !== null
+        ? {
+            totalPrice: scheduledTotal,
+            paymentDetails: {
+              ...order.paymentDetails,
+              userId: order.userId,
+              id: order.paymentId,
+              method: order.paymentDetails?.method ?? "cod",
+              success: order.paymentDetails?.success ?? false,
+              amount: scheduledTotal,
+            },
+            orderItems: order.orderItems.map((orderItem, index) =>
+              index === 0 ? { ...orderItem, totalPrice: scheduledTotal } : orderItem,
+            ),
+          }
+        : {}),
+      updatedAt: nowIso,
+    };
+
+    if (scheduledTotal !== null && order.paymentId) {
+      await orderRepository.saveOrderWithPaymentAmount(
+        updatedOrder,
+        order.paymentId,
+        scheduledTotal,
+      );
+    } else {
+      await orderRepository.saveOrder(updatedOrder);
+    }
+
+    if (updatedOrder.isRecurring) {
+      await deliveryRepository.syncOrderSchedule(updatedOrder);
+    }
+
+    if (changedSlots.length > 0) {
+      try {
+        const customer = await userRepository.getProfileById(order.userId);
+        const userName = customer?.name ?? "User";
+        const productNames = order.orderItems
+          .map((orderItem) => orderItem.productName ?? orderItem.productId)
+          .join(", ");
+        await notificationService.notifyAdmins({
+          title: `${userName} Delivery Quantity Updated`,
+          body: `A delivery quantity was changed for ${productNames} ${changedSlots.join(", ")} to ${params.newQuantity}.`,
+          type: "delivery_quantity_updated",
+          orderId: order.id,
+        });
+      } catch (error) {
+        console.warn("Quantity saved, but notification failed:", error);
+      }
+    }
+
+    return updatedOrder;
+  },
+
+  async cancelOrderCompletely(params: {
+    orderId: string;
+    requesterUid: string;
+    requesterRole: UserRole;
+  }): Promise<Order> {
+    const order = await orderRepository.getById(params.orderId);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+    assertOrderAccess(order, params.requesterUid, params.requesterRole);
+
+    const nowIso = new Date().toISOString();
+    const updatedOrder: Order = {
+      ...order,
+      status: "cancelled",
+      cancelledAt: nowIso,
+      cancelledBy: params.requesterRole === "admin" ? "admin" : "user",
+      updatedAt: nowIso,
+    };
+
+    await orderRepository.saveOrder(updatedOrder);
+    if (updatedOrder.isRecurring) {
+      await deliveryRepository.syncOrderSchedule(updatedOrder);
+    }
+
+    try {
+      const customer = await userRepository.getProfileById(order.userId);
+      const userName = customer?.name ?? "User";
+      const productNames = order.orderItems
+        .map((item) => item.productName ?? item.productId)
+        .join(", ");
+
+      await notificationService.notifyAdmins({
+        title: `${userName} - Subscription Cancelled`,
+        body: `${userName} cancelled ${productNames} subscription.`,
+        type: "order_fully_cancelled",
+        orderId: order.id,
+      });
+
+      await notificationService.notifyUser({
+        userId: order.userId,
+        userToken: customer?.notificationToken,
+        title: "Order Cancelled ❌",
+        body: `Your order (ID: ${order.id}) has been cancelled. Future deliveries are stopped. We're here if you need anything else.`,
+        type: "order_cancelled",
+        orderId: order.id,
+        persistInApp: false,
+      });
+    } catch (error) {
+      console.warn("Order cancelled, but notifications failed:", error);
+    }
+
+    return updatedOrder;
+  },
+};

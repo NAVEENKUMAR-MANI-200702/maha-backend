@@ -1,0 +1,62 @@
+import { NextFunction, Request, Response } from "express";
+import { verifyFirebaseIdToken } from "../config/firebaseAdmin";
+import { User } from "../models/domain";
+import { userRepository } from "../repositories/userRepository";
+import { AppError } from "./errorHandler";
+
+export interface AuthContext {
+  uid: string;
+  email: string;
+  name: string;
+  phoneNumber: string;
+  photoURL: string;
+  user: User | null;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      auth?: AuthContext;
+    }
+  }
+}
+
+export async function authenticate(
+  req: Request,
+  _res: Response,
+  next: NextFunction,
+) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      throw new AppError("Missing or invalid Authorization header", 401, "UNAUTHORIZED");
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      throw new AppError("Empty authentication token", 401, "UNAUTHORIZED");
+    }
+
+    let decoded;
+    try {
+      decoded = await verifyFirebaseIdToken(token);
+    } catch {
+      throw new AppError("Invalid or expired authentication token", 401, "UNAUTHORIZED");
+    }
+
+    const user = await userRepository.getProfileById(decoded.uid);
+
+    req.auth = {
+      uid: decoded.uid,
+      email: decoded.email ?? "",
+      name: decoded.name ?? "",
+      phoneNumber: decoded.phone_number ?? "",
+      photoURL: decoded.picture ?? "",
+      user,
+    };
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
