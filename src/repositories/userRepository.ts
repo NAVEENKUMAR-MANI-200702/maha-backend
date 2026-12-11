@@ -17,28 +17,14 @@ export const userRepository = {
   },
 
   async getUserWithAddresses(uid: string): Promise<User | null> {
-    const items = await queryAll<Record<string, unknown>>(
-      {
-        KeyConditionExpression: "PK = :pk AND (SK = :profile OR begins_with(SK, :addr))",
-        ExpressionAttributeValues: {
-          ":pk": `USER#${uid}`,
-          ":profile": "PROFILE",
-          ":addr": "ADDRESS#",
-        },
-      },
-      false,
-    );
-
-    const profileRaw = items.find((item) => item.SK === "PROFILE");
-    if (!profileRaw) return null;
-
-    const user = stripDynamoKeys<User>(profileRaw);
-    const addresses = items
-      .filter((item) => typeof item.SK === "string" && item.SK.startsWith("ADDRESS#"))
-      .map((item) => stripDynamoKeys<Address>(item));
+    const [profile, addresses] = await Promise.all([
+      this.getProfileById(uid),
+      this.getAddresses(uid),
+    ]);
+    if (!profile) return null;
 
     return {
-      ...user,
+      ...profile,
       addresses,
     };
   },
