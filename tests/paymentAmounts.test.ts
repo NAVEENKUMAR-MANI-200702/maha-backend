@@ -256,3 +256,88 @@ describe("bug 3: Mark as Paid on a subscription records what was delivered", () 
     expect(storedPayment("pay-sub").amount).toBe(30);
   });
 });
+
+describe("bug 4: cancelling a subscription reduces the amount to the delivered days", () => {
+  it("after cancel with one delivered day, total and payment amount are 30", async () => {
+    seedOrder(subscription());
+
+    await orderService.cancelOrderCompletely({
+      orderId: "order-sub",
+      requesterUid: UID,
+      requesterRole: "user",
+    });
+
+    const saved = storedOrder("order-sub");
+    expect(saved.status).toBe("cancelled");
+    expect(saved.totalPrice).toBe(30);
+    expect(saved.orderItems[0].totalPrice).toBe(30);
+    expect(saved.paymentDetails?.amount).toBe(30);
+    expect(storedPayment("pay-sub").amount).toBe(30);
+  });
+
+  it("after the payment was marked paid, the payment stays and only the total is reduced", async () => {
+    const order = subscription();
+    order.paymentDetails = { ...order.paymentDetails!, success: true, paidAt: "2026-12-16T02:00:00.000Z", amount: 30 };
+    seedOrder(order);
+
+    await orderService.cancelOrderCompletely({
+      orderId: "order-sub",
+      requesterUid: UID,
+      requesterRole: "user",
+    });
+
+    const saved = storedOrder("order-sub");
+    expect(saved.status).toBe("cancelled");
+    expect(saved.totalPrice).toBe(30);
+    expect(saved.paymentDetails?.amount).toBe(30);
+    expect(saved.paymentDetails?.success).toBe(true);
+    expect(storedPayment("pay-sub").amount).toBe(30);
+  });
+
+  it("a paid amount that differs from the delivered value is not rewritten", async () => {
+    const order = subscription();
+    order.paymentDetails = { ...order.paymentDetails!, success: true, paidAt: "2026-12-16T02:00:00.000Z", amount: 508 };
+    seedOrder(order);
+
+    await orderService.cancelOrderCompletely({
+      orderId: "order-sub",
+      requesterUid: UID,
+      requesterRole: "user",
+    });
+
+    const saved = storedOrder("order-sub");
+    expect(saved.totalPrice).toBe(30);
+    expect(saved.paymentDetails?.amount).toBe(508);
+    expect(storedPayment("pay-sub").amount).toBe(508);
+  });
+
+  it("cancelling a one-time order leaves total and amount unchanged", async () => {
+    seedOrder(oneTimeOrder());
+
+    await orderService.cancelOrderCompletely({
+      orderId: "order-once",
+      requesterUid: UID,
+      requesterRole: "user",
+    });
+
+    const saved = storedOrder("order-once");
+    expect(saved.status).toBe("cancelled");
+    expect(saved.totalPrice).toBe(180);
+    expect(saved.paymentDetails?.amount).toBe(180);
+    expect(storedPayment("pay-once").amount).toBe(180);
+  });
+
+  it("cancelling twice gives the same values", async () => {
+    seedOrder(subscription());
+    const params = { orderId: "order-sub", requesterUid: UID, requesterRole: "user" as const };
+
+    await orderService.cancelOrderCompletely(params);
+    await orderService.cancelOrderCompletely(params);
+
+    const saved = storedOrder("order-sub");
+    expect(saved.status).toBe("cancelled");
+    expect(saved.totalPrice).toBe(30);
+    expect(saved.paymentDetails?.amount).toBe(30);
+    expect(storedPayment("pay-sub").amount).toBe(30);
+  });
+});
