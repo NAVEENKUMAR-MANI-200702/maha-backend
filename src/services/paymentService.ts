@@ -47,7 +47,6 @@ export const paymentService = {
     const paidAt = params.undo ? null : new Date().toISOString();
     const nextAmount =
       !params.undo &&
-      !order.isRecurring &&
       typeof order.deliveredPrice === "number" &&
       Number.isFinite(order.deliveredPrice) &&
       order.deliveredPrice > 0

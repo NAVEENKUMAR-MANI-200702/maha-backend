@@ -413,7 +413,9 @@ export const orderService = {
     const isFinalDelivery = order.isRecurring
       ? isDeliveryPlanComplete(order, nextDeliveryStatus)
       : true;
-    const deliveredMetrics = calculateDeliveredMetrics(order, nextDeliveryStatus);
+    const deliveredMetrics = order.isRecurring
+      ? calculateDeliveredMetrics(order, nextDeliveryStatus)
+      : { quantity: order.deliveredQuantity ?? 0, price: order.totalPrice };
 
     const nextDeliveredDates = {
       ...(order.deliveredDates ?? {}),
@@ -1114,15 +1116,34 @@ export const orderService = {
     assertOrderAccess(order, params.requesterUid, params.requesterRole);
 
     const nowIso = new Date().toISOString();
+    const delivered = Number(order.deliveredPrice ?? 0);
+    const deliveredTotal = Number.isFinite(delivered) ? Math.round(delivered * 100) / 100 : 0;
+    const reduce = order.isRecurring;
+    const paid = order.paymentDetails?.success === true;
     const updatedOrder: Order = {
       ...order,
+      ...(reduce
+        ? {
+            totalPrice: deliveredTotal,
+            orderItems: order.orderItems.map((item, i) =>
+              i === 0 ? { ...item, totalPrice: deliveredTotal } : item,
+            ),
+            ...(!paid && order.paymentDetails
+              ? { paymentDetails: { ...order.paymentDetails, amount: deliveredTotal } }
+              : {}),
+          }
+        : {}),
       status: "cancelled",
       cancelledAt: nowIso,
       cancelledBy: params.requesterRole === "admin" ? "admin" : "user",
       updatedAt: nowIso,
     };
 
-    await orderRepository.saveOrder(updatedOrder);
+    if (reduce && !paid && order.paymentId) {
+      await orderRepository.saveOrderWithPaymentAmount(updatedOrder, order.paymentId, deliveredTotal);
+    } else {
+      await orderRepository.saveOrder(updatedOrder);
+    }
     if (updatedOrder.isRecurring) {
       await deliveryRepository.syncOrderSchedule(updatedOrder);
     }
