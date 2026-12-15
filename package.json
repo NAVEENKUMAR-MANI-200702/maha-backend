@@ -13,6 +13,7 @@
     "dev:local": "tsx scripts/local/server.ts",
     "local:setup": "tsx scripts/local/setup.ts",
     "local:users": "tsx scripts/local/users.ts",
+    "local:show": "tsx scripts/local/show.ts",
     "test:local": "vitest run --config vitest.local.config.ts",
     "migrate:dry-run": "tsx scripts/migrate-firebase-to-dynamo.ts --dry-run",
     "migrate": "tsx scripts/migrate-firebase-to-dynamo.ts"

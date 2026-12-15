@@ -11,6 +11,7 @@ async function main() {
   const { createLocalTable } = await import("./table");
   type Product = import("../../src/models/domain").Product;
   const { productRepository } = await import("../../src/repositories/productRepository");
+  const { configRepository } = await import("../../src/repositories/configRepository");
 
   const client = new DynamoDBClient({
     region: env.AWS_REGION,
@@ -96,6 +97,9 @@ async function main() {
   for (const product of products) {
     await productRepository.create(product);
   }
+  // Made-up hub point (Chennai centre), never the live value.
+  const hub = await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
+  console.log(`Hub location set to ${hub.latitude}, ${hub.longitude}.`);
   console.log(
     `Local table ${env.DYNAMODB_TABLE_NAME} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
   );

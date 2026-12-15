@@ -36,8 +36,10 @@ Everything runs on this PC against Amazon DynamoDB Local (needs Java 17 or newer
    npm run dev:local                      # API on http://localhost:4000, no Firebase credentials needed
    npm run local:users                    # lists users: email, uid, role
    npm run local:users -- <email> admin   # role: user | admin | delivery-agent
+   npm run local:show -- <email> [YYYY-MM-DD]  # read-only: hub point, addresses, orders, payments, schedule rows
    npm run test:local                     # database tests on a separate table, maha-localTestDb
    ```
+   `local:setup` also saves a made-up hub point (latitude 13.0827, longitude 80.2707). On the Android emulator set the same GPS point with `adb emu geo fix 80.2707 13.0827` (longitude first).
    Token checks use the project ID `mahaas-development` and Google's public keys only.
 
 ## Provision DynamoDB Tables (`ap-south-1`)
