@@ -1120,6 +1120,10 @@ export const orderService = {
     const deliveredTotal = Number.isFinite(delivered) ? Math.round(delivered * 100) / 100 : 0;
     const reduce = order.isRecurring;
     const paid = order.paymentDetails?.success === true;
+    const closePayment = reduce && !paid && deliveredTotal <= 0;
+    const paymentCancelledAt = closePayment
+      ? (order.paymentDetails?.cancelledAt ?? nowIso)
+      : undefined;
     const updatedOrder: Order = {
       ...order,
       ...(reduce
@@ -1129,7 +1133,13 @@ export const orderService = {
               i === 0 ? { ...item, totalPrice: deliveredTotal } : item,
             ),
             ...(!paid && order.paymentDetails
-              ? { paymentDetails: { ...order.paymentDetails, amount: deliveredTotal } }
+              ? {
+                  paymentDetails: {
+                    ...order.paymentDetails,
+                    amount: deliveredTotal,
+                    ...(paymentCancelledAt ? { cancelledAt: paymentCancelledAt } : {}),
+                  },
+                }
               : {}),
           }
         : {}),
@@ -1140,7 +1150,12 @@ export const orderService = {
     };
 
     if (reduce && !paid && order.paymentId) {
-      await orderRepository.saveOrderWithPaymentAmount(updatedOrder, order.paymentId, deliveredTotal);
+      await orderRepository.saveOrderWithPaymentAmount(
+        updatedOrder,
+        order.paymentId,
+        deliveredTotal,
+        paymentCancelledAt,
+      );
     } else {
       await orderRepository.saveOrder(updatedOrder);
     }

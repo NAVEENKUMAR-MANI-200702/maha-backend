@@ -44,6 +44,13 @@ export const paymentService = {
     }
 
     const existingPayment = await paymentRepository.getById(params.paymentId);
+    if (!params.undo && (existingPayment?.cancelledAt || order.paymentDetails?.cancelledAt)) {
+      throw new AppError(
+        "This payment was cancelled with the order. Nothing is due.",
+        409,
+        "PAYMENT_CANCELLED",
+      );
+    }
     const paidAt = params.undo ? null : new Date().toISOString();
     const nextAmount =
       !params.undo &&

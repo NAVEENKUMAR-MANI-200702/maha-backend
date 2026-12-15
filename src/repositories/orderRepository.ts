@@ -107,6 +107,7 @@ export const orderRepository = {
     order: Order,
     paymentId: string,
     amount: number,
+    cancelledAt?: string,
   ): Promise<void> {
     await transactWrite([
       {
@@ -122,8 +123,12 @@ export const orderRepository = {
         Update: {
           TableName: TABLE_NAME,
           Key: { PK: `PAYMENT#${paymentId}`, SK: "METADATA" },
-          UpdateExpression: "SET amount = :amount",
-          ExpressionAttributeValues: { ":amount": amount },
+          UpdateExpression: cancelledAt
+            ? "SET amount = :amount, cancelledAt = :cancelledAt"
+            : "SET amount = :amount",
+          ExpressionAttributeValues: cancelledAt
+            ? { ":amount": amount, ":cancelledAt": cancelledAt }
+            : { ":amount": amount },
           ConditionExpression: "attribute_exists(PK)",
         },
       },
