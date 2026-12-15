@@ -1,6 +1,6 @@
 import { TABLE_NAME } from "../config/dynamodb";
 import { Address, User, UserRole } from "../models/domain";
-import { addressKeys, stripDynamoKeys, userKeys } from "../models/dynamoKeys";
+import { addressKey, addressKeys, stripDynamoKeys, userKeys } from "../models/dynamoKeys";
 import {
   batchWriteAll,
   deleteItem,
@@ -40,7 +40,7 @@ export const userRepository = {
   },
 
   async getAddressById(uid: string, addressId: string): Promise<Address | null> {
-    return getItem<Address>(addressKeys(uid, addressId));
+    return getItem<Address>(addressKey(uid, addressId));
   },
 
   async listAllUsers(): Promise<User[]> {
@@ -161,7 +161,7 @@ export const userRepository = {
         .map((other) => ({
           Update: {
             TableName: TABLE_NAME,
-            Key: addressKeys(uid, other.id),
+            Key: addressKey(uid, other.id),
             UpdateExpression: "SET isDefault = :false",
             ExpressionAttributeValues: { ":false": false },
           },
@@ -191,7 +191,7 @@ export const userRepository = {
       {
         Delete: {
           TableName: TABLE_NAME,
-          Key: addressKeys(uid, addressId),
+          Key: addressKey(uid, addressId),
         },
       },
     ];
@@ -202,7 +202,7 @@ export const userRepository = {
         transactItems.push({
           Update: {
             TableName: TABLE_NAME,
-            Key: addressKeys(uid, addr.id),
+            Key: addressKey(uid, addr.id),
             UpdateExpression: "SET isDefault = :val",
             ExpressionAttributeValues: { ":val": shouldBeDefault },
           },
@@ -221,7 +221,7 @@ export const userRepository = {
     const transactItems = addresses.map((addr) => ({
       Update: {
         TableName: TABLE_NAME,
-        Key: addressKeys(uid, addr.id),
+        Key: addressKey(uid, addr.id),
         UpdateExpression: "SET isDefault = :val",
         ExpressionAttributeValues: { ":val": addr.id === addressId },
       },

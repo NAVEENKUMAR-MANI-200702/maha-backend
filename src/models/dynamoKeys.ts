@@ -27,9 +27,15 @@ export const userKeys = (uid: string, role: UserRole, createdAt: string) => ({
   entityType: ENTITY_TYPES.USER,
 });
 
-export const addressKeys = (uid: string, addressId: string) => ({
+// addressKey: only PK + SK, for use as a DynamoDB Key (Get/Update/Delete).
+// addressKeys: key plus entityType, for the stored Item (Put).
+export const addressKey = (uid: string, addressId: string) => ({
   PK: `USER#${uid}`,
   SK: `ADDRESS#${addressId}`,
+});
+
+export const addressKeys = (uid: string, addressId: string) => ({
+  ...addressKey(uid, addressId),
   entityType: ENTITY_TYPES.ADDRESS,
 });
 
