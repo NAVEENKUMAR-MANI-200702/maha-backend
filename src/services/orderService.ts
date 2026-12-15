@@ -413,7 +413,9 @@ export const orderService = {
     const isFinalDelivery = order.isRecurring
       ? isDeliveryPlanComplete(order, nextDeliveryStatus)
       : true;
-    const deliveredMetrics = calculateDeliveredMetrics(order, nextDeliveryStatus);
+    const deliveredMetrics = order.isRecurring
+      ? calculateDeliveredMetrics(order, nextDeliveryStatus)
+      : { quantity: order.deliveredQuantity ?? 0, price: order.totalPrice };
 
     const nextDeliveredDates = {
       ...(order.deliveredDates ?? {}),
