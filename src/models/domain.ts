@@ -84,6 +84,8 @@ export interface Payment {
   paidAt: string | null;
   success: boolean;
   createdAt?: string;
+  // set when an unpaid payment is closed because its order was cancelled with nothing delivered
+  cancelledAt?: string | null;
 }
 
 export interface OrderPricingSnapshot {

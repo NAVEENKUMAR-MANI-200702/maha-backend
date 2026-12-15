@@ -341,3 +341,127 @@ describe("bug 4: cancelling a subscription reduces the amount to the delivered d
     expect(storedPayment("pay-sub").amount).toBe(30);
   });
 });
+
+/** Priya: subscription 16-31 Dec, cancelled on 15 Dec before any delivery. */
+function undeliveredSubscription(): Order {
+  const order = subscription();
+  order.deliveredPrice = 0;
+  order.deliveredQuantity = 0;
+  order.deliveredDates = {};
+  for (const date of Object.keys(order.deliveryStatus ?? {})) {
+    order.deliveryStatus![date].morning = { ...order.deliveryStatus![date].morning!, status: "pending", deliveredBy: "N/A", deliveredAt: null, note: "N/A" };
+  }
+  return order;
+}
+
+describe("M1: cancel with nothing delivered closes the payment", () => {
+  const cancelParams = { orderId: "order-sub", requesterUid: UID, requesterRole: "user" as const };
+  const markPaidParams = { orderId: "order-sub", userId: UID, paymentId: "pay-sub", undo: false };
+
+  it("deliveredPrice 0: keeps the payment and closes it with cancelledAt", async () => {
+    seedOrder(undeliveredSubscription());
+
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    const payment = storedPayment("pay-sub");
+    const order = storedOrder("order-sub");
+    expect(order.status).toBe("cancelled");
+    expect(order.totalPrice).toBe(0);
+    expect(payment).toBeDefined();
+    expect(payment.success).toBe(false);
+    expect(payment.amount).toBe(0);
+    expect(payment.cancelledAt).toEqual(expect.any(String));
+    expect(order.paymentDetails?.cancelledAt).toBe(payment.cancelledAt);
+  });
+
+  it("deliveredPrice undefined: same result", async () => {
+    const order = undeliveredSubscription();
+    delete (order as Partial<Order>).deliveredPrice;
+    seedOrder(order);
+
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    const payment = storedPayment("pay-sub");
+    expect(storedOrder("order-sub").status).toBe("cancelled");
+    expect(payment.success).toBe(false);
+    expect(payment.amount).toBe(0);
+    expect(payment.cancelledAt).toEqual(expect.any(String));
+    expect(storedOrder("order-sub").paymentDetails?.cancelledAt).toBe(payment.cancelledAt);
+  });
+
+  it("mark-paid refuses a closed payment with 409 PAYMENT_CANCELLED and writes nothing", async () => {
+    seedOrder(undeliveredSubscription());
+    await orderService.cancelOrderCompletely(cancelParams);
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockClear();
+
+    await expect(paymentService.updatePaymentStatus(markPaidParams)).rejects.toMatchObject({
+      statusCode: 409,
+      code: "PAYMENT_CANCELLED",
+    });
+
+    expect(storedPayment("pay-sub").success).toBe(false);
+    expect(storedPayment("pay-sub").paidAt ?? null).toBeNull();
+    expect(storedOrder("order-sub").paymentDetails?.success).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("undo after cancel is rejected with 409", async () => {
+    seedOrder(undeliveredSubscription());
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    await expect(
+      paymentService.updatePaymentStatus({ ...markPaidParams, undo: true }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it("cancelling twice keeps the first cancelledAt", async () => {
+    seedOrder(undeliveredSubscription());
+    await orderService.cancelOrderCompletely(cancelParams);
+    const first = storedPayment("pay-sub").cancelledAt;
+    expect(first).toEqual(expect.any(String));
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    expect(storedPayment("pay-sub").cancelledAt).toBe(first);
+    expect(storedOrder("order-sub").paymentDetails?.cancelledAt).toBe(first);
+  });
+
+  it("regression: partial delivery (30) is not closed and can be marked paid", async () => {
+    seedOrder(subscription());
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    expect(storedPayment("pay-sub").amount).toBe(30);
+    expect(storedPayment("pay-sub").cancelledAt).toBeUndefined();
+    expect(storedOrder("order-sub").paymentDetails?.cancelledAt).toBeUndefined();
+
+    const result = await paymentService.updatePaymentStatus(markPaidParams);
+    expect(result.payment.success).toBe(true);
+    expect(result.payment.amount).toBe(30);
+  });
+
+  it("regression: a paid subscription with nothing delivered leaves the payment untouched", async () => {
+    const order = undeliveredSubscription();
+    order.paymentDetails = { ...order.paymentDetails!, success: true, paidAt: "2026-12-15T07:00:00.000Z", amount: 508 };
+    seedOrder(order);
+
+    await orderService.cancelOrderCompletely(cancelParams);
+
+    const payment = storedPayment("pay-sub");
+    expect(payment.success).toBe(true);
+    expect(payment.amount).toBe(508);
+    expect(payment.cancelledAt).toBeUndefined();
+    expect(storedOrder("order-sub").paymentDetails?.cancelledAt).toBeUndefined();
+  });
+
+  it("regression: a one-time order cancel is not closed", async () => {
+    seedOrder(oneTimeOrder());
+
+    await orderService.cancelOrderCompletely({ orderId: "order-once", requesterUid: UID, requesterRole: "user" });
+
+    expect(storedPayment("pay-once").amount).toBe(180);
+    expect(storedPayment("pay-once").cancelledAt).toBeUndefined();
+    expect(storedOrder("order-once").paymentDetails?.cancelledAt).toBeUndefined();
+  });
+});
