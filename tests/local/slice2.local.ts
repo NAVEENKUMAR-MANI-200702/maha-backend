@@ -499,7 +499,7 @@ describe("slice 2 on a real DynamoDB engine", () => {
     }
   });
 
-  it("P1: marking a subscription paid after one delivery keeps the planned amount (known gap G4)", async () => {
+  it("P1: marking a subscription paid after one delivery records the delivered value", async () => {
     const { uid, order } = await approvedSubscription("p1");
     await deliveryService.updateDeliveryBatch({
       orderIds: [order.id],
@@ -523,8 +523,7 @@ describe("slice 2 on a real DynamoDB engine", () => {
     const stored = await reload(order.id);
     expect(payment.success).toBe(true);
     expect(payment.paidAt).not.toBeNull();
-    expect(payment.amount).toBe(30 * SUB_DAYS);
-    expect(payment.amount).not.toBe(30);
+    expect(payment.amount).toBe(30);
     expect(stored.deliveredPrice).toBe(30);
     expect(stored.paymentDetails).toMatchObject({
       id: payment.id,
