@@ -200,3 +200,59 @@ describe("bug 2: a delivered one-time order must have a payable delivered value"
     expect(saved.deliveredPrice).toBe(180);
   });
 });
+
+describe("bug 3: Mark as Paid on a subscription records what was delivered", () => {
+  it("records the delivered value (30), not the planned month (508)", async () => {
+    seedOrder(subscription());
+
+    const result = await paymentService.updatePaymentStatus({
+      orderId: "order-sub",
+      userId: UID,
+      paymentId: "pay-sub",
+      undo: false,
+    });
+
+    expect(result.payment.success).toBe(true);
+    expect(result.payment.amount).toBe(30);
+    expect(storedPayment("pay-sub").amount).toBe(30);
+    expect(storedOrder("order-sub").paymentDetails?.amount).toBe(30);
+  });
+
+  it("keeps the existing amount when nothing has been delivered yet", async () => {
+    const order = subscription();
+    order.deliveredPrice = 0;
+    seedOrder(order);
+
+    const result = await paymentService.updatePaymentStatus({
+      orderId: "order-sub",
+      userId: UID,
+      paymentId: "pay-sub",
+      undo: false,
+    });
+
+    expect(result.payment.success).toBe(true);
+    expect(result.payment.amount).toBe(508);
+  });
+
+  it("undo keeps the amount and sets success false", async () => {
+    seedOrder(subscription());
+    await paymentService.updatePaymentStatus({
+      orderId: "order-sub",
+      userId: UID,
+      paymentId: "pay-sub",
+      undo: false,
+    });
+
+    const result = await paymentService.updatePaymentStatus({
+      orderId: "order-sub",
+      userId: UID,
+      paymentId: "pay-sub",
+      undo: true,
+    });
+
+    expect(result.payment.success).toBe(false);
+    expect(result.payment.amount).toBe(30);
+    expect(storedPayment("pay-sub").success).toBe(false);
+    expect(storedPayment("pay-sub").amount).toBe(30);
+  });
+});
