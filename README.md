@@ -21,6 +21,25 @@ Standalone Node.js + TypeScript + Express REST API backed by **AWS DynamoDB** (`
    npm run dev
    ```
 
+## Run locally without AWS
+
+Everything runs on this PC against Amazon DynamoDB Local (needs Java 17 or newer). The scripts in `scripts/local/` force a fake AWS key, the endpoint `http://127.0.0.1:8000` and a table starting with `maha-local`, and refuse to run otherwise. Never use plain `npm run dev` for this: it defaults to the staging table.
+
+1. Download DynamoDB Local from the AWS docs page "DynamoDBLocal.DownloadingAndRunning" (the `.zip` and its `.sha256`), compare the checksum, and extract it to a folder outside the repo, for example `%LOCALAPPDATA%\dynamodb-local`. Create a `data` folder in it.
+2. Start the database from that folder (it also listens on the local network, so refuse any firewall prompt):
+   ```powershell
+   java "-Djava.library.path=./DynamoDBLocal_lib" -Xmx256m -jar DynamoDBLocal.jar -sharedDb -dbPath ./data -port 8000 -disableTelemetry
+   ```
+3. In `maha-backend/`:
+   ```bash
+   npm run local:setup                    # creates table maha-localDb and loads sample products (safe to repeat)
+   npm run dev:local                      # API on http://localhost:4000, no Firebase credentials needed
+   npm run local:users                    # lists users: email, uid, role
+   npm run local:users -- <email> admin   # role: user | admin | delivery-agent
+   npm run test:local                     # database tests on a separate table, maha-localTestDb
+   ```
+   Token checks use the project ID `mahaas-development` and Google's public keys only.
+
 ## Provision DynamoDB Tables (`ap-south-1`)
 
 ```powershell
