@@ -15,7 +15,7 @@ const clone = () => JSON.parse(JSON.stringify(fakeCoverage));
 
 describe("findCoverageArea (fake fixture)", () => {
   const coverage = load();
-  const vectors: Array<[string, number, number, string | null]> = [
+  const vectors: [string, number, number, string | null][] = [
     ["inside the outer ring", 11.07, 76.95, "fake-a"],
     ["inside the hole", 11.02, 77.0, null],
     ["on the outer edge", 11.1, 77.0, "fake-a"],
@@ -64,7 +64,7 @@ describe("parseCoverage", () => {
     }
   });
 
-  const rejects: Array<[string, (data: any) => unknown]> = [
+  const rejects: [string, (data: any) => unknown][] = [
     ["null input", () => null],
     ["not a FeatureCollection", (d) => ({ ...d, type: "Feature" })],
     ["empty features", (d) => ({ ...d, features: [] })],
