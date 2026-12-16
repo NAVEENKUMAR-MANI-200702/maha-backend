@@ -1,0 +1,58 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "fake-a",
+        "name": "FAKE TEST AREA - NOT REAL",
+        "city": "Coimbatore",
+        "state": "Tamil Nadu",
+        "country": "India"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [76.9, 10.95],
+            [77.1, 10.95],
+            [77.1, 11.1],
+            [76.9, 11.1],
+            [76.9, 10.95]
+          ],
+          [
+            [76.98, 11.0],
+            [77.02, 11.0],
+            [77.02, 11.04],
+            [76.98, 11.04],
+            [76.98, 11.0]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "fake-b",
+        "name": "FAKE TEST AREA - NOT REAL",
+        "city": "Coimbatore",
+        "state": "Tamil Nadu",
+        "country": "India"
+      },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [
+            [
+              [77.2, 11.2],
+              [77.25, 11.2],
+              [77.25, 11.25],
+              [77.2, 11.25],
+              [77.2, 11.2]
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}
