@@ -16,7 +16,8 @@
     "local:show": "tsx scripts/local/show.ts",
     "test:local": "vitest run --config vitest.local.config.ts",
     "migrate:dry-run": "tsx scripts/migrate-firebase-to-dynamo.ts --dry-run",
-    "migrate": "tsx scripts/migrate-firebase-to-dynamo.ts"
+    "migrate": "tsx scripts/migrate-firebase-to-dynamo.ts",
+    "local:coverage": "tsx scripts/local/coverage.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.750.0",

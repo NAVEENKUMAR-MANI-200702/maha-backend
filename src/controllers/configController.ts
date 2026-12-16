@@ -22,4 +22,29 @@ export const configController = {
       next(error);
     }
   },
+
+  async getCoverage(_req: Request, res: Response, next: NextFunction) {
+    try {
+      res.json({ data: await configService.getCoverage() });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async setCoverage(req: Request, res: Response, next: NextFunction) {
+    try {
+      res.json({ data: await configService.setCoverage(req.body) });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async deleteCoverage(_req: Request, res: Response, next: NextFunction) {
+    try {
+      await configService.deleteCoverage();
+      res.json({ data: null });
+    } catch (error) {
+      next(error);
+    }
+  },
 };
