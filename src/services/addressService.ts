@@ -12,7 +12,45 @@ import {
   ADDRESS_DECLINED_MESSAGE,
   reconcileDeliverySchedule,
 } from "../utils/pricing";
+import { CoverageArea, findCoverageArea } from "../utils/geoCoverage";
+import { configService } from "./configService";
 import { notificationService } from "./notificationService";
+
+const OUTSIDE_COVERAGE_MESSAGE =
+  "Sorry! We currently deliver only within selected areas of Coimbatore. Please select a location inside the highlighted area.";
+
+// Coverage off (nothing configured) returns null and nothing changes.
+// Coverage on: the point must exist and fall inside an area; the matched area
+// then decides city, state and country.
+async function matchCoverageArea(point: {
+  latitude?: string;
+  longitude?: string;
+}): Promise<CoverageArea | null> {
+  const coverage = await configService.getParsedCoverage();
+  if (!coverage) return null;
+
+  const hasPoint =
+    Boolean(point.latitude?.trim()) && Boolean(point.longitude?.trim());
+  const latitude = hasPoint ? Number(point.latitude) : Number.NaN;
+  const longitude = hasPoint ? Number(point.longitude) : Number.NaN;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+    throw new AppError(
+      "Select your delivery location on the map.",
+      400,
+      "ADDRESS_LOCATION_REQUIRED",
+    );
+  }
+
+  const area = findCoverageArea(coverage, latitude, longitude);
+  if (!area) {
+    throw new AppError(OUTSIDE_COVERAGE_MESSAGE, 422, "ADDRESS_OUTSIDE_COVERAGE");
+  }
+  return area;
+}
+
+const samePoint = (a: Address, b: Address) =>
+  Number(a.latitude) === Number(b.latitude) &&
+  Number(a.longitude) === Number(b.longitude);
 
 export const addressService = {
   async addAddress(
@@ -20,12 +58,14 @@ export const addressService = {
     addressInput: Omit<Address, "id" | "isApproved" | "createdAt" | "updatedAt">,
     setAsDefault = false,
   ) {
+    const area = await matchCoverageArea(addressInput);
     const existingAddresses = await userRepository.getAddresses(uid);
     const shouldBeDefault = setAsDefault || existingAddresses.length === 0;
     const now = new Date().toISOString();
 
     const newAddress: Address = {
       ...addressInput,
+      ...(area ? { city: area.city, state: area.state, country: area.country } : {}),
       id: randomUUID(),
       isDefault: shouldBeDefault,
       isApproved: "pending",
@@ -59,10 +99,17 @@ export const addressService = {
       throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
     }
 
+    const merged: Address = { ...existing, ...updates };
+    const pointChanged =
+      !existing.latitude || !existing.longitude || !samePoint(existing, merged);
+    // Saved points outside the area stay editable while the point is unchanged.
+    const area = pointChanged ? await matchCoverageArea(merged) : null;
+
     const allAddresses = await userRepository.getAddresses(uid);
     const updatedAddress: Address = {
       ...existing,
       ...updates,
+      ...(area ? { city: area.city, state: area.state, country: area.country } : {}),
       id: addressId,
       // Any user edit requires admin re-review
       isApproved: "pending",
