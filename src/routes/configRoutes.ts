@@ -22,4 +22,21 @@ router.put(
   configController.setHubLocation,
 );
 
+router.get("/coverage", configController.getCoverage);
+
+// The body is validated by configService.setCoverage (parseCoverage), not Zod.
+router.put(
+  "/coverage",
+  authenticate,
+  requireRole("admin"),
+  configController.setCoverage,
+);
+
+router.delete(
+  "/coverage",
+  authenticate,
+  requireRole("admin"),
+  configController.deleteCoverage,
+);
+
 export default router;

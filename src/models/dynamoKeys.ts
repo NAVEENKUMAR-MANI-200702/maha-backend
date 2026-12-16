@@ -15,6 +15,7 @@ export const ENTITY_TYPES = {
   DELIVERY_SLOT: "DELIVERY_SLOT",
   PAYMENT: "PAYMENT",
   LOCATION_CONFIG: "LOCATION_CONFIG",
+  COVERAGE_CONFIG: "COVERAGE_CONFIG",
 } as const;
 
 export const userKeys = (uid: string, role: UserRole, createdAt: string) => ({
@@ -101,6 +102,12 @@ export const locationConfigKeys = () => ({
   PK: "CONFIG#LOCATION",
   SK: "GLOBAL",
   entityType: ENTITY_TYPES.LOCATION_CONFIG,
+});
+
+export const coverageConfigKeys = () => ({
+  PK: "CONFIG#COVERAGE",
+  SK: "GLOBAL",
+  entityType: ENTITY_TYPES.COVERAGE_CONFIG,
 });
 
 const INTERNAL_KEYS = new Set([

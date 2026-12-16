@@ -2,8 +2,10 @@ import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
+import { configRepository } from "../src/repositories/configRepository";
 import { productRepository } from "../src/repositories/productRepository";
 import { userRepository } from "../src/repositories/userRepository";
+import fakeCoverage from "./fixtures/fake-coverage.json";
 
 function invokeApp(
   app: ReturnType<typeof createApp>,
@@ -27,6 +29,10 @@ function invokeApp(
 
     if (options.body !== undefined) {
       req.headers["content-type"] = "application/json";
+      // The fake request has no real stream, so hand the parsed body over and
+      // tell express.json() it has already run.
+      req._body = true;
+      req.body = JSON.parse(JSON.stringify(options.body));
     }
 
     const chunks: Buffer[] = [];
@@ -152,5 +158,114 @@ describe("Express API routes", () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe("FORBIDDEN");
+  });
+});
+
+describe("Coverage config routes", () => {
+  const app = createApp();
+  const auth = { Authorization: "Bearer valid-token" };
+
+  function signInAs(role: "admin" | "user") {
+    vi.spyOn(firebaseAdmin, "verifyFirebaseIdToken").mockResolvedValue({
+      uid: `${role}-1`,
+      email: `${role}@example.com`,
+    } as never);
+    vi.spyOn(userRepository, "getProfileById").mockResolvedValue({
+      id: `${role}-1`,
+      uid: `${role}-1`,
+      name: role,
+      email: `${role}@example.com`,
+      notificationToken: "",
+      role,
+      phoneNumber: "",
+      photoURL: "",
+      isBlocked: false,
+    });
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("GET /api/config/coverage is public and returns null when unset", async () => {
+    vi.spyOn(configRepository, "getCoverage").mockResolvedValue(null);
+    const res = await invokeApp(app, { method: "GET", url: "/api/config/coverage" });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: null });
+  });
+
+  it("GET /api/config/coverage returns the stored GeoJSON", async () => {
+    vi.spyOn(configRepository, "getCoverage").mockResolvedValue(fakeCoverage);
+    const res = await invokeApp(app, { method: "GET", url: "/api/config/coverage" });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual(fakeCoverage);
+  });
+
+  it("PUT /api/config/coverage stores valid GeoJSON for an admin", async () => {
+    signInAs("admin");
+    const setSpy = vi
+      .spyOn(configRepository, "setCoverage")
+      .mockImplementation(async (value) => value);
+    const res = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/config/coverage",
+      headers: auth,
+      body: fakeCoverage,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual(fakeCoverage);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("PUT /api/config/coverage is forbidden for a normal user", async () => {
+    signInAs("user");
+    const setSpy = vi.spyOn(configRepository, "setCoverage");
+    const res = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/config/coverage",
+      headers: auth,
+      body: fakeCoverage,
+    });
+    expect(res.status).toBe(403);
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it("PUT /api/config/coverage rejects invalid GeoJSON with INVALID_COVERAGE", async () => {
+    signInAs("admin");
+    const setSpy = vi.spyOn(configRepository, "setCoverage");
+    const res = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/config/coverage",
+      headers: auth,
+      body: { type: "FeatureCollection", features: [] },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("INVALID_COVERAGE");
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it("DELETE /api/config/coverage clears the coverage for an admin", async () => {
+    signInAs("admin");
+    const delSpy = vi.spyOn(configRepository, "deleteCoverage").mockResolvedValue();
+    const res = await invokeApp(app, {
+      method: "DELETE",
+      url: "/api/config/coverage",
+      headers: auth,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: null });
+    expect(delSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("DELETE /api/config/coverage is forbidden for a normal user", async () => {
+    signInAs("user");
+    const delSpy = vi.spyOn(configRepository, "deleteCoverage");
+    const res = await invokeApp(app, {
+      method: "DELETE",
+      url: "/api/config/coverage",
+      headers: auth,
+    });
+    expect(res.status).toBe(403);
+    expect(delSpy).not.toHaveBeenCalled();
   });
 });
