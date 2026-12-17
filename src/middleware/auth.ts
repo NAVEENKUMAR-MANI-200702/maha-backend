@@ -2,6 +2,10 @@ import { NextFunction, Request, Response } from "express";
 import { verifyFirebaseIdToken } from "../config/firebaseAdmin";
 import { User } from "../models/domain";
 import { userRepository } from "../repositories/userRepository";
+import {
+  isBackendIssuedToken,
+  verifyBackendAccessToken,
+} from "../utils/tokens";
 import { AppError } from "./errorHandler";
 
 export interface AuthContext {
@@ -29,7 +33,11 @@ export async function authenticate(
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      throw new AppError("Missing or invalid Authorization header", 401, "UNAUTHORIZED");
+      throw new AppError(
+        "Missing or invalid Authorization header",
+        401,
+        "UNAUTHORIZED",
+      );
     }
 
     const token = authHeader.slice(7).trim();
@@ -37,11 +45,37 @@ export async function authenticate(
       throw new AppError("Empty authentication token", 401, "UNAUTHORIZED");
     }
 
+    if (isBackendIssuedToken(token)) {
+      const payload = verifyBackendAccessToken(token);
+      if (!payload) {
+        throw new AppError(
+          "Invalid or expired session token",
+          401,
+          "TOKEN_EXPIRED",
+        );
+      }
+
+      const user = await userRepository.getProfileById(payload.sub);
+      req.auth = {
+        uid: payload.sub,
+        email: user?.email ?? "",
+        name: user?.fullName || user?.name || "",
+        phoneNumber: user?.phoneNumber ?? "",
+        photoURL: user?.profileImage || user?.photoURL || "",
+        user,
+      };
+      return next();
+    }
+
     let decoded;
     try {
       decoded = await verifyFirebaseIdToken(token);
     } catch {
-      throw new AppError("Invalid or expired authentication token", 401, "UNAUTHORIZED");
+      throw new AppError(
+        "Invalid or expired authentication token",
+        401,
+        "UNAUTHORIZED",
+      );
     }
 
     const user = await userRepository.getProfileById(decoded.uid);

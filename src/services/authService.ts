@@ -1,0 +1,962 @@
+import { randomUUID } from "node:crypto";
+import { createFirebaseCustomToken } from "../config/firebaseAdmin";
+import { AppError } from "../middleware/errorHandler";
+import {
+  AuthProvider,
+  OtpPurpose,
+  PublicUser,
+  User,
+} from "../models/domain";
+import { authRepository } from "../repositories/authRepository";
+import { userRepository } from "../repositories/userRepository";
+import { assertPasswordStrength, hashPassword, verifyPassword } from "../utils/password";
+import { maskPhoneNumber, normalizePhoneToE164 } from "../utils/phone";
+import {
+  generateOpaqueToken,
+  generateOtpCode,
+  generateSalt,
+  hashOpaqueToken,
+  hashOtpCode,
+  signAccessToken,
+  timingSafeHexEquals,
+} from "../utils/tokens";
+import { smsProviderRegistry } from "./sms/smsProvider";
+
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_PROOF_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+async function enforceRateLimit(params: {
+  scope: string;
+  identifier: string;
+  limit: number;
+  windowMs: number;
+  errorMessage?: string;
+}) {
+  const result = await authRepository.consumeRateLimit(params);
+  if (!result.allowed) {
+    throw new AppError(
+      params.errorMessage ??
+        `Too many attempts. Please try again in ${result.retryAfterSeconds} seconds.`,
+      429,
+      "RATE_LIMITED",
+      { retryAfterSeconds: result.retryAfterSeconds },
+    );
+  }
+}
+
+async function issueOtpForPhone(params: {
+  purpose: OtpPurpose;
+  phoneNumber: string;
+  uid?: string | null;
+  clientIp: string;
+}) {
+  await enforceRateLimit({
+    scope: "ip_otp",
+    identifier: params.clientIp || "unknown",
+    limit: 20,
+    windowMs: 15 * 60 * 1000,
+    errorMessage: "Too many OTP requests from this network. Please wait a few minutes.",
+  });
+
+  await enforceRateLimit({
+    scope: `otp_send_${params.purpose}`,
+    identifier: params.phoneNumber,
+    limit: 5,
+    windowMs: 15 * 60 * 1000,
+    errorMessage: "OTP send limit reached for this number. Please try again later.",
+  });
+
+  const existing = await authRepository.getOtpChallenge(
+    params.purpose,
+    params.phoneNumber,
+  );
+  const now = Date.now();
+  if (existing && !existing.consumedAt && existing.cooldownUntil > now) {
+    const retryAfterSeconds = Math.ceil((existing.cooldownUntil - now) / 1000);
+    throw new AppError(
+      `Please wait ${retryAfterSeconds} seconds before requesting another OTP.`,
+      429,
+      "OTP_COOLDOWN",
+      { retryAfterSeconds },
+    );
+  }
+
+  const otp = generateOtpCode();
+  const salt = generateSalt();
+  const expiresAt = now + OTP_EXPIRY_MS;
+  const otpHash = hashOtpCode({
+    otp,
+    salt,
+    purpose: params.purpose,
+    phoneNumber: params.phoneNumber,
+  });
+
+  const providerResult = await smsProviderRegistry.getProvider().sendOtp({
+    phoneNumber: params.phoneNumber,
+    otp,
+    purpose: params.purpose,
+    expiresInMinutes: 5,
+  });
+
+  await authRepository.saveOtpChallenge({
+    purpose: params.purpose,
+    phoneNumber: params.phoneNumber,
+    uid: params.uid ?? null,
+    salt,
+    otpHash,
+    expiresAt,
+    ttl: Math.ceil(expiresAt / 1000) + 60,
+    attempts: 0,
+    maxAttempts: OTP_MAX_ATTEMPTS,
+    resendCount: (existing?.resendCount ?? 0) + 1,
+    lastSentAt: now,
+    cooldownUntil: now + OTP_RESEND_COOLDOWN_MS,
+    consumedAt: null,
+  });
+
+  return {
+    phoneNumber: params.phoneNumber,
+    maskedPhone: maskPhoneNumber(params.phoneNumber),
+    cooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+    expiresInSeconds: Math.round(OTP_EXPIRY_MS / 1000),
+    provider: providerResult.provider,
+  };
+}
+
+async function verifyChallengeCode(params: {
+  purpose: OtpPurpose;
+  phoneNumber: string;
+  otp: string;
+  expectedUid?: string;
+}) {
+  const challenge = await authRepository.getOtpChallenge(
+    params.purpose,
+    params.phoneNumber,
+  );
+  if (!challenge) {
+    throw new AppError(
+      "Verification code not found. Please request a new OTP.",
+      400,
+      "OTP_NOT_FOUND",
+    );
+  }
+  if (challenge.consumedAt) {
+    throw new AppError(
+      "This verification code has already been used. Please request a new OTP.",
+      400,
+      "OTP_ALREADY_USED",
+    );
+  }
+  if (Date.now() > challenge.expiresAt) {
+    throw new AppError(
+      "Verification code has expired. Please request a new OTP.",
+      400,
+      "OTP_EXPIRED",
+    );
+  }
+  if (
+    params.expectedUid &&
+    challenge.uid &&
+    challenge.uid !== params.expectedUid
+  ) {
+    throw new AppError(
+      "This verification code belongs to a different session. Please request a new OTP.",
+      403,
+      "OTP_SESSION_MISMATCH",
+    );
+  }
+  if (challenge.attempts >= challenge.maxAttempts) {
+    throw new AppError(
+      "Too many incorrect OTP attempts. Please request a new OTP.",
+      429,
+      "OTP_MAX_ATTEMPTS",
+    );
+  }
+
+  const submittedHash = hashOtpCode({
+    otp: params.otp.trim(),
+    salt: challenge.salt,
+    purpose: params.purpose,
+    phoneNumber: params.phoneNumber,
+  });
+
+  if (!timingSafeHexEquals(submittedHash, challenge.otpHash)) {
+    const nextAttempts = challenge.attempts + 1;
+    await authRepository.incrementOtpAttempts(
+      params.purpose,
+      params.phoneNumber,
+      nextAttempts,
+    );
+    const remaining = Math.max(0, challenge.maxAttempts - nextAttempts);
+    if (remaining === 0) {
+      throw new AppError(
+        "Maximum OTP verification attempts exceeded. Please request a new code.",
+        429,
+        "OTP_MAX_ATTEMPTS",
+        { remainingAttempts: 0 },
+      );
+    }
+    throw new AppError(
+      `Incorrect verification code. ${remaining} attempt(s) remaining.`,
+      400,
+      "INVALID_OTP",
+      { remainingAttempts: remaining },
+    );
+  }
+
+  return challenge;
+}
+
+async function createSessionBundle(user: PublicUser) {
+  const { token: accessToken, expiresIn } = signAccessToken({
+    uid: user.uid,
+    role: user.role,
+    phoneVerified: user.phoneVerified === true,
+  });
+
+  const rawSecret = generateOpaqueToken();
+  const refreshTokenHash = hashOpaqueToken(rawSecret);
+  const now = Date.now();
+  const expiresAt = now + REFRESH_TOKEN_TTL_MS;
+
+  await authRepository.saveRefreshSession({
+    uid: user.uid,
+    tokenHash: refreshTokenHash,
+    expiresAt,
+    ttl: Math.ceil(expiresAt / 1000) + 60,
+    revokedAt: null,
+    createdAt: new Date(now).toISOString(),
+  });
+
+  const customToken = await createFirebaseCustomToken(user.uid);
+  const addresses =
+    user.addresses ?? (await userRepository.getAddresses(user.uid));
+
+  return {
+    customToken,
+    accessToken,
+    refreshToken: `${user.uid}.${rawSecret}`,
+    expiresIn,
+    user: {
+      ...user,
+      addresses,
+    },
+  };
+}
+
+export const authService = {
+  async checkPhoneAvailability(rawPhone: string, countryCode = "+91") {
+    const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+
+    if (!owner) {
+      return {
+        phoneNumber,
+        maskedPhone: maskPhoneNumber(phoneNumber),
+        status: "available" as const,
+        hasPassword: false,
+      };
+    }
+
+    if (!owner.verified) {
+      return {
+        phoneNumber,
+        maskedPhone: maskPhoneNumber(phoneNumber),
+        status: "unverified" as const,
+        hasPassword: false,
+      };
+    }
+
+    const user = await authRepository.getInternalUserById(owner.uid);
+    return {
+      phoneNumber,
+      maskedPhone: maskPhoneNumber(phoneNumber),
+      status: "verified" as const,
+      hasPassword: Boolean(user?.passwordHash),
+    };
+  },
+
+  async signupSendOtp(rawPhone: string, countryCode = "+91", clientIp = "") {
+    const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+
+    if (owner?.verified) {
+      throw new AppError(
+        "This mobile number is already registered. Please log in instead.",
+        409,
+        "PHONE_ALREADY_REGISTERED",
+      );
+    }
+
+    return issueOtpForPhone({
+      purpose: "signup",
+      phoneNumber,
+      uid: owner?.uid ?? null,
+      clientIp,
+    });
+  },
+
+  async signupVerifyOtp(
+    rawPhone: string,
+    countryCode = "+91",
+    otp: string,
+    clientIp = "",
+  ) {
+    await enforceRateLimit({
+      scope: "ip_otp_verify",
+      identifier: clientIp || "unknown",
+      limit: 30,
+      windowMs: 15 * 60 * 1000,
+    });
+
+    const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (owner?.verified) {
+      throw new AppError(
+        "This mobile number is already registered. Please log in instead.",
+        409,
+        "PHONE_ALREADY_REGISTERED",
+      );
+    }
+
+    await verifyChallengeCode({
+      purpose: "signup",
+      phoneNumber,
+      otp,
+    });
+
+    const rawProof = generateOpaqueToken();
+    const proofTokenHash = hashOpaqueToken(rawProof);
+    const now = Date.now();
+    const expiresAt = now + OTP_PROOF_EXPIRY_MS;
+
+    await authRepository.consumeOtpAndCreateProof({
+      purpose: "signup",
+      phoneNumber,
+      uid: null,
+      proofTokenHash,
+      proofExpiresAt: expiresAt,
+      proofTtl: Math.ceil(expiresAt / 1000) + 60,
+      nowIso: new Date(now).toISOString(),
+    });
+
+    return {
+      phoneNumber,
+      maskedPhone: maskPhoneNumber(phoneNumber),
+      phoneVerified: true,
+      verificationToken: rawProof,
+      expiresInSeconds: Math.round(OTP_PROOF_EXPIRY_MS / 1000),
+    };
+  },
+
+  async signupComplete(params: {
+    verificationToken: string;
+    phoneNumber: string;
+    countryCode?: string;
+    password: string;
+    confirmPassword: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    if (params.password !== params.confirmPassword) {
+      throw new AppError(
+        "Passwords do not match.",
+        400,
+        "PASSWORD_MISMATCH",
+      );
+    }
+    assertPasswordStrength(params.password);
+    const passwordHash = await hashPassword(params.password);
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const uid = `phone_${randomUUID()}`;
+    const newUser: User = {
+      id: uid,
+      uid,
+      name: "",
+      fullName: "",
+      email: "",
+      notificationToken: "",
+      role: "user",
+      phoneNumber,
+      phoneVerified: true,
+      phoneVerifiedAt: nowIso,
+      authProviders: ["phone"],
+      passwordHash,
+      photoURL: "",
+      profileImage: "",
+      address: null,
+      profileCompleted: false,
+      isBlocked: false,
+      notificationsEnabled: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const proofTokenHash = hashOpaqueToken(params.verificationToken);
+    await authRepository.createPhoneUserTransaction({
+      user: newUser,
+      proofTokenHash,
+      nowMs,
+      nowIso,
+    });
+
+    const createdProfile = await userRepository.getUserWithAddresses(uid);
+    if (!createdProfile) {
+      throw new AppError(
+        "Account created but profile could not be loaded",
+        500,
+        "USER_CREATE_FAILED",
+      );
+    }
+
+    return createSessionBundle(createdProfile);
+  },
+
+  async loginWithPhone(params: {
+    phoneNumber: string;
+    countryCode?: string;
+    password: string;
+    clientIp?: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    await enforceRateLimit({
+      scope: "ip_login",
+      identifier: params.clientIp || "unknown",
+      limit: 30,
+      windowMs: 15 * 60 * 1000,
+    });
+
+    await enforceRateLimit({
+      scope: "login_fail",
+      identifier: phoneNumber,
+      limit: 5,
+      windowMs: 15 * 60 * 1000,
+      errorMessage:
+        "Too many failed login attempts. Try again in a few minutes or reset your password.",
+    });
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (!owner || !owner.verified) {
+      throw new AppError(
+        "No account found with this mobile number. Please sign up to create one.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+
+    const userRecord = await authRepository.getInternalUserById(owner.uid);
+    if (!userRecord) {
+      throw new AppError(
+        "No account found with this mobile number. Please sign up to create one.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+
+    if (!userRecord.passwordHash) {
+      throw new AppError(
+        "This mobile number has no password configured. Sign in with Google or use Forgot Password to set a password.",
+        400,
+        "PASSWORD_NOT_SET",
+      );
+    }
+
+    const passwordMatches = await verifyPassword(
+      params.password,
+      userRecord.passwordHash,
+    );
+    if (!passwordMatches) {
+      throw new AppError(
+        "Incorrect password. Please try again.",
+        401,
+        "INVALID_CREDENTIALS",
+      );
+    }
+
+    await authRepository.clearRateLimit("login_fail", phoneNumber);
+
+    const existingProviders = userRecord.authProviders ?? [];
+    if (!existingProviders.includes("phone")) {
+      await userRepository.updateUserFields(userRecord.uid, {
+        authProviders: [...existingProviders, "phone"],
+      });
+    }
+
+    const publicProfile = await userRepository.getUserWithAddresses(userRecord.uid);
+    if (!publicProfile) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    return createSessionBundle(publicProfile);
+  },
+
+  async forgotPasswordSendOtp(
+    rawPhone: string,
+    countryCode = "+91",
+    clientIp = "",
+  ) {
+    const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+
+    if (!owner || !owner.verified) {
+      throw new AppError(
+        "No verified account found for this mobile number.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+
+    return issueOtpForPhone({
+      purpose: "forgot_password",
+      phoneNumber,
+      uid: owner.uid,
+      clientIp,
+    });
+  },
+
+  async forgotPasswordVerifyOtp(
+    rawPhone: string,
+    countryCode = "+91",
+    otp: string,
+    clientIp = "",
+  ) {
+    await enforceRateLimit({
+      scope: "ip_otp_verify",
+      identifier: clientIp || "unknown",
+      limit: 30,
+      windowMs: 15 * 60 * 1000,
+    });
+
+    const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
+    const challenge = await verifyChallengeCode({
+      purpose: "forgot_password",
+      phoneNumber,
+      otp,
+    });
+
+    const rawReset = generateOpaqueToken();
+    const resetHash = hashOpaqueToken(rawReset);
+    const now = Date.now();
+    const expiresAt = now + OTP_PROOF_EXPIRY_MS;
+
+    await authRepository.consumeOtpAndCreateProof({
+      purpose: "forgot_password",
+      phoneNumber,
+      uid: challenge.uid ?? null,
+      proofTokenHash: resetHash,
+      proofExpiresAt: expiresAt,
+      proofTtl: Math.ceil(expiresAt / 1000) + 60,
+      nowIso: new Date(now).toISOString(),
+    });
+
+    return {
+      phoneNumber,
+      maskedPhone: maskPhoneNumber(phoneNumber),
+      resetToken: rawReset,
+      expiresInSeconds: Math.round(OTP_PROOF_EXPIRY_MS / 1000),
+    };
+  },
+
+  async resetPassword(params: {
+    resetToken: string;
+    phoneNumber: string;
+    countryCode?: string;
+    password: string;
+    confirmPassword: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    if (params.password !== params.confirmPassword) {
+      throw new AppError(
+        "Passwords do not match.",
+        400,
+        "PASSWORD_MISMATCH",
+      );
+    }
+    assertPasswordStrength(params.password);
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (!owner || !owner.verified) {
+      throw new AppError(
+        "No verified account found for this mobile number.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+
+    const existingUser = await userRepository.getProfileById(owner.uid);
+    if (!existingUser) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const passwordHash = await hashPassword(params.password);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const providers = existingUser.authProviders ?? [];
+    const nextProviders: AuthProvider[] = providers.includes("phone")
+      ? providers
+      : [...providers, "phone"];
+
+    await authRepository.resetPasswordTransaction({
+      uid: owner.uid,
+      phoneNumber,
+      passwordHash,
+      authProviders: nextProviders,
+      proofTokenHash: hashOpaqueToken(params.resetToken),
+      nowMs,
+      nowIso,
+    });
+
+    await authRepository.revokeAllRefreshSessions(owner.uid);
+
+    return { reset: true };
+  },
+
+  async verifyPhoneSendOtp(params: {
+    uid: string;
+    phoneNumber: string;
+    countryCode?: string;
+    clientIp?: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (owner && owner.verified && owner.uid !== params.uid) {
+      const ownerUser = await authRepository.getInternalUserById(owner.uid);
+      throw new AppError(
+        "This mobile number is already registered with another account.",
+        409,
+        "PHONE_ALREADY_IN_USE",
+        { linkRequiresPassword: Boolean(ownerUser?.passwordHash) },
+      );
+    }
+
+    return issueOtpForPhone({
+      purpose: "verify_phone",
+      phoneNumber,
+      uid: params.uid,
+      clientIp: params.clientIp ?? "",
+    });
+  },
+
+  async verifyPhoneConfirm(params: {
+    uid: string;
+    phoneNumber: string;
+    countryCode?: string;
+    otp: string;
+    password?: string;
+    confirmPassword?: string;
+    clientIp?: string;
+  }) {
+    await enforceRateLimit({
+      scope: "ip_otp_verify",
+      identifier: params.clientIp || "unknown",
+      limit: 30,
+      windowMs: 15 * 60 * 1000,
+    });
+
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    const currentUser = await userRepository.getProfileById(params.uid);
+    if (!currentUser) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (owner && owner.verified && owner.uid !== params.uid) {
+      throw new AppError(
+        "This mobile number is already linked to another account.",
+        409,
+        "PHONE_ALREADY_IN_USE",
+      );
+    }
+
+    let passwordHash: string | undefined;
+    if (params.password) {
+      if (params.password !== params.confirmPassword) {
+        throw new AppError(
+          "Passwords do not match.",
+          400,
+          "PASSWORD_MISMATCH",
+        );
+      }
+      assertPasswordStrength(params.password);
+      passwordHash = await hashPassword(params.password);
+    }
+
+    await verifyChallengeCode({
+      purpose: "verify_phone",
+      phoneNumber,
+      otp: params.otp,
+      expectedUid: params.uid,
+    });
+
+    const nowIso = new Date().toISOString();
+    await authRepository.consumeOtpOnly({
+      purpose: "verify_phone",
+      phoneNumber,
+      nowIso,
+    });
+
+    const providers = currentUser.authProviders ?? ["google"];
+    const nextProviders: AuthProvider[] =
+      passwordHash && !providers.includes("phone")
+        ? [...providers, "phone"]
+        : providers;
+
+    await authRepository.claimVerifiedPhoneTransaction({
+      uid: params.uid,
+      phoneNumber,
+      previousPhoneNumber:
+        currentUser.phoneVerified && currentUser.phoneNumber
+          ? currentUser.phoneNumber
+          : undefined,
+      authProviders: nextProviders,
+      passwordHash,
+      nowIso,
+    });
+
+    const updated = await userRepository.getUserWithAddresses(params.uid);
+    if (!updated) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+    return updated;
+  },
+
+  async setPasswordForVerifiedUser(params: {
+    uid: string;
+    password: string;
+    confirmPassword: string;
+  }) {
+    const user = await userRepository.getProfileById(params.uid);
+    if (!user) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+    if (!user.phoneVerified) {
+      throw new AppError(
+        "Verify your mobile number via OTP before enabling password login.",
+        403,
+        "PHONE_VERIFICATION_REQUIRED",
+      );
+    }
+    if (params.password !== params.confirmPassword) {
+      throw new AppError(
+        "Passwords do not match.",
+        400,
+        "PASSWORD_MISMATCH",
+      );
+    }
+    assertPasswordStrength(params.password);
+    const passwordHash = await hashPassword(params.password);
+    const providers = user.authProviders ?? [];
+    const nextProviders: AuthProvider[] = providers.includes("phone")
+      ? providers
+      : [...providers, "phone"];
+
+    await authRepository.setUserPassword({
+      uid: params.uid,
+      passwordHash,
+      authProviders: nextProviders,
+      nowIso: new Date().toISOString(),
+    });
+
+    const updated = await userRepository.getUserWithAddresses(params.uid);
+    if (!updated) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+    return updated;
+  },
+
+  async sendLinkPhoneOtp(params: {
+    currentUid: string;
+    phoneNumber: string;
+    countryCode?: string;
+    password: string;
+    clientIp?: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (!owner || !owner.verified) {
+      throw new AppError(
+        "No existing verified account owns this mobile number.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+
+    const phoneAccount = await authRepository.getInternalUserById(owner.uid);
+    if (!phoneAccount?.passwordHash) {
+      throw new AppError(
+        "Account linking requires password verification on the existing phone account.",
+        400,
+        "PASSWORD_NOT_SET",
+      );
+    }
+
+    const validPassword = await verifyPassword(
+      params.password,
+      phoneAccount.passwordHash,
+    );
+    if (!validPassword) {
+      throw new AppError(
+        "Incorrect password for the existing phone account.",
+        401,
+        "INVALID_CREDENTIALS",
+      );
+    }
+
+    return issueOtpForPhone({
+      purpose: "verify_phone",
+      phoneNumber,
+      uid: params.currentUid,
+      clientIp: params.clientIp ?? "",
+    });
+  },
+
+  async linkExistingPhoneAccount(params: {
+    currentUid: string;
+    phoneNumber: string;
+    countryCode?: string;
+    otp: string;
+    password: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (!owner || !owner.verified) {
+      throw new AppError(
+        "No existing verified account owns this mobile number.",
+        404,
+        "ACCOUNT_NOT_FOUND",
+      );
+    }
+    if (owner.uid === params.currentUid) {
+      const me = await userRepository.getUserWithAddresses(params.currentUid);
+      if (!me) throw new AppError("User not found", 404, "USER_NOT_FOUND");
+      return createSessionBundle(me);
+    }
+
+    const phoneAccount = await authRepository.getInternalUserById(owner.uid);
+    if (!phoneAccount?.passwordHash) {
+      throw new AppError(
+        "Account linking requires password verification on the existing phone account.",
+        400,
+        "PASSWORD_NOT_SET",
+      );
+    }
+
+    const validPassword = await verifyPassword(
+      params.password,
+      phoneAccount.passwordHash,
+    );
+    if (!validPassword) {
+      throw new AppError(
+        "Incorrect password for the existing phone account.",
+        401,
+        "INVALID_CREDENTIALS",
+      );
+    }
+
+    await verifyChallengeCode({
+      purpose: "verify_phone",
+      phoneNumber,
+      otp: params.otp,
+      expectedUid: params.currentUid,
+    });
+    await authRepository.consumeOtpOnly({
+      purpose: "verify_phone",
+      phoneNumber,
+      nowIso: new Date().toISOString(),
+    });
+
+    const currentGoogleUser = await userRepository.getProfileById(
+      params.currentUid,
+    );
+    const mergedProviders = Array.from(
+      new Set<AuthProvider>([
+        ...(phoneAccount.authProviders ?? ["phone"]),
+        ...(currentGoogleUser?.authProviders ?? ["google"]),
+      ]),
+    );
+
+    await userRepository.updateUserFields(owner.uid, {
+      authProviders: mergedProviders,
+      ...(phoneAccount.email ? {} : { email: currentGoogleUser?.email ?? "" }),
+    });
+
+    const linkedProfile = await userRepository.getUserWithAddresses(owner.uid);
+    if (!linkedProfile) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    return createSessionBundle(linkedProfile);
+  },
+
+  async refreshSession(rawRefreshToken: string) {
+    const dotIndex = rawRefreshToken.indexOf(".");
+    if (dotIndex <= 0 || dotIndex >= rawRefreshToken.length - 1) {
+      throw new AppError("Invalid refresh token", 401, "INVALID_REFRESH_TOKEN");
+    }
+
+    const uid = rawRefreshToken.slice(0, dotIndex);
+    const secret = rawRefreshToken.slice(dotIndex + 1);
+    const tokenHash = hashOpaqueToken(secret);
+
+    const session = await authRepository.getRefreshSession(uid, tokenHash);
+    if (!session || session.revokedAt || Date.now() > session.expiresAt) {
+      throw new AppError(
+        "Session expired. Please log in again.",
+        401,
+        "SESSION_EXPIRED",
+      );
+    }
+
+    const user = await userRepository.getUserWithAddresses(uid);
+    if (!user) {
+      throw new AppError("User account not found", 404, "USER_NOT_FOUND");
+    }
+
+    await authRepository.revokeRefreshSession(uid, tokenHash);
+    return createSessionBundle(user);
+  },
+
+  async logoutSession(uid: string, rawRefreshToken?: string) {
+    if (rawRefreshToken) {
+      const dotIndex = rawRefreshToken.indexOf(".");
+      if (dotIndex > 0) {
+        const secret = rawRefreshToken.slice(dotIndex + 1);
+        await authRepository.revokeRefreshSession(uid, hashOpaqueToken(secret));
+      }
+      return;
+    }
+    await authRepository.revokeAllRefreshSessions(uid);
+  },
+};

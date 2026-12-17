@@ -35,6 +35,18 @@ Parameters:
   CorsOrigin:
     Type: String
     Default: "*"
+  SmsProvider:
+    Type: String
+    Default: "test-fixed"
+    AllowedValues: ["test-fixed", "disabled"]
+  OtpHmacSecret:
+    Type: String
+    NoEcho: true
+    Default: ""
+  AuthTokenSecret:
+    Type: String
+    NoEcho: true
+    Default: ""
 
 Conditions:
   UsePITR: !Equals [!Ref EnablePITR, "true"]
@@ -60,6 +72,9 @@ Resources:
       DeletionProtectionEnabled: !If [IsProduction, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: !If [UsePITR, true, false]
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
       AttributeDefinitions:
         - AttributeName: PK
           AttributeType: S
@@ -157,6 +172,9 @@ Resources:
           FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
           FIREBASE_CLIENT_EMAIL: !Ref FirebaseClientEmail
           FIREBASE_PRIVATE_KEY: !Ref FirebasePrivateKey
+          SMS_PROVIDER: !Ref SmsProvider
+          OTP_HMAC_SECRET: !Ref OtpHmacSecret
+          AUTH_TOKEN_SECRET: !Ref AuthTokenSecret
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
       Policies:
         - DynamoDBCrudPolicy:

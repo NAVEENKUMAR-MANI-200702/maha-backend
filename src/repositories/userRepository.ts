@@ -1,9 +1,19 @@
 import { TABLE_NAME } from "../config/dynamodb";
-import { Address, User, UserRole } from "../models/domain";
-import { addressKey, addressKeys, stripDynamoKeys, userKeys } from "../models/dynamoKeys";
+import {
+  Address,
+  PublicUser,
+  sanitizeUser,
+  User,
+  UserRole,
+} from "../models/domain";
+import {
+  addressKey,
+  addressKeys,
+  stripDynamoKeys,
+  userKeys,
+} from "../models/dynamoKeys";
 import {
   batchWriteAll,
-  deleteItem,
   getItem,
   putItem,
   queryAll,
@@ -12,11 +22,12 @@ import {
 } from "./baseRepository";
 
 export const userRepository = {
-  async getProfileById(uid: string): Promise<User | null> {
-    return getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" });
+  async getProfileById(uid: string): Promise<PublicUser | null> {
+    const user = await getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" });
+    return user ? sanitizeUser(user) : null;
   },
 
-  async getUserWithAddresses(uid: string): Promise<User | null> {
+  async getUserWithAddresses(uid: string): Promise<PublicUser | null> {
     const [profile, addresses] = await Promise.all([
       this.getProfileById(uid),
       this.getAddresses(uid),
@@ -39,45 +50,58 @@ export const userRepository = {
     });
   },
 
-  async getAddressById(uid: string, addressId: string): Promise<Address | null> {
+  async getAddressById(
+    uid: string,
+    addressId: string,
+  ): Promise<Address | null> {
     return getItem<Address>(addressKey(uid, addressId));
   },
 
-  async listAllUsers(): Promise<User[]> {
-    return queryAll<User>({
+  async listAllUsers(): Promise<PublicUser[]> {
+    const users = await queryAll<User>({
       IndexName: "GSI1",
       KeyConditionExpression: "GSI1PK = :pk",
       ExpressionAttributeValues: {
         ":pk": "ENTITY#USER",
       },
     });
+    return users.map(sanitizeUser);
   },
 
-  async listAdmins(): Promise<User[]> {
-    return queryAll<User>({
+  async listAdmins(): Promise<PublicUser[]> {
+    const admins = await queryAll<User>({
       IndexName: "GSI2",
       KeyConditionExpression: "GSI2PK = :pk",
       ExpressionAttributeValues: {
         ":pk": "ROLE#admin",
       },
     });
+    return admins.map(sanitizeUser);
   },
 
-  async createUser(user: User): Promise<User> {
+  async createUser(user: User): Promise<PublicUser> {
     const createdAt = user.createdAt ?? new Date().toISOString();
     const record: User = {
       ...user,
       id: user.uid,
+      fullName: user.fullName ?? user.name ?? "",
+      name: user.name || user.fullName || "",
+      profileImage: user.profileImage ?? user.photoURL ?? "",
+      photoURL: user.photoURL || user.profileImage || "",
+      phoneVerified: user.phoneVerified === true,
+      profileCompleted: user.profileCompleted === true,
       createdAt,
     };
+    const verifiedPhone =
+      record.phoneVerified && record.phoneNumber ? record.phoneNumber : undefined;
     await putItem(
       {
         ...record,
-        ...userKeys(user.uid, user.role, createdAt),
+        ...userKeys(user.uid, user.role, createdAt, verifiedPhone),
       },
       "attribute_not_exists(PK)",
     );
-    return record;
+    return sanitizeUser(record);
   },
 
   async updateUserFields(
@@ -86,9 +110,16 @@ export const userRepository = {
       Pick<
         User,
         | "name"
+        | "fullName"
         | "email"
         | "phoneNumber"
+        | "phoneVerified"
+        | "phoneVerifiedAt"
+        | "authProviders"
         | "photoURL"
+        | "profileImage"
+        | "address"
+        | "profileCompleted"
         | "notificationToken"
         | "notificationsEnabled"
         | "Version"
@@ -96,8 +127,9 @@ export const userRepository = {
         | "role"
       >
     >,
-  ): Promise<User | null> {
+  ): Promise<PublicUser | null> {
     const expressionParts: string[] = [];
+    const removeParts: string[] = [];
     const names: Record<string, string> = {};
     const values: Record<string, unknown> = {
       ":updatedAt": new Date().toISOString(),
@@ -118,22 +150,41 @@ export const userRepository = {
       expressionParts.push("#gsi2pk = :gsi2pk");
     }
 
+    if (updates.phoneNumber !== undefined && updates.phoneVerified === true) {
+      if (updates.phoneNumber) {
+        names["#gsi3pk"] = "GSI3PK";
+        names["#gsi3sk"] = "GSI3SK";
+        values[":gsi3pk"] = `PHONE#${updates.phoneNumber}`;
+        values[":gsi3sk"] = `USER#${uid}`;
+        expressionParts.push("#gsi3pk = :gsi3pk", "#gsi3sk = :gsi3sk");
+      } else {
+        names["#gsi3pk"] = "GSI3PK";
+        names["#gsi3sk"] = "GSI3SK";
+        removeParts.push("#gsi3pk", "#gsi3sk");
+      }
+    }
+
     names["#updatedAt"] = "updatedAt";
     expressionParts.push("#updatedAt = :updatedAt");
 
+    const updateExpression =
+      `SET ${expressionParts.join(", ")}` +
+      (removeParts.length > 0 ? ` REMOVE ${removeParts.join(", ")}` : "");
+
     const updated = await updateItem({
       Key: { PK: `USER#${uid}`, SK: "PROFILE" },
-      UpdateExpression: `SET ${expressionParts.join(", ")}`,
+      UpdateExpression: updateExpression,
       ExpressionAttributeNames: names,
       ExpressionAttributeValues: values,
       ConditionExpression: "attribute_exists(PK)",
       ReturnValues: "ALL_NEW",
     });
 
-    return updated ? stripDynamoKeys<User>(updated) : null;
+    return updated ? sanitizeUser(stripDynamoKeys<User>(updated)) : null;
   },
 
   async deleteUserAndRelatedItems(uid: string): Promise<void> {
+    const profile = await this.getProfileById(uid);
     const allUserItems = await queryAll<{ PK: string; SK: string }>(
       {
         KeyConditionExpression: "PK = :pk",
@@ -143,11 +194,20 @@ export const userRepository = {
       false,
     );
 
-    await batchWriteAll(
+    const deleteRequests: { DeleteRequest: { Key: { PK: string; SK: string } } }[] =
       allUserItems.map((item) => ({
         DeleteRequest: { Key: { PK: item.PK, SK: item.SK } },
-      })),
-    );
+      }));
+
+    if (profile?.phoneVerified && profile.phoneNumber) {
+      deleteRequests.push({
+        DeleteRequest: {
+          Key: { PK: `PHONE#${profile.phoneNumber}`, SK: "OWNER" },
+        },
+      });
+    }
+
+    await batchWriteAll(deleteRequests);
   },
 
   async saveAddress(
@@ -197,7 +257,8 @@ export const userRepository = {
     ];
 
     for (const addr of remainingAddresses) {
-      const shouldBeDefault = nextDefaultId !== null && addr.id === nextDefaultId;
+      const shouldBeDefault =
+        nextDefaultId !== null && addr.id === nextDefaultId;
       if (Boolean(addr.isDefault) !== shouldBeDefault) {
         transactItems.push({
           Update: {

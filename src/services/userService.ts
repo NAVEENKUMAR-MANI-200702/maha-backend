@@ -1,7 +1,14 @@
 import { deleteFirebaseAuthUser } from "../config/firebaseAdmin";
 import { AppError } from "../middleware/errorHandler";
-import { User, UserRole } from "../models/domain";
+import {
+  AuthProvider,
+  PublicUser,
+  User,
+  UserAddressProfile,
+  UserRole,
+} from "../models/domain";
 import { userRepository } from "../repositories/userRepository";
+import { tryNormalizePhoneToE164 } from "../utils/phone";
 
 export const userService = {
   async bootstrapOrGetMe(params: {
@@ -12,9 +19,12 @@ export const userService = {
     photoURL: string;
     version?: string;
     notificationToken?: string;
-  }): Promise<User> {
+    provider?: AuthProvider;
+  }): Promise<PublicUser> {
     const existing = await userRepository.getUserWithAddresses(params.uid);
     if (existing) {
+      // Preserve existing customer fields cleanly during login (do not overwrite
+      // user-entered name, verified phone, profile image, or address).
       const updates: Partial<User> = {};
       if (params.version && params.version !== existing.Version) {
         updates.Version = params.version;
@@ -26,6 +36,15 @@ export const userService = {
       ) {
         updates.notificationToken = params.notificationToken;
       }
+      if (
+        params.provider &&
+        !(existing.authProviders ?? []).includes(params.provider)
+      ) {
+        updates.authProviders = [
+          ...(existing.authProviders ?? []),
+          params.provider,
+        ];
+      }
       if (Object.keys(updates).length > 0) {
         const updated = await userRepository.updateUserFields(params.uid, updates);
         return {
@@ -36,13 +55,28 @@ export const userService = {
       return existing;
     }
 
+    const provider: AuthProvider = params.provider ?? "google";
+    // Google/Apple phone hints are never treated as verified until OTP-confirmed.
+    const hintPhone =
+      provider === "phone"
+        ? tryNormalizePhoneToE164(params.phoneNumber) ?? ""
+        : "";
+
     const newUser: User = {
       id: params.uid,
       uid: params.uid,
       name: params.name || "",
+      fullName: params.name || "",
       email: params.email || "",
-      phoneNumber: params.phoneNumber || "",
+      phoneNumber: hintPhone,
+      phoneVerified: false,
+      phoneVerifiedAt: null,
+      authProviders: [provider],
+      passwordHash: null,
       photoURL: params.photoURL || "",
+      profileImage: params.photoURL || "",
+      address: null,
+      profileCompleted: false,
       notificationToken: params.notificationToken || "",
       role: "user",
       isBlocked: false,
@@ -57,11 +91,15 @@ export const userService = {
     } catch {
       const retry = await userRepository.getUserWithAddresses(params.uid);
       if (retry) return retry;
-      throw new AppError("Failed to create user profile", 500, "USER_CREATE_FAILED");
+      throw new AppError(
+        "Failed to create user profile",
+        500,
+        "USER_CREATE_FAILED",
+      );
     }
   },
 
-  async getMe(uid: string): Promise<User> {
+  async getMe(uid: string): Promise<PublicUser> {
     const user = await userRepository.getUserWithAddresses(uid);
     if (!user) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
@@ -69,7 +107,7 @@ export const userService = {
     return user;
   },
 
-  async getUserById(uid: string): Promise<User> {
+  async getUserById(uid: string): Promise<PublicUser> {
     const user = await userRepository.getUserWithAddresses(uid);
     if (!user) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
@@ -77,7 +115,7 @@ export const userService = {
     return user;
   },
 
-  async listAllUsers(includeAddresses = false): Promise<User[]> {
+  async listAllUsers(includeAddresses = false): Promise<PublicUser[]> {
     const users = await userRepository.listAllUsers();
     if (!includeAddresses) return users;
 
@@ -95,14 +133,28 @@ export const userService = {
       Pick<
         User,
         | "name"
-        | "phoneNumber"
+        | "fullName"
+        | "photoURL"
+        | "profileImage"
         | "notificationToken"
         | "notificationsEnabled"
         | "Version"
       >
     >,
-  ): Promise<User> {
-    const updated = await userRepository.updateUserFields(uid, updates);
+  ): Promise<PublicUser> {
+    const normalizedUpdates: Partial<User> = { ...updates };
+    if (updates.fullName !== undefined && updates.name === undefined) {
+      normalizedUpdates.name = updates.fullName;
+    } else if (updates.name !== undefined && updates.fullName === undefined) {
+      normalizedUpdates.fullName = updates.name;
+    }
+    if (updates.profileImage !== undefined && updates.photoURL === undefined) {
+      normalizedUpdates.photoURL = updates.profileImage;
+    } else if (updates.photoURL !== undefined && updates.profileImage === undefined) {
+      normalizedUpdates.profileImage = updates.photoURL;
+    }
+
+    const updated = await userRepository.updateUserFields(uid, normalizedUpdates);
     if (!updated) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
@@ -110,7 +162,61 @@ export const userService = {
     return { ...updated, addresses };
   },
 
-  async updateUserRole(uid: string, role: UserRole): Promise<User> {
+  async completeOrUpdateProfile(
+    uid: string,
+    input: {
+      fullName: string;
+      profileImage?: string;
+      address: UserAddressProfile;
+    },
+  ): Promise<PublicUser> {
+    const existing = await userRepository.getUserWithAddresses(uid);
+    if (!existing) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    if (!existing.phoneVerified) {
+      throw new AppError(
+        "Please verify your mobile number with OTP before completing your profile.",
+        403,
+        "PHONE_VERIFICATION_REQUIRED",
+      );
+    }
+
+    const cleanName = input.fullName.trim();
+    const nextPhoto =
+      input.profileImage !== undefined
+        ? input.profileImage.trim()
+        : existing.profileImage || existing.photoURL || "";
+
+    const normalizedAddress: UserAddressProfile = {
+      houseNumber: input.address.houseNumber.trim(),
+      street: input.address.street.trim(),
+      locality: input.address.locality.trim(),
+      city: input.address.city.trim(),
+      district: input.address.district.trim(),
+      state: input.address.state.trim(),
+      postalCode: input.address.postalCode.trim(),
+      country: input.address.country.trim() || "India",
+    };
+
+    const updated = await userRepository.updateUserFields(uid, {
+      name: cleanName,
+      fullName: cleanName,
+      photoURL: nextPhoto,
+      profileImage: nextPhoto,
+      address: normalizedAddress,
+      profileCompleted: true,
+    });
+
+    if (!updated) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    return { ...updated, addresses: existing.addresses ?? [] };
+  },
+
+  async updateUserRole(uid: string, role: UserRole): Promise<PublicUser> {
     const updated = await userRepository.updateUserFields(uid, { role });
     if (!updated) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
@@ -118,7 +224,7 @@ export const userService = {
     return updated;
   },
 
-  async blockUser(uid: string, block: boolean): Promise<User> {
+  async blockUser(uid: string, block: boolean): Promise<PublicUser> {
     const updated = await userRepository.updateUserFields(uid, {
       isBlocked: block,
     });

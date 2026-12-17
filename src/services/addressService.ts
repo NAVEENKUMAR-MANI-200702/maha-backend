@@ -74,9 +74,12 @@ export const addressService = {
     };
 
     if (addressInput.phoneNumber) {
-      await userRepository.updateUserFields(uid, {
-        phoneNumber: addressInput.phoneNumber,
-      });
+      const profile = await userRepository.getProfileById(uid);
+      if (profile && !profile.phoneVerified) {
+        await userRepository.updateUserFields(uid, {
+          phoneNumber: addressInput.phoneNumber,
+        });
+      }
     }
 
     await userRepository.saveAddress(

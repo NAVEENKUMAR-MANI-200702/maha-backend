@@ -33,6 +33,21 @@ export async function verifyFirebaseIdToken(idToken: string) {
   return firebase.auth().verifyIdToken(idToken);
 }
 
+export async function createFirebaseCustomToken(
+  uid: string,
+): Promise<string | null> {
+  try {
+    const firebase = getFirebaseAdmin();
+    return await firebase.auth().createCustomToken(uid);
+  } catch (error) {
+    console.warn(
+      `[FirebaseAdmin] Skipping custom token mint for uid=${uid} (credentials not available or insufficient):`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return null;
+  }
+}
+
 export async function deleteFirebaseAuthUser(uid: string) {
   const firebase = getFirebaseAdmin();
   return firebase.auth().deleteUser(uid);

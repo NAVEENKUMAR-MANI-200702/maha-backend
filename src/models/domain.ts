@@ -1,4 +1,6 @@
 export type UserRole = "user" | "admin" | "delivery-agent";
+export type AuthProvider = "google" | "apple" | "phone";
+export type OtpPurpose = "signup" | "verify_phone" | "forgot_password";
 export type AddressType = "Home" | "Work" | "Other";
 export type AddressApprovalStatus = "pending" | "approved" | "declined";
 export type RoutineType = "morning" | "evening" | "both";
@@ -59,21 +61,107 @@ export interface Address {
   updatedAt?: string | null;
 }
 
+export interface UserAddressProfile {
+  houseNumber: string;
+  street: string;
+  locality: string;
+  city: string;
+  district: string;
+  state: string;
+  postalCode: string;
+  country: string;
+}
+
 export interface User {
   id: string;
   uid: string;
   name: string;
+  fullName?: string;
   email: string;
   notificationToken: string;
   role: UserRole;
   phoneNumber: string;
+  phoneVerified?: boolean;
+  phoneVerifiedAt?: string | null;
+  authProviders?: AuthProvider[];
+  passwordHash?: string | null;
+  hasPassword?: boolean;
   photoURL: string;
+  profileImage?: string;
+  address?: UserAddressProfile | null;
+  profileCompleted?: boolean;
   isBlocked: boolean;
   notificationsEnabled?: boolean;
   Version?: string;
   createdAt?: string;
   updatedAt?: string;
   addresses?: Address[];
+}
+
+export type PublicUser = Omit<User, "passwordHash">;
+
+export interface PhoneIndexRecord {
+  phoneNumber: string;
+  uid: string;
+  verified: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OtpChallengeRecord {
+  purpose: OtpPurpose;
+  phoneNumber: string;
+  uid?: string | null;
+  salt: string;
+  otpHash: string;
+  expiresAt: number;
+  ttl: number;
+  attempts: number;
+  maxAttempts: number;
+  resendCount: number;
+  lastSentAt: number;
+  cooldownUntil: number;
+  consumedAt?: string | null;
+}
+
+export interface OtpProofRecord {
+  purpose: OtpPurpose;
+  phoneNumber: string;
+  uid?: string | null;
+  expiresAt: number;
+  ttl: number;
+  consumedAt?: string | null;
+}
+
+export interface RefreshSessionRecord {
+  uid: string;
+  tokenHash: string;
+  expiresAt: number;
+  ttl: number;
+  revokedAt?: string | null;
+  createdAt: string;
+}
+
+export function sanitizeUser(user: User): PublicUser {
+  const { passwordHash, ...rest } = user;
+  const fullName = rest.fullName ?? rest.name ?? "";
+  const profileImage = rest.profileImage ?? rest.photoURL ?? "";
+  return {
+    ...rest,
+    name: rest.name || fullName,
+    fullName,
+    photoURL: rest.photoURL || profileImage,
+    profileImage,
+    phoneNumber: rest.phoneNumber ?? "",
+    phoneVerified: rest.phoneVerified === true,
+    profileCompleted: rest.profileCompleted === true,
+    hasPassword: typeof passwordHash === "string" && passwordHash.length > 0,
+    authProviders:
+      Array.isArray(rest.authProviders) && rest.authProviders.length > 0
+        ? rest.authProviders
+        : [],
+    address: rest.address ?? null,
+  };
 }
 
 export interface Payment {
