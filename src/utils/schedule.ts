@@ -1,0 +1,107 @@
+import dayjs from "dayjs";
+import timezone from "dayjs/plugin/timezone";
+import utc from "dayjs/plugin/utc";
+import type { ScheduleFrequency } from "../models/domain";
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
+
+// Business dates are Asia/Kolkata calendar dates ("YYYY-MM-DD"), independent of
+// the zone the server process runs in.
+const TZ = "Asia/Kolkata";
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface ScheduleInput {
+  startDate: string;
+  frequency: ScheduleFrequency;
+  weekdays?: number[];
+  dates?: string[];
+}
+
+export type ScheduleError =
+  | "INVALID_DATE"
+  | "START_NOT_IN_FUTURE"
+  | "START_TOO_FAR"
+  | "NO_WEEKDAYS"
+  | "INVALID_WEEKDAY"
+  | "DATE_OUTSIDE_PERIOD"
+  | "EMPTY_SCHEDULE"
+  | "UNKNOWN_FREQUENCY";
+
+export type ScheduleResult =
+  | {
+      ok: true;
+      startDate: string;
+      endDate: string;
+      periodDays: number;
+      dates: string[];
+    }
+  | { ok: false; error: ScheduleError; date?: string };
+
+const ist = (date: string) => dayjs.tz(date, TZ);
+const fmt = (d: dayjs.Dayjs) => d.format("YYYY-MM-DD");
+const isRealDate = (date: unknown): date is string =>
+  typeof date === "string" && DATE_RE.test(date) && fmt(ist(date)) === date;
+
+/** The IST calendar date of an instant. */
+export function businessToday(now: Date = new Date()): string {
+  return dayjs(now).tz(TZ).format("YYYY-MM-DD");
+}
+
+/** The last IST calendar day of the month that contains `startDate`. */
+export function monthEnd(startDate: string): string {
+  return fmt(ist(startDate).endOf("month"));
+}
+
+export function buildSchedule(
+  input: ScheduleInput,
+  today: string,
+): ScheduleResult {
+  const { startDate, frequency } = input;
+  if (!isRealDate(startDate)) return { ok: false, error: "INVALID_DATE" };
+
+  const start = ist(startDate);
+  if (start.isBefore(ist(today).add(1, "day"), "day")) {
+    return { ok: false, error: "START_NOT_IN_FUTURE" };
+  }
+  if (start.isAfter(ist(today).add(1, "year").endOf("month"), "day")) {
+    return { ok: false, error: "START_TOO_FAR" };
+  }
+
+  const endDate = monthEnd(startDate);
+  const end = ist(endDate);
+  const periodDays = end.diff(start, "day") + 1;
+
+  const period: dayjs.Dayjs[] = [];
+  for (let i = 0; i < periodDays; i++) period.push(start.add(i, "day"));
+
+  let dates: string[];
+  if (frequency === "daily") {
+    dates = period.map(fmt);
+  } else if (frequency === "alternate") {
+    dates = period.filter((_, i) => i % 2 === 0).map(fmt);
+  } else if (frequency === "weekdays") {
+    const weekdays = new Set(input.weekdays ?? []);
+    if (weekdays.size === 0) return { ok: false, error: "NO_WEEKDAYS" };
+    for (const w of weekdays) {
+      if (!Number.isInteger(w) || w < 0 || w > 6) {
+        return { ok: false, error: "INVALID_WEEKDAY" };
+      }
+    }
+    dates = period.filter((d) => weekdays.has(d.day())).map(fmt);
+  } else if (frequency === "custom") {
+    const custom = input.dates ?? [];
+    for (const date of custom) {
+      if (!isRealDate(date)) return { ok: false, error: "INVALID_DATE", date };
+      if (date < startDate || date > endDate) {
+        return { ok: false, error: "DATE_OUTSIDE_PERIOD", date };
+      }
+    }
+    dates = [...new Set(custom)].sort();
+  } else {
+    return { ok: false, error: "UNKNOWN_FREQUENCY" };
+  }
+
+  if (dates.length === 0) return { ok: false, error: "EMPTY_SCHEDULE" };
+  return { ok: true, startDate, endDate, periodDays, dates };
+}
