@@ -170,6 +170,8 @@ export interface Order {
   paymentId: string;
   paymentDetails?: Omit<Payment, "paidAt"> & { paidAt?: string | null };
   pricingSnapshot?: OrderPricingSnapshot;
+  schedule?: OrderSchedule;
+  scheduleVersion?: number;
 }
 
 export interface DeliveryScheduleEntry {

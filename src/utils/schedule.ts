@@ -105,3 +105,13 @@ export function buildSchedule(
   if (dates.length === 0) return { ok: false, error: "EMPTY_SCHEDULE" };
   return { ok: true, startDate, endDate, periodDays, dates };
 }
+
+/** Epoch ms of IST midnight at the start of a business date. */
+export function istDayStartMs(date: string): number {
+  return ist(date).valueOf();
+}
+
+/** Epoch ms of the last millisecond of a business date in IST. */
+export function istDayEndMs(date: string): number {
+  return ist(date).endOf("day").valueOf();
+}

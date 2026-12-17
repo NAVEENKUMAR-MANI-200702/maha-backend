@@ -490,6 +490,66 @@ describe("Express API routes", () => {
     expect(payload.durationDays).toBe(10);
   });
 
+  describe("POST /api/orders/recurring schedule field", () => {
+    const baseBody = () => {
+      const start = Date.now() + 24 * 60 * 60 * 1000;
+      return {
+        orderItems: [
+          { productId: "local-milk", quantityKey: "500 ml", quantity: "500 ml", price: 30, totalPrice: 30 },
+        ],
+        totalPrice: 210,
+        recurrenceType: "14days",
+        quantity: "500 ml",
+        routineType: "morning",
+        activationDate: start,
+        durationDays: 14,
+        address: appAddress,
+        paymentDetails: { userId: "u-1", amount: 210, method: "cod", paidAt: null, success: false },
+      };
+    };
+    const post = (extra: Record<string, unknown>) =>
+      invokeApp(app, {
+        method: "POST",
+        url: "/api/orders/recurring",
+        headers: authHeader,
+        body: { ...baseBody(), ...extra },
+      });
+
+    it("rejects an unknown frequency, a weekday of 7 and a malformed custom date with 400", async () => {
+      signInAs("user");
+      const place = vi.spyOn(orderService, "placeRecurringOrder").mockResolvedValue({ id: "o-3" } as never);
+      const bad = [
+        { startDate: "2026-12-18", frequency: "weekly" },
+        { startDate: "2026-12-18", frequency: "weekdays", weekdays: [7] },
+        { startDate: "2026-12-18", frequency: "custom", dates: ["2026-12-1"] },
+      ];
+      for (const schedule of bad) {
+        const res = await post({ schedule });
+        expect(res.status).toBe(400);
+      }
+      expect(place).not.toHaveBeenCalled();
+    });
+
+    it("passes a valid schedule to the service intact", async () => {
+      signInAs("user");
+      const place = vi.spyOn(orderService, "placeRecurringOrder").mockResolvedValue({ id: "o-4" } as never);
+      const schedule = { startDate: "2026-12-18", frequency: "weekdays", weekdays: [1, 3, 5] };
+      const res = await post({ schedule });
+      expect(res.status).toBe(201);
+      const [, payload] = place.mock.calls[0] as [string, Record<string, unknown>];
+      expect(payload.schedule).toEqual(schedule);
+    });
+
+    it("passes no schedule when the body has none", async () => {
+      signInAs("user");
+      const place = vi.spyOn(orderService, "placeRecurringOrder").mockResolvedValue({ id: "o-5" } as never);
+      const res = await post({});
+      expect(res.status).toBe(201);
+      const [, payload] = place.mock.calls[0] as [string, Record<string, unknown>];
+      expect(payload).not.toHaveProperty("schedule");
+    });
+  });
+
   it("POST /api/orders/:id/deliver as a user returns 403", async () => {
     signInAs("user");
     const deliver = vi.spyOn(orderService, "markAsDelivered");
