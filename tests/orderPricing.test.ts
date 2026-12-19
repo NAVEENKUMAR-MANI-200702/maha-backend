@@ -1,0 +1,430 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Address, Order, Product } from "../src/models/domain";
+import { configRepository } from "../src/repositories/configRepository";
+import { deliveryRepository } from "../src/repositories/deliveryRepository";
+import { orderRepository } from "../src/repositories/orderRepository";
+import { productRepository } from "../src/repositories/productRepository";
+import { userRepository } from "../src/repositories/userRepository";
+import { notificationService } from "../src/services/notificationService";
+import { orderService } from "../src/services/orderService";
+import { getDeliveryDistanceKm, priceOrder } from "../src/services/pricingService";
+import { ADDRESS_DECLINED_MESSAGE } from "../src/utils/pricing";
+
+// S1: the server takes the address, approval, unit price and total from the
+// database, not from the request. Repositories are spied, so nothing touches
+// DynamoDB. "Now" is fixed to 17 Dec 2026 10:00 IST.
+
+const UID = "user-1";
+const HUB = { latitude: 13.08, longitude: 80.27 };
+
+const storedAddress: Address = {
+  id: "addr-1",
+  customName: "Home",
+  contactName: "Test",
+  phoneNumber: "9000000000",
+  houseNumber: "12",
+  locality: "Behind test school",
+  city: "Chennai",
+  country: "India",
+  state: "TN",
+  postalCode: "600001",
+  addressType: "Home",
+  isDefault: true,
+  isApproved: "pending",
+  latitude: "13.08",
+  longitude: "80.27",
+};
+
+// 500 ml: 30 up to 5 km, 35 up to 20 km. 1 litre: 60 / 65. Nothing past 20 km.
+const milk = {
+  id: "milk",
+  name: "Milk",
+  quantities: {
+    "500 ml": {
+      maxDistanceKm: 20,
+      distancePricing: [
+        { minKm: 0, maxKm: 5, price: 30 },
+        { minKm: 5, maxKm: 20, price: 35 },
+      ],
+    },
+    "1 litre": {
+      maxDistanceKm: 20,
+      distancePricing: [
+        { minKm: 0, maxKm: 5, price: 60 },
+        { minKm: 5, maxKm: 20, price: 65 },
+      ],
+    },
+  },
+} as unknown as Product;
+
+const oneTimeItem = (extra: Record<string, unknown> = {}) => ({
+  productId: "milk",
+  quantityKey: "500 ml",
+  quantity: 2,
+  price: 30,
+  totalPrice: 60,
+  ...extra,
+});
+
+const oneTimePayload = (extra: Record<string, unknown> = {}) =>
+  ({
+    orderItems: [oneTimeItem()],
+    totalPrice: 60,
+    activationDate: null,
+    address: { ...storedAddress },
+    paymentDetails: { userId: UID, amount: 60, method: "cod", success: false },
+    ...extra,
+  }) as never;
+
+const subItem = (extra: Record<string, unknown> = {}) => ({
+  productId: "milk",
+  quantityKey: "500 ml",
+  quantity: "500 ml",
+  price: 30,
+  totalPrice: 420,
+  ...extra,
+});
+
+const recurringPayload = (extra: Record<string, unknown> = {}) =>
+  ({
+    orderItems: [subItem()],
+    totalPrice: 420,
+    recurrenceType: "14days",
+    quantity: "500 ml",
+    routineType: "morning",
+    activationDate: Date.parse("2026-12-18T00:00:00+05:30"),
+    durationDays: 14,
+    address: { ...storedAddress },
+    paymentDetails: { userId: UID, amount: 420, method: "cod", success: false },
+    ...extra,
+  }) as never;
+
+let save: any;
+let sync: any;
+let getAddress: any;
+let getHub: any;
+let getProducts: any;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-17T04:30:00Z"));
+  getProducts = vi.spyOn(productRepository, "getByIds").mockResolvedValue([milk] as never);
+  getAddress = vi.spyOn(userRepository, "getAddressById").mockResolvedValue({ ...storedAddress });
+  getHub = vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(HUB);
+  vi.spyOn(userRepository, "getProfileById").mockResolvedValue({ name: "Test" } as never);
+  vi.spyOn(notificationService, "notifyAdmins").mockResolvedValue(undefined as never);
+  vi.spyOn(notificationService, "notifyUser").mockResolvedValue(undefined as never);
+  save = vi.spyOn(orderRepository, "saveOrderAndPayment").mockResolvedValue(undefined as never);
+  sync = vi.spyOn(deliveryRepository, "syncOrderSchedule").mockResolvedValue(undefined as never);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("getDeliveryDistanceKm", () => {
+  it("is 0 for an address on the center point", async () => {
+    expect(await getDeliveryDistanceKm(storedAddress)).toBeCloseTo(0, 5);
+  });
+
+  it("is about 7.8 km for a point 0.07 degrees north", async () => {
+    const km = await getDeliveryDistanceKm({ ...storedAddress, latitude: "13.15" });
+    expect(km).toBeGreaterThan(7.7);
+    expect(km).toBeLessThan(7.9);
+  });
+
+  it.each([
+    ["no latitude", { latitude: undefined }],
+    ["empty latitude (Number('') is 0)", { latitude: "" }],
+    ["blank longitude", { longitude: "  " }],
+    ["text latitude", { latitude: "abc" }],
+    ["latitude out of range", { latitude: "91" }],
+    ["longitude out of range", { longitude: "-181" }],
+  ])("%s gives 400 ADDRESS_LOCATION_REQUIRED", async (_name, patch) => {
+    await expect(
+      getDeliveryDistanceKm({ ...storedAddress, ...patch } as Address),
+    ).rejects.toMatchObject({ statusCode: 400, code: "ADDRESS_LOCATION_REQUIRED" });
+  });
+
+  it("no center point gives 500 MISSING_HUB_LOCATION", async () => {
+    getHub.mockResolvedValue(null);
+    await expect(getDeliveryDistanceKm(storedAddress)).rejects.toMatchObject({
+      statusCode: 500,
+      code: "MISSING_HUB_LOCATION",
+    });
+  });
+});
+
+describe("priceOrder", () => {
+  const items = [oneTimeItem()] as never;
+
+  it("returns the saved address, the distance and server prices; a forged price is ignored", async () => {
+    const result = await priceOrder(UID, "addr-1", [oneTimeItem({ price: 1, totalPrice: 2 })] as never);
+    expect(getAddress).toHaveBeenCalledWith(UID, "addr-1");
+    expect(result.address.id).toBe("addr-1");
+    expect(result.distanceKm).toBeCloseTo(0, 5);
+    expect(result.items[0]).toMatchObject({
+      productId: "milk",
+      productName: "Milk",
+      quantityKey: "500 ml",
+      price: 30,
+    });
+  });
+
+  it("address not found gives 404 ADDRESS_NOT_FOUND", async () => {
+    getAddress.mockResolvedValue(null);
+    await expect(priceOrder(UID, "addr-1", items)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "ADDRESS_NOT_FOUND",
+    });
+  });
+
+  it("a declined address gives 400 ADDRESS_DECLINED", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "declined" });
+    await expect(priceOrder(UID, "addr-1", items)).rejects.toMatchObject({
+      statusCode: 400,
+      code: "ADDRESS_DECLINED",
+      message: ADDRESS_DECLINED_MESSAGE,
+    });
+  });
+
+  it("a missing product gives 404 PRODUCT_NOT_FOUND", async () => {
+    getProducts.mockResolvedValue([]);
+    await expect(priceOrder(UID, "addr-1", items)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "PRODUCT_NOT_FOUND",
+    });
+  });
+
+  it("a deleted product gives 404 PRODUCT_NOT_FOUND", async () => {
+    getProducts.mockResolvedValue([{ ...milk, deletedAt: "2026-12-01T00:00:00.000Z" }] as never);
+    await expect(priceOrder(UID, "addr-1", items)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "PRODUCT_NOT_FOUND",
+    });
+  });
+
+  it("a product with a delete date in the future still sells", async () => {
+    getProducts.mockResolvedValue([{ ...milk, deletedAt: "2027-01-01T00:00:00.000Z" }] as never);
+    await expect(priceOrder(UID, "addr-1", items)).resolves.toBeTruthy();
+  });
+
+  it("an unknown size gives 400 QUANTITY_UNAVAILABLE", async () => {
+    await expect(
+      priceOrder(UID, "addr-1", [oneTimeItem({ quantityKey: "5 litre" })] as never),
+    ).rejects.toMatchObject({ statusCode: 400, code: "QUANTITY_UNAVAILABLE" });
+  });
+
+  it("a size with no price at this distance gives 400 DELIVERY_UNAVAILABLE", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.4" }); // about 36 km
+    await expect(priceOrder(UID, "addr-1", items)).rejects.toMatchObject({
+      statusCode: 400,
+      code: "DELIVERY_UNAVAILABLE",
+    });
+  });
+
+  it("uses the price of the distance range (7.8 km gives the second row)", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.15" });
+    const result = await priceOrder(UID, "addr-1", items);
+    expect(result.items[0].price).toBe(35);
+  });
+});
+
+describe("placeOneTimeOrder takes its facts from the database", () => {
+  it("stores the saved address and a pending status even if the request says approved", async () => {
+    const order = await orderService.placeOneTimeOrder(
+      UID,
+      oneTimePayload({ address: { ...storedAddress, isApproved: "approved", customName: "Forged" } }),
+    );
+    expect(order.status).toBe("pending");
+    expect(order.activationDate).toBeNull();
+    expect(order.address.isApproved).toBe("pending");
+    expect(order.address.customName).toBe("Home");
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("an approved saved address gives an in-progress order even if the request says pending", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
+    const order = await orderService.placeOneTimeOrder(
+      UID,
+      oneTimePayload({ activationDate: 123 }),
+    );
+    expect(order.status).toBe("in-progress");
+    expect(order.address.isApproved).toBe("approved");
+    expect(order.activationDate).toBe(123);
+  });
+
+  it("item and order totals are price x count; the payment amount is the server total", async () => {
+    const order = await orderService.placeOneTimeOrder(UID, oneTimePayload());
+    expect(order.orderItems[0]).toMatchObject({ price: 30, totalPrice: 60, productName: "Milk" });
+    expect(order.totalPrice).toBe(60);
+    expect(order.paymentDetails?.amount).toBe(60);
+    expect((save.mock.calls[0][1] as { amount: number }).amount).toBe(60);
+  });
+
+  it("a forged price of 1 is refused with 409 PRICE_CHANGED and nothing is written", async () => {
+    await expect(
+      orderService.placeOneTimeOrder(
+        UID,
+        oneTimePayload({ orderItems: [oneTimeItem({ price: 1, totalPrice: 2 })], totalPrice: 2 }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("a sent total that differs from the server total is refused", async () => {
+    await expect(
+      orderService.placeOneTimeOrder(UID, oneTimePayload({ totalPrice: 59 })),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("a sent total within 0.01 of the server total is accepted", async () => {
+    await expect(
+      orderService.placeOneTimeOrder(UID, oneTimePayload({ totalPrice: 60.005 })),
+    ).resolves.toMatchObject({ totalPrice: 60 });
+  });
+
+  it.each([0, -1, 1.5, "abc", ""])("count %j gives 400 INVALID_QUANTITY and nothing is written", async (count) => {
+    await expect(
+      orderService.placeOneTimeOrder(
+        UID,
+        oneTimePayload({ orderItems: [oneTimeItem({ quantity: count })] }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 400, code: "INVALID_QUANTITY" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("a count sent as text '2' is a whole number and is accepted", async () => {
+    const order = await orderService.placeOneTimeOrder(
+      UID,
+      oneTimePayload({ orderItems: [oneTimeItem({ quantity: "2" })] }),
+    );
+    expect(order.totalPrice).toBe(60);
+  });
+
+  it("a declined saved address is refused and nothing is written", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "declined" });
+    await expect(
+      orderService.placeOneTimeOrder(UID, oneTimePayload({ address: { ...storedAddress, isApproved: "approved" } })),
+    ).rejects.toMatchObject({ statusCode: 400, code: "ADDRESS_DECLINED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("an address without a map point is refused and nothing is written", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "", longitude: "" });
+    await expect(orderService.placeOneTimeOrder(UID, oneTimePayload())).rejects.toMatchObject({
+      statusCode: 400,
+      code: "ADDRESS_LOCATION_REQUIRED",
+    });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("an address that no longer exists is refused and nothing is written", async () => {
+    getAddress.mockResolvedValue(null);
+    await expect(orderService.placeOneTimeOrder(UID, oneTimePayload())).rejects.toMatchObject({
+      statusCode: 404,
+      code: "ADDRESS_NOT_FOUND",
+    });
+    expect(save).not.toHaveBeenCalled();
+  });
+});
+
+describe("placeRecurringOrder takes its facts from the database", () => {
+  it("14 daily deliveries at 30 store the server total 420 and the payment equals it", async () => {
+    const order = await orderService.placeRecurringOrder(UID, recurringPayload());
+    expect(order.totalPrice).toBe(420);
+    expect(order.paymentDetails?.amount).toBe(420);
+    expect(order.status).toBe("pending");
+    expect(order.address.isApproved).toBe("pending");
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("a forged price of 1 is refused with 409 PRICE_CHANGED and nothing is written", async () => {
+    await expect(
+      orderService.placeRecurringOrder(
+        UID,
+        recurringPayload({ orderItems: [subItem({ price: 1, totalPrice: 14 })], totalPrice: 14 }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
+  it("a price change is refused with a schedule too", async () => {
+    await expect(
+      orderService.placeRecurringOrder(
+        UID,
+        recurringPayload({
+          orderItems: [subItem({ price: 31 })],
+          schedule: { startDate: "2026-12-18", frequency: "daily" },
+        }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("same unit price but a different total without a schedule is 409 SCHEDULE_CHANGED", async () => {
+    await expect(
+      orderService.placeRecurringOrder(UID, recurringPayload({ totalPrice: 210 })),
+    ).rejects.toMatchObject({ statusCode: 409, code: "SCHEDULE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("the slot volume comes from quantityKey, not from the sent quantity", async () => {
+    const order = await orderService.placeRecurringOrder(
+      UID,
+      recurringPayload({ orderItems: [subItem({ quantity: "5 litre" })], quantity: "5 litre" }),
+    );
+    expect(order.orderItems[0].quantity).toBe("500 ml");
+    expect(order.orderItems[0].quantityKey).toBe("500 ml");
+    const firstDay = Object.values(order.deliveryDates ?? {})[0];
+    expect(firstDay).toEqual({ morning: 500 });
+    expect(order.totalPrice).toBe(420);
+  });
+
+  it("the stored price snapshot is built by the server; the sent one is ignored", async () => {
+    const order = await orderService.placeRecurringOrder(
+      UID,
+      recurringPayload({
+        pricingSnapshot: { distanceKm: 99, quantityPrices: { "500 ml": 1, "1 litre": 1 } },
+      }),
+    );
+    expect(order.pricingSnapshot?.distanceKm).toBeCloseTo(0, 5);
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+  });
+
+  it("more than one item gives 400 INVALID_QUANTITY and nothing is written", async () => {
+    await expect(
+      orderService.placeRecurringOrder(UID, recurringPayload({ orderItems: [subItem(), subItem()] })),
+    ).rejects.toMatchObject({ statusCode: 400, code: "INVALID_QUANTITY" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("an unknown size gives 400 QUANTITY_UNAVAILABLE and nothing is written", async () => {
+    await expect(
+      orderService.placeRecurringOrder(
+        UID,
+        recurringPayload({ orderItems: [subItem({ quantityKey: "5 litre", quantity: "5 litre" })] }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 400, code: "QUANTITY_UNAVAILABLE" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("an address without a map point is refused and nothing is written", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: undefined, longitude: undefined });
+    await expect(orderService.placeRecurringOrder(UID, recurringPayload())).rejects.toMatchObject({
+      statusCode: 400,
+      code: "ADDRESS_LOCATION_REQUIRED",
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
+  it("an approved saved address starts the subscription even if the request says pending", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
+    const order = await orderService.placeRecurringOrder(UID, recurringPayload());
+    expect(order.status).toBe("in-progress");
+  });
+});

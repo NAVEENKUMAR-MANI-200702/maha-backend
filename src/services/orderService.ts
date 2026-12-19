@@ -7,6 +7,7 @@ import {
   OrderItem,
   OrderPricingSnapshot,
   Payment,
+  Product,
   RoutineType,
   ScheduleFrequency,
   UserRole,
@@ -17,7 +18,6 @@ import { orderRepository } from "../repositories/orderRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
-  ADDRESS_DECLINED_MESSAGE,
   buildDefaultSlotStatus,
   buildQuantityPriceSnapshot,
   calculateDeliveredMetrics,
@@ -35,6 +35,17 @@ import {
   istDayStartMs,
 } from "../utils/schedule";
 import { notificationService } from "./notificationService";
+import { PRICE_CHANGED_MESSAGE, priceOrder } from "./pricingService";
+
+const roundMoney = (value: number) => Math.round(value * 100) / 100;
+const TOTAL_TOLERANCE = 0.01;
+
+/** Whole number above 0, else null. An empty text is not 0 and not valid. */
+function parseItemCount(value: unknown): number | null {
+  if (typeof value === "string" && value.trim() === "") return null;
+  const count = Number(value);
+  return Number.isInteger(count) && count > 0 ? count : null;
+}
 
 function assertOrderAccess(
   order: Order,
@@ -96,31 +107,51 @@ export const orderService = {
       paymentDetails: Omit<Payment, "id" | "paidAt">;
     },
   ): Promise<Order> {
-    if (payload.address.isApproved === "declined") {
-      throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
+    // Address, approval and prices come from the database, never from the request.
+    const counts = payload.orderItems.map((item) => parseItemCount(item.quantity));
+    if (counts.some((count) => count === null)) {
+      throw new AppError(
+        "Quantity must be a whole number above 0",
+        400,
+        "INVALID_QUANTITY",
+      );
+    }
+    const priced = await priceOrder(uid, payload.address.id, payload.orderItems);
+    const address = priced.address;
+
+    const orderItems: OrderItem[] = priced.items.map((item, index) => {
+      const count = counts[index] as number;
+      return {
+        ...item,
+        quantity: count,
+        totalPrice: roundMoney(item.price * count),
+      };
+    });
+    const serverTotal = roundMoney(
+      orderItems.reduce((sum, item) => sum + item.totalPrice, 0),
+    );
+    if (
+      orderItems.some(
+        (item, index) =>
+          Math.abs(item.price - Number(payload.orderItems[index].price)) >
+          TOTAL_TOLERANCE,
+      ) ||
+      Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE
+    ) {
+      throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED", {
+        totalPrice: serverTotal,
+      });
     }
 
     const orderId = randomUUID();
     const paymentId = randomUUID();
     const nowIso = new Date().toISOString();
 
-    const products = await productRepository.getByIds(
-      payload.orderItems.map((item) => item.productId),
-    );
-    const productsById = new Map(products.map((p) => [p.id, p]));
-
-    const orderItems: OrderItem[] = payload.orderItems.map((item) => ({
-      ...item,
-      productName:
-        productsById.get(item.productId)?.name ??
-        item.productName ??
-        "Unknown Product",
-    }));
-
     const payment: Payment = {
       ...payload.paymentDetails,
       id: paymentId,
       userId: uid,
+      amount: serverTotal,
       paidAt: null,
       success: false,
       createdAt: nowIso,
@@ -130,21 +161,20 @@ export const orderService = {
       id: orderId,
       userId: uid,
       orderItems,
-      totalPrice: payload.totalPrice,
+      totalPrice: serverTotal,
       deliveredQuantity: 0,
       deliveredPrice: 0,
       orderDate: nowIso,
-      status:
-        payload.address.isApproved === "approved" ? "in-progress" : "pending",
+      status: address.isApproved === "approved" ? "in-progress" : "pending",
       requestedStartDate: payload.activationDate ?? null,
       activationDate:
-        payload.address.isApproved === "approved" ? payload.activationDate : null,
+        address.isApproved === "approved" ? payload.activationDate : null,
       isRecurring: false,
       recurrenceType: "none",
       completedAt: null,
       assignedTo: null,
       deliveredBy: null,
-      address: payload.address,
+      address,
       paymentId,
       paymentDetails: payment,
     };
@@ -203,8 +233,27 @@ export const orderService = {
       };
     },
   ): Promise<Order> {
-    if (payload.address.isApproved === "declined") {
-      throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
+    // Address, approval, size and prices come from the database, never from the request.
+    if (payload.orderItems.length !== 1) {
+      throw new AppError(
+        "A subscription needs exactly one item",
+        400,
+        "INVALID_QUANTITY",
+      );
+    }
+    const sentItem = payload.orderItems[0];
+    const priced = await priceOrder(uid, payload.address.id, [
+      {
+        ...sentItem,
+        quantityKey: sentItem.quantityKey ?? String(sentItem.quantity),
+      },
+    ]);
+    const address = priced.address;
+    const pricedItem = priced.items[0];
+    const unitPrice = pricedItem.price;
+    const quantityKey = pricedItem.quantityKey as string;
+    if (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE) {
+      throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED");
     }
 
     // With a schedule the server derives the dates (IST) and ignores the
@@ -227,18 +276,8 @@ export const orderService = {
     const paymentId = randomUUID();
     const nowIso = new Date().toISOString();
 
-    const products = await productRepository.getByIds(
-      payload.orderItems.map((item) => item.productId),
-    );
-    const productsById = new Map(products.map((p) => [p.id, p]));
-
-    const orderItems: OrderItem[] = payload.orderItems.map((item) => ({
-      ...item,
-      productName:
-        productsById.get(item.productId)?.name ??
-        item.productName ??
-        "Unknown Product",
-    }));
+    // The size sent as quantityKey decides the slot volume; the sent quantity text is not used.
+    const orderItems: OrderItem[] = [{ ...pricedItem, quantity: quantityKey }];
 
     const productName = orderItems[0]?.productName ?? "Subscription";
     const tomorrow = dayjs().add(1, "day");
@@ -253,27 +292,19 @@ export const orderService = {
         ? dayjs(payload.activationDate)
             .add(durationDays - 1, "day")
             .valueOf()
-        : payload.address.isApproved === "approved"
+        : address.isApproved === "approved"
           ? tomorrow.add(durationDays - 1, "day").valueOf()
           : null));
 
-    const initialItem = orderItems[0];
-    const initialQuantityKey = String(
-      initialItem?.quantityKey ?? initialItem?.quantity ?? "",
-    );
+    const initialQuantityKey = quantityKey;
 
-    const pricingSnapshot: OrderPricingSnapshot | undefined =
-      payload.pricingSnapshot
-        ? {
-            ...payload.pricingSnapshot,
-            quantityPrices: {
-              ...payload.pricingSnapshot.quantityPrices,
-              ...(initialQuantityKey
-                ? { [initialQuantityKey]: Number(initialItem?.price ?? 0) }
-                : {}),
-            },
-          }
-        : undefined;
+    const pricingSnapshot: OrderPricingSnapshot = {
+      distanceKm: priced.distanceKm,
+      quantityPrices: buildQuantityPriceSnapshot(
+        priced.products.get(sentItem.productId) as Product,
+        priced.distanceKm,
+      ),
+    };
 
     const payment: Payment = {
       ...payload.paymentDetails,
@@ -288,16 +319,15 @@ export const orderService = {
       id: orderId,
       userId: uid,
       orderItems,
-      ...(pricingSnapshot ? { pricingSnapshot } : {}),
+      pricingSnapshot,
       totalPrice: payload.totalPrice,
       deliveredQuantity: 0,
       deliveredPrice: 0,
       durationDays,
       orderDate: nowIso,
-      status:
-        payload.address.isApproved === "approved" ? "in-progress" : "pending",
+      status: address.isApproved === "approved" ? "in-progress" : "pending",
       activationDate:
-        payload.address.isApproved === "approved"
+        address.isApproved === "approved"
           ? (activationInput ?? tomorrow.valueOf())
           : null,
       endDate,
@@ -306,12 +336,12 @@ export const orderService = {
       recurrenceType: generated
         ? (`${durationDays}days` as Order["recurrenceType"])
         : payload.recurrenceType,
-      quantity: payload.quantity,
+      quantity: quantityKey,
       routineType: payload.routineType,
       completedAt: null,
       assignedTo: null,
       deliveredBy: null,
-      address: payload.address,
+      address,
       paymentId,
       paymentDetails: payment,
       ...(generated
@@ -345,7 +375,7 @@ export const orderService = {
       const qty = parseQuantityToMl(order.orderItems?.[0]?.quantity);
       const deliveryDates: NonNullable<Order["deliveryDates"]> = {};
       const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
-      const initialUnitPrice = Number(initialItem?.price ?? 0);
+      const initialUnitPrice = unitPrice;
 
       for (const day of totalDays) {
         const entry: { morning?: number; evening?: number } = {};
@@ -379,27 +409,25 @@ export const orderService = {
       order.deliveryStatus = deliveryStatus;
     }
 
-    if (generated) {
-      const serverTotal = calculateScheduledItemsTotal(order);
-      if (serverTotal === null) {
-        throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE", {
-          reason: "EMPTY_SCHEDULE",
-        });
-      }
-      if (Math.abs(serverTotal - payload.totalPrice) > 0.01) {
-        throw new AppError(
-          "Schedule changed, please review again",
-          409,
-          "SCHEDULE_CHANGED",
-          { totalPrice: serverTotal },
-        );
-      }
-      order.totalPrice = serverTotal;
-      order.orderItems = order.orderItems.map((item, index) =>
-        index === 0 ? { ...item, totalPrice: serverTotal } : item,
-      );
-      payment.amount = serverTotal;
+    const serverTotal = calculateScheduledItemsTotal(order);
+    if (serverTotal === null) {
+      throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE", {
+        reason: "EMPTY_SCHEDULE",
+      });
     }
+    if (Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE) {
+      throw new AppError(
+        "Schedule changed, please review again",
+        409,
+        "SCHEDULE_CHANGED",
+        { totalPrice: serverTotal },
+      );
+    }
+    order.totalPrice = serverTotal;
+    order.orderItems = order.orderItems.map((item, index) =>
+      index === 0 ? { ...item, totalPrice: serverTotal } : item,
+    );
+    payment.amount = serverTotal;
 
     await orderRepository.saveOrderAndPayment(order, payment);
     await deliveryRepository.syncOrderSchedule(order);
