@@ -1,5 +1,11 @@
 import { AppError } from "../middleware/errorHandler";
-import { Address, OrderItem, Product } from "../models/domain";
+import {
+  Address,
+  HubLocation,
+  OrderItem,
+  OrderPricingSnapshot,
+  Product,
+} from "../models/domain";
 import { configRepository } from "../repositories/configRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
@@ -27,10 +33,27 @@ function parseCoordinate(value: unknown, limit: number): number | null {
   return parsed;
 }
 
-/** Straight-line km from the center point to the address. The only place to change for road distance. */
-export async function getDeliveryDistanceKm(
+export interface DeliveryDistance {
+  distanceKm: number;
+  center: HubLocation;
+}
+
+/** The center as saved in an order's price snapshot: its point and name. */
+export function snapshotCenter(center: HubLocation): NonNullable<OrderPricingSnapshot["center"]> {
+  return {
+    latitude: center.latitude,
+    longitude: center.longitude,
+    ...(center.name ? { name: center.name } : {}),
+  };
+}
+
+/**
+ * Straight-line km from the center point to the address, with the center it
+ * was measured from (one read). The only place to change for road distance.
+ */
+export async function getDeliveryDistance(
   address: Pick<Address, "latitude" | "longitude">,
-): Promise<number> {
+): Promise<DeliveryDistance> {
   const latitude = parseCoordinate(address.latitude, 90);
   const longitude = parseCoordinate(address.longitude, 180);
   if (latitude === null || longitude === null) {
@@ -54,12 +77,16 @@ export async function getDeliveryDistanceKm(
     );
   }
 
-  return calculateDistanceKm(latitude, longitude, hub.latitude, hub.longitude);
+  return {
+    distanceKm: calculateDistanceKm(latitude, longitude, hub.latitude, hub.longitude),
+    center: hub,
+  };
 }
 
 export interface PricedOrder {
   address: Address;
   distanceKm: number;
+  center: HubLocation;
   products: Map<string, Product>;
   items: OrderItem[];
 }
@@ -82,7 +109,8 @@ export async function priceOrder(
     throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
   }
 
-  const distanceKm = await getDeliveryDistanceKm(address);
+  const { distanceKm, center } = await getDeliveryDistance(address);
+  const highestPriceKm = center.highestPriceKm ?? null;
 
   const found = await productRepository.getByIds(
     [...new Set(items.map((item) => item.productId))],
@@ -108,6 +136,7 @@ export async function priceOrder(
       product,
       quantityKey,
       distanceKm,
+      highestPriceKm,
     );
     if (resolved.price === null) {
       throw new AppError(ITEM_UNAVAILABLE_MESSAGE, 400, "DELIVERY_UNAVAILABLE");
@@ -117,8 +146,9 @@ export async function priceOrder(
       productName: product.name,
       quantityKey,
       price: resolved.price,
+      ...(resolved.basePrice !== undefined ? { basePrice: resolved.basePrice } : {}),
     };
   });
 
-  return { address, distanceKm, products, items: priced };
+  return { address, distanceKm, center, products, items: priced };
 }

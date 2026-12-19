@@ -15,6 +15,7 @@ import { orderRepository } from "../../src/repositories/orderRepository";
 import { paymentRepository } from "../../src/repositories/paymentRepository";
 import { productRepository } from "../../src/repositories/productRepository";
 import { addressService } from "../../src/services/addressService";
+import { configService } from "../../src/services/configService";
 import { deliveryService } from "../../src/services/deliveryService";
 import { orderService } from "../../src/services/orderService";
 import { paymentService } from "../../src/services/paymentService";
@@ -425,6 +426,74 @@ describe("slice 2 on a real DynamoDB engine", () => {
     expect(stored.totalPrice).toBe(30 * SUB_DAYS + 28);
     expect(await paymentAmount(stored)).toBe(30 * SUB_DAYS + 28);
     expect(stored.deliveryDates![day(1)].morning).toBe(500);
+  });
+
+  it("N1: a size with a base and a highest price is priced by distance and the order stores the split", async () => {
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    await productRepository.create({
+      id: "local-rule-milk",
+      name: "Local Rule Milk",
+      description: "LOCAL-ONLY",
+      mainImage: "https://example.com/p.png",
+      createdAt,
+      updatedAt: createdAt,
+      isRecurringOrder: true,
+      price: 60,
+      originalPrice: 65,
+      quantities: { "1 litre": { basePrice: 60, highestPrice: 65, distancePricing: [] } },
+    });
+    // The service keeps what a point-only update does not send.
+    await configRepository.setHubLocation({
+      latitude: 13.0827,
+      longitude: 80.2707,
+      name: "Local shop",
+      highestPriceKm: 15,
+    });
+    try {
+      await configService.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
+      expect(await configRepository.getHubLocation()).toEqual({
+        latitude: 13.0827,
+        longitude: 80.2707,
+        name: "Local shop",
+        highestPriceKm: 15,
+      });
+
+      const uid = await newUser("n1");
+      // 0.044 degrees north: about 4.9 km, so the litre costs 62.
+      const [a] = await addAddr(uid, false, { latitude: "13.1267" });
+      await approve(uid, a.id);
+      const address = await getAddr(uid, a.id);
+      const days = 3;
+      const order = await orderService.placeRecurringOrder(uid, {
+        orderItems: [
+          { productId: "local-rule-milk", quantityKey: "1 litre", quantity: "1 litre", price: 62, totalPrice: 62 * days },
+        ],
+        totalPrice: 62 * days,
+        recurrenceType: "custom" as const,
+        quantity: "1 litre",
+        routineType: "morning" as const,
+        activationDate: dayStartMs(1),
+        endDate: dayStartMs(days),
+        durationDays: days,
+        address,
+        paymentDetails: { userId: uid, amount: 62 * days, method: "cod" as const, success: false },
+      });
+
+      const stored = await reload(order.id);
+      expect(stored.orderItems[0]).toMatchObject({ price: 62, basePrice: 60 });
+      expect(stored.totalPrice).toBe(62 * days);
+      expect(await paymentAmount(stored)).toBe(62 * days);
+      expect(stored.pricingSnapshot).toMatchObject({
+        quantityPrices: { "1 litre": 62 },
+        basePrices: { "1 litre": 60 },
+        highestPriceKm: 15,
+        center: { latitude: 13.0827, longitude: 80.2707, name: "Local shop" },
+      });
+      expect(stored.pricingSnapshot!.distanceKm!).toBeGreaterThan(4.8);
+      expect(stored.pricingSnapshot!.distanceKm!).toBeLessThan(5);
+    } finally {
+      await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
+    }
   });
 
   it("O5: cancelling marks the order and its schedule rows cancelled and removes it from the agent list", async () => {

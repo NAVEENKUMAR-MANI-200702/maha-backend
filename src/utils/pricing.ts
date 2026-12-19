@@ -1,5 +1,6 @@
 import dayjs from "dayjs";
 import { DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
+import { priceForDistance } from "./priceRule";
 
 export const ADDRESS_DECLINED_MESSAGE =
   "Sorry, delivery is not available to this address. Please contact 9600900258.";
@@ -62,10 +63,51 @@ export function calculateDistanceKm(
   return earthRadiusKm * 2 * Math.atan2(Math.sqrt(value), Math.sqrt(1 - value));
 }
 
+/** Both new prices must be real numbers, base above 0 and highest not below base. Anything else is an old-format size. */
+function getDistanceRulePrices(
+  quantityPricing: QuantityPricing | undefined,
+): { basePrice: number; highestPrice: number } | null {
+  const basePrice = quantityPricing?.basePrice;
+  const highestPrice = quantityPricing?.highestPrice;
+  if (
+    typeof basePrice !== "number" ||
+    typeof highestPrice !== "number" ||
+    !Number.isFinite(basePrice) ||
+    !Number.isFinite(highestPrice) ||
+    !(basePrice > 0) ||
+    highestPrice < basePrice
+  ) {
+    return null;
+  }
+  return { basePrice, highestPrice };
+}
+
 export function resolveDistancePrice(
   quantityPricing: QuantityPricing | undefined,
   distanceKm: number | null,
+  highestPriceKm: number | null,
 ) {
+  const exceedsMaximum =
+    distanceKm !== null &&
+    quantityPricing?.maxDistanceKm != null &&
+    distanceKm > Number(quantityPricing.maxDistanceKm);
+
+  // New format: base price + distance amount. Only this path rounds the distance (inside priceForDistance).
+  const rule = getDistanceRulePrices(quantityPricing);
+  if (rule) {
+    return {
+      price: priceForDistance(
+        rule.basePrice,
+        rule.highestPrice,
+        distanceKm,
+        highestPriceKm,
+      ),
+      basePrice: rule.basePrice,
+      isAvailable: !exceedsMaximum,
+      matchedRange: null,
+    };
+  }
+
   const rows = quantityPricing?.distancePricing ?? [];
   const fallback = rows[rows.length - 1] ?? null;
   const normalizedDistance = distanceKm ?? 0;
@@ -75,10 +117,6 @@ export function resolveDistancePrice(
     return normalizedDistance >= minimum && normalizedDistance <= maximum;
   });
   const row = match ?? fallback;
-  const exceedsMaximum =
-    distanceKm !== null &&
-    quantityPricing?.maxDistanceKm != null &&
-    distanceKm > Number(quantityPricing.maxDistanceKm);
 
   return {
     price: Number(row?.price ?? 0),
@@ -96,25 +134,56 @@ export function resolveProductQuantityPrice(
   product: Product,
   quantityKey: string,
   distanceKm: number | null,
+  highestPriceKm: number | null,
 ) {
   const pricing = product.quantities?.[quantityKey];
   if (!pricing) return { price: null, isAvailable: false };
-  const resolved = resolveDistancePrice(pricing, distanceKm);
+  const resolved = resolveDistancePrice(pricing, distanceKm, highestPriceKm);
   return {
     price: resolved.isAvailable ? resolved.price : null,
     isAvailable: resolved.isAvailable,
     matchedRange: resolved.matchedRange,
+    ...("basePrice" in resolved && resolved.isAvailable
+      ? { basePrice: resolved.basePrice }
+      : {}),
   };
 }
 
 export function buildQuantityPriceSnapshot(
   product: Product,
   distanceKm: number | null,
+  highestPriceKm: number | null,
 ): Record<string, number> {
   return Object.fromEntries(
     Object.keys(product.quantities ?? {}).flatMap((quantityKey) => {
-      const resolved = resolveProductQuantityPrice(product, quantityKey, distanceKm);
+      const resolved = resolveProductQuantityPrice(
+        product,
+        quantityKey,
+        distanceKm,
+        highestPriceKm,
+      );
       return resolved.price === null ? [] : [[quantityKey, resolved.price]];
+    }),
+  );
+}
+
+/** Base price of each available new-format size. Old-format sizes have none. */
+export function buildBasePriceSnapshot(
+  product: Product,
+  distanceKm: number | null,
+  highestPriceKm: number | null,
+): Record<string, number> {
+  return Object.fromEntries(
+    Object.keys(product.quantities ?? {}).flatMap((quantityKey) => {
+      const resolved = resolveProductQuantityPrice(
+        product,
+        quantityKey,
+        distanceKm,
+        highestPriceKm,
+      );
+      return "basePrice" in resolved && resolved.basePrice !== undefined
+        ? [[quantityKey, resolved.basePrice]]
+        : [];
     }),
   );
 }

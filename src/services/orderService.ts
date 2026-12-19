@@ -3,6 +3,7 @@ import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
 import {
   DeliveryStatusValue,
+  HubLocation,
   Order,
   OrderItem,
   OrderPricingSnapshot,
@@ -18,10 +19,10 @@ import { orderRepository } from "../repositories/orderRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
+  buildBasePriceSnapshot,
   buildDefaultSlotStatus,
   buildQuantityPriceSnapshot,
   calculateDeliveredMetrics,
-  calculateDistanceKm,
   calculateScheduledItemsTotal,
   generateAvailableDates,
   isDeliveryPlanComplete,
@@ -35,7 +36,12 @@ import {
   istDayStartMs,
 } from "../utils/schedule";
 import { notificationService } from "./notificationService";
-import { PRICE_CHANGED_MESSAGE, priceOrder } from "./pricingService";
+import {
+  PRICE_CHANGED_MESSAGE,
+  getDeliveryDistance,
+  priceOrder,
+  snapshotCenter,
+} from "./pricingService";
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 const TOTAL_TOLERANCE = 0.01;
@@ -169,6 +175,13 @@ export const orderService = {
       requestedStartDate: payload.activationDate ?? null,
       activationDate:
         address.isApproved === "approved" ? payload.activationDate : null,
+      // Prices of a one-time order are on its items (two products can share a size name).
+      pricingSnapshot: {
+        distanceKm: priced.distanceKm,
+        quantityPrices: {},
+        highestPriceKm: priced.center.highestPriceKm ?? null,
+        center: snapshotCenter(priced.center),
+      },
       isRecurring: false,
       recurrenceType: "none",
       completedAt: null,
@@ -298,12 +311,23 @@ export const orderService = {
 
     const initialQuantityKey = quantityKey;
 
+    const highestPriceKm = priced.center.highestPriceKm ?? null;
+    const snapshotProduct = priced.products.get(sentItem.productId) as Product;
+    const basePrices = buildBasePriceSnapshot(
+      snapshotProduct,
+      priced.distanceKm,
+      highestPriceKm,
+    );
     const pricingSnapshot: OrderPricingSnapshot = {
       distanceKm: priced.distanceKm,
       quantityPrices: buildQuantityPriceSnapshot(
-        priced.products.get(sentItem.productId) as Product,
+        snapshotProduct,
         priced.distanceKm,
+        highestPriceKm,
       ),
+      ...(Object.keys(basePrices).length > 0 ? { basePrices } : {}),
+      highestPriceKm,
+      center: snapshotCenter(priced.center),
     };
 
     const payment: Payment = {
@@ -987,43 +1011,36 @@ export const orderService = {
         );
       }
 
+      // The stored distance is used when there is one. Otherwise it is worked out
+      // from the address in the same place as for new orders.
       let pricingDistanceKm = updatedPricingSnapshot?.distanceKm ?? null;
+      let currentCenter: HubLocation | null = null;
       if (pricingDistanceKm === null) {
-        const addrLat = Number(order.address?.latitude);
-        const addrLng = Number(order.address?.longitude);
-        if (!Number.isFinite(addrLat) || !Number.isFinite(addrLng)) {
-          throw new AppError(
-            "This older subscription has no saved delivery distance. Update its address location before changing quantity.",
-            400,
-            "MISSING_LOCATION",
-          );
+        try {
+          const located = await getDeliveryDistance(order.address);
+          pricingDistanceKm = located.distanceKm;
+          currentCenter = located.center;
+        } catch (error) {
+          if (error instanceof AppError && error.code === "ADDRESS_LOCATION_REQUIRED") {
+            throw new AppError(
+              "This older subscription has no saved delivery distance. Update its address location before changing quantity.",
+              400,
+              "MISSING_LOCATION",
+            );
+          }
+          throw error;
         }
-
-        const hubLocation = await configRepository.getHubLocation();
-        if (
-          !hubLocation ||
-          !Number.isFinite(hubLocation.latitude) ||
-          !Number.isFinite(hubLocation.longitude)
-        ) {
-          throw new AppError(
-            "The delivery distance could not be calculated. Please try again later.",
-            500,
-            "MISSING_HUB_LOCATION",
-          );
-        }
-
-        pricingDistanceKm = calculateDistanceKm(
-          addrLat,
-          addrLng,
-          hubLocation.latitude,
-          hubLocation.longitude,
-        );
+      } else {
+        // A missing center must not break a size change when the distance is stored.
+        currentCenter = await configRepository.getHubLocation();
       }
+      const highestPriceKm = currentCenter?.highestPriceKm ?? null;
 
       const resolvedPrice = resolveProductQuantityPrice(
         productData,
         targetQuantityKey,
         pricingDistanceKm,
+        highestPriceKm,
       );
       if (resolvedPrice.price === null) {
         throw new AppError(
@@ -1036,18 +1053,47 @@ export const orderService = {
       const currentCatalogPrices = buildQuantityPriceSnapshot(
         productData,
         pricingDistanceKm,
+        highestPriceKm,
+      );
+      const currentBasePrices = buildBasePriceSnapshot(
+        productData,
+        pricingDistanceKm,
+        highestPriceKm,
       );
       const savedPrices = updatedPricingSnapshot?.quantityPrices ?? {};
+      const originalPriceStored =
+        Boolean(originalQuantityKey) && Number.isFinite(Number(item?.price));
+      // A base price is written only for sizes priced now, never for a size whose price was already stored.
+      const basePricesPricedNow = Object.fromEntries(
+        Object.entries(currentBasePrices).filter(
+          ([key]) =>
+            !(key in savedPrices) && !(originalPriceStored && key === originalQuantityKey),
+        ),
+      );
+      const mergedBasePrices = {
+        ...(updatedPricingSnapshot?.basePrices ?? {}),
+        ...basePricesPricedNow,
+      };
       updatedPricingSnapshot = {
+        ...updatedPricingSnapshot,
         distanceKm: pricingDistanceKm,
         quantityPrices: {
           ...currentCatalogPrices,
           ...savedPrices,
-          ...(originalQuantityKey && Number.isFinite(Number(item?.price))
+          ...(originalPriceStored
             ? { [originalQuantityKey]: Number(item?.price ?? 0) }
             : {}),
           [targetQuantityKey]: resolvedPrice.price,
         },
+        ...(Object.keys(mergedBasePrices).length > 0
+          ? { basePrices: mergedBasePrices }
+          : {}),
+        highestPriceKm: updatedPricingSnapshot?.highestPriceKm ?? highestPriceKm,
+        ...(updatedPricingSnapshot?.center
+          ? { center: updatedPricingSnapshot.center }
+          : currentCenter
+            ? { center: snapshotCenter(currentCenter) }
+            : {}),
       };
       targetUnitPrice = resolvedPrice.price;
     }

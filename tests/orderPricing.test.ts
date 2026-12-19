@@ -7,8 +7,14 @@ import { productRepository } from "../src/repositories/productRepository";
 import { userRepository } from "../src/repositories/userRepository";
 import { notificationService } from "../src/services/notificationService";
 import { orderService } from "../src/services/orderService";
-import { getDeliveryDistanceKm, priceOrder } from "../src/services/pricingService";
-import { ADDRESS_DECLINED_MESSAGE } from "../src/utils/pricing";
+import { getDeliveryDistance, priceOrder } from "../src/services/pricingService";
+import {
+  ADDRESS_DECLINED_MESSAGE,
+  buildBasePriceSnapshot,
+  buildQuantityPriceSnapshot,
+  resolveDistancePrice,
+  resolveProductQuantityPrice,
+} from "../src/utils/pricing";
 
 // S1: the server takes the address, approval, unit price and total from the
 // database, not from the request. Repositories are spied, so nothing touches
@@ -123,13 +129,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("getDeliveryDistanceKm", () => {
+describe("getDeliveryDistance", () => {
   it("is 0 for an address on the center point", async () => {
-    expect(await getDeliveryDistanceKm(storedAddress)).toBeCloseTo(0, 5);
+    expect((await getDeliveryDistance(storedAddress)).distanceKm).toBeCloseTo(0, 5);
   });
 
   it("is about 7.8 km for a point 0.07 degrees north", async () => {
-    const km = await getDeliveryDistanceKm({ ...storedAddress, latitude: "13.15" });
+    const { distanceKm: km } = await getDeliveryDistance({ ...storedAddress, latitude: "13.15" });
     expect(km).toBeGreaterThan(7.7);
     expect(km).toBeLessThan(7.9);
   });
@@ -143,16 +149,26 @@ describe("getDeliveryDistanceKm", () => {
     ["longitude out of range", { longitude: "-181" }],
   ])("%s gives 400 ADDRESS_LOCATION_REQUIRED", async (_name, patch) => {
     await expect(
-      getDeliveryDistanceKm({ ...storedAddress, ...patch } as Address),
+      getDeliveryDistance({ ...storedAddress, ...patch } as Address),
     ).rejects.toMatchObject({ statusCode: 400, code: "ADDRESS_LOCATION_REQUIRED" });
   });
 
   it("no center point gives 500 MISSING_HUB_LOCATION", async () => {
     getHub.mockResolvedValue(null);
-    await expect(getDeliveryDistanceKm(storedAddress)).rejects.toMatchObject({
+    await expect(getDeliveryDistance(storedAddress)).rejects.toMatchObject({
       statusCode: 500,
       code: "MISSING_HUB_LOCATION",
     });
+  });
+});
+
+describe("getDeliveryDistance returns the center it used", () => {
+  it("returns the stored center with its limit and name, from one read", async () => {
+    const center = { ...HUB, name: "Main shop", address: "1 Market Road", highestPriceKm: 15 };
+    getHub.mockResolvedValue(center);
+    const result = await getDeliveryDistance(storedAddress);
+    expect(result.center).toEqual(center);
+    expect(getHub).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -426,5 +442,243 @@ describe("placeRecurringOrder takes its facts from the database", () => {
     getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
     const order = await orderService.placeRecurringOrder(UID, recurringPayload());
     expect(order.status).toBe("in-progress");
+  });
+});
+
+// S2: new-format sizes (basePrice + highestPrice) use the distance rule. Sizes
+// without both prices keep their km ranges, with the exact (unrounded) distance.
+describe("pricing.ts with the distance rule", () => {
+  const newSize = { basePrice: 60, highestPrice: 65, distancePricing: [] };
+  const oldSize = {
+    maxDistanceKm: 20,
+    distancePricing: [
+      { minKm: 0, maxKm: 5, price: 30 },
+      { minKm: 5, maxKm: 20, price: 35 },
+    ],
+  };
+
+  it("a new-format size gets its price from the rule and returns the base price", () => {
+    expect(resolveDistancePrice(newSize, 4.9, 15)).toMatchObject({
+      price: 62,
+      basePrice: 60,
+      isAvailable: true,
+    });
+  });
+
+  it("a new-format size works with no km ranges at all", () => {
+    expect(resolveDistancePrice(newSize, 0, 15).isAvailable).toBe(true);
+  });
+
+  it("a new-format size costs the highest price when the limit is not set or the distance is unknown", () => {
+    expect(resolveDistancePrice(newSize, 4.9, null).price).toBe(65);
+    expect(resolveDistancePrice(newSize, null, 15).price).toBe(65);
+  });
+
+  it("a new-format size is not available past maxDistanceKm (exact distance)", () => {
+    const limited = { ...newSize, maxDistanceKm: 20 };
+    expect(resolveDistancePrice(limited, 20, 15).isAvailable).toBe(true);
+    expect(resolveDistancePrice(limited, 20.004, 15).isAvailable).toBe(false);
+  });
+
+  it("a new-format size with no maxDistanceKm is available at any distance", () => {
+    expect(resolveDistancePrice(newSize, 500, 15)).toMatchObject({ price: 65, isAvailable: true });
+  });
+
+  it("an old-format size does not round the distance: 5.004 km still gives the second row", () => {
+    expect(resolveDistancePrice(oldSize, 5.004, 15)).toMatchObject({ price: 35, isAvailable: true });
+    expect(resolveDistancePrice(oldSize, 5.004, 15)).not.toHaveProperty("basePrice");
+  });
+
+  it("an old-format maxDistanceKm of 20 still refuses 20.004 km", () => {
+    expect(resolveDistancePrice(oldSize, 20, 15).isAvailable).toBe(true);
+    expect(resolveDistancePrice(oldSize, 20.004, 15).isAvailable).toBe(false);
+  });
+
+  it.each([
+    ["only the base price", { basePrice: 60 }],
+    ["only the highest price", { highestPrice: 65 }],
+    ["a base price of 0", { basePrice: 0, highestPrice: 65 }],
+    ["a highest price below the base", { basePrice: 60, highestPrice: 59 }],
+    ["prices sent as text", { basePrice: "60", highestPrice: "65" }],
+    ["a price that is not a number", { basePrice: Number.NaN, highestPrice: 65 }],
+  ])("%s means old format (km ranges)", (_name, extra) => {
+    const result = resolveDistancePrice({ ...oldSize, ...extra } as never, 4.9, 15);
+    expect(result.price).toBe(30);
+    expect(result).not.toHaveProperty("basePrice");
+  });
+
+  it("the product helpers pass the limit through and return the base price", () => {
+    const product = {
+      quantities: { "1 litre": newSize, "500 ml": oldSize },
+    } as unknown as Product;
+    expect(resolveProductQuantityPrice(product, "1 litre", 4.9, 15)).toMatchObject({
+      price: 62,
+      basePrice: 60,
+    });
+    expect(resolveProductQuantityPrice(product, "500 ml", 4.9, 15)).toMatchObject({ price: 30 });
+    expect(buildQuantityPriceSnapshot(product, 4.9, 15)).toEqual({ "1 litre": 62, "500 ml": 30 });
+    expect(buildBasePriceSnapshot(product, 4.9, 15)).toEqual({ "1 litre": 60 });
+  });
+});
+
+// ---- S2 placement ---------------------------------------------------------
+
+// About 4.9 km north of the center: 62 for the litre and 31 for 500 ml with a 15 km limit.
+const NEAR = { ...storedAddress, latitude: "13.124" };
+const CENTER = { ...HUB, name: "Main shop", address: "1 Market Road", highestPriceKm: 15 };
+
+// 1 litre 60 to 65 and 500 ml 30 to 33. A new-format size needs no km ranges.
+const newMilk = {
+  id: "milk",
+  name: "Milk",
+  quantities: {
+    "500 ml": { basePrice: 30, highestPrice: 33, distancePricing: [] },
+    "1 litre": { basePrice: 60, highestPrice: 65, distancePricing: [] },
+  },
+} as unknown as Product;
+
+describe("S2: placing orders with the distance rule", () => {
+  beforeEach(() => {
+    getHub.mockResolvedValue({ ...CENTER });
+    getProducts.mockResolvedValue([newMilk] as never);
+    getAddress.mockResolvedValue({ ...NEAR });
+  });
+
+  it("the test address is about 4.9 km from the center", async () => {
+    const { distanceKm } = await getDeliveryDistance(NEAR);
+    expect(distanceKm).toBeGreaterThan(4.8);
+    expect(distanceKm).toBeLessThan(5);
+  });
+
+  it("priceOrder gives 62 for the litre and 31 for 500 ml, with the base price on the item", async () => {
+    const litre = await priceOrder(UID, "addr-1", [oneTimeItem({ quantityKey: "1 litre" })] as never);
+    expect(litre.items[0]).toMatchObject({ price: 62, basePrice: 60 });
+    const small = await priceOrder(UID, "addr-1", [oneTimeItem()] as never);
+    expect(small.items[0]).toMatchObject({ price: 31, basePrice: 30 });
+    expect(small.center).toEqual(CENTER);
+  });
+
+  it("priceOrder reads the center once", async () => {
+    await priceOrder(UID, "addr-1", [oneTimeItem(), oneTimeItem({ quantityKey: "1 litre" })] as never);
+    expect(getHub).toHaveBeenCalledTimes(1);
+  });
+
+  it("an old-format size has no basePrice on its item", async () => {
+    getProducts.mockResolvedValue([milk] as never);
+    const result = await priceOrder(UID, "addr-1", [oneTimeItem()] as never);
+    expect(result.items[0]).not.toHaveProperty("basePrice");
+  });
+
+  it("without a limit in the center everyone pays the highest price", async () => {
+    getHub.mockResolvedValue({ ...HUB });
+    const result = await priceOrder(UID, "addr-1", [oneTimeItem({ quantityKey: "1 litre" })] as never);
+    expect(result.items[0]).toMatchObject({ price: 65, basePrice: 60 });
+  });
+
+  it("a one-time order of 2 litres gives 124 and stores the split", async () => {
+    const order = await orderService.placeOneTimeOrder(
+      UID,
+      oneTimePayload({
+        orderItems: [oneTimeItem({ quantityKey: "1 litre", price: 62, totalPrice: 124 })],
+        totalPrice: 124,
+      }),
+    );
+    expect(order.totalPrice).toBe(124);
+    expect(order.paymentDetails?.amount).toBe(124);
+    expect(order.orderItems[0]).toMatchObject({ price: 62, basePrice: 60, totalPrice: 124 });
+    expect(order.pricingSnapshot).toMatchObject({
+      quantityPrices: {},
+      highestPriceKm: 15,
+      center: { latitude: HUB.latitude, longitude: HUB.longitude, name: "Main shop" },
+    });
+    expect(order.pricingSnapshot?.distanceKm).toBeGreaterThan(4.8);
+    expect(save.mock.calls[0][0]).toBe(order);
+  });
+
+  it("a one-time order sent with the old highest price (65) is refused with 409 and nothing is written", async () => {
+    await expect(
+      orderService.placeOneTimeOrder(
+        UID,
+        oneTimePayload({
+          orderItems: [oneTimeItem({ quantityKey: "1 litre", price: 65, totalPrice: 130 })],
+          totalPrice: 130,
+        }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("a one-time order of an old-format size still gets a snapshot with no base prices", async () => {
+    getProducts.mockResolvedValue([milk] as never);
+    getHub.mockResolvedValue({ ...HUB });
+    getAddress.mockResolvedValue({ ...storedAddress });
+    const order = await orderService.placeOneTimeOrder(UID, oneTimePayload());
+    expect(order.orderItems[0]).not.toHaveProperty("basePrice");
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({});
+    expect(order.pricingSnapshot).not.toHaveProperty("basePrices");
+  });
+
+  it("a subscription of the litre holds 60 and 62, and the snapshot holds every size", async () => {
+    const order = await orderService.placeRecurringOrder(
+      UID,
+      recurringPayload({
+        orderItems: [subItem({ quantityKey: "1 litre", quantity: "1 litre", price: 62 })],
+        quantity: "1 litre",
+        totalPrice: 868,
+      }),
+    );
+    expect(order.orderItems[0]).toMatchObject({ price: 62, basePrice: 60 });
+    expect(order.totalPrice).toBe(868);
+    expect(order.pricingSnapshot).toMatchObject({
+      quantityPrices: { "500 ml": 31, "1 litre": 62 },
+      basePrices: { "500 ml": 30, "1 litre": 60 },
+      highestPriceKm: 15,
+      center: { latitude: HUB.latitude, longitude: HUB.longitude, name: "Main shop" },
+    });
+    expect(order.pricingSnapshot?.distanceKm).toBeGreaterThan(4.8);
+    expect(order.pricingSnapshot?.distanceKm).toBeLessThan(5);
+  });
+
+  it("morning and evening both charge the new price: 14 days x 2 x 62", async () => {
+    const order = await orderService.placeRecurringOrder(
+      UID,
+      recurringPayload({
+        orderItems: [subItem({ quantityKey: "1 litre", quantity: "1 litre", price: 62 })],
+        quantity: "1 litre",
+        routineType: "both",
+        totalPrice: 1736,
+      }),
+    );
+    expect(order.totalPrice).toBe(1736);
+    expect(order.paymentDetails?.amount).toBe(1736);
+  });
+
+  it("the center name is left out of the snapshot when the center has none", async () => {
+    getHub.mockResolvedValue({ ...HUB, highestPriceKm: 15 });
+    const order = await orderService.placeRecurringOrder(
+      UID,
+      recurringPayload({ orderItems: [subItem({ price: 31 })], totalPrice: 434 }),
+    );
+    expect(order.pricingSnapshot?.center).toEqual({ latitude: HUB.latitude, longitude: HUB.longitude });
+  });
+
+  it("a subscription of an old-format size has no base prices in its snapshot", async () => {
+    getProducts.mockResolvedValue([milk] as never);
+    getHub.mockResolvedValue({ ...HUB });
+    getAddress.mockResolvedValue({ ...storedAddress });
+    const order = await orderService.placeRecurringOrder(UID, recurringPayload());
+    expect(order.orderItems[0]).not.toHaveProperty("basePrice");
+    expect(order.pricingSnapshot).not.toHaveProperty("basePrices");
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+  });
+
+  it("a subscription sent at the old highest price is refused with 409", async () => {
+    await expect(
+      orderService.placeRecurringOrder(
+        UID,
+        recurringPayload({ orderItems: [subItem({ price: 33 })], totalPrice: 462 }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
+    expect(save).not.toHaveBeenCalled();
   });
 });

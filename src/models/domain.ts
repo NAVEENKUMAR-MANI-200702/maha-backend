@@ -17,6 +17,9 @@ export interface DistancePricingRow {
 
 export interface QuantityPricing {
   maxDistanceKm?: number | null;
+  // Both or neither. With both, the distance rule is used instead of the km ranges.
+  basePrice?: number;
+  highestPrice?: number;
   distancePricing: DistancePricingRow[];
 }
 
@@ -91,6 +94,10 @@ export interface Payment {
 export interface OrderPricingSnapshot {
   distanceKm: number | null;
   quantityPrices: Record<string, number>;
+  // Only sizes priced with the distance rule. Distance amount = price - basePrice.
+  basePrices?: Record<string, number>;
+  highestPriceKm?: number | null;
+  center?: { latitude: number; longitude: number; name?: string };
 }
 
 export interface OrderItem {
@@ -99,6 +106,7 @@ export interface OrderItem {
   productName?: string;
   quantity: number | string;
   price: number;
+  basePrice?: number;
   totalPrice: number;
   durationDays?: number;
 }
@@ -202,4 +210,8 @@ export interface NotificationItem {
 export interface HubLocation {
   latitude: number;
   longitude: number;
+  name?: string;
+  address?: string;
+  // From this distance on, the highest price applies. Not set: everyone pays the highest price.
+  highestPriceKm?: number;
 }
