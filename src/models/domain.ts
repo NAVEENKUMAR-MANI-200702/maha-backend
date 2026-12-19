@@ -108,7 +108,16 @@ export interface PhoneIndexRecord {
   updatedAt: string;
 }
 
+export type OtpDeliveryChannel = "whatsapp" | "test-fixed";
+export type OtpDeliveryStatus =
+  | "accepted"
+  | "sent"
+  | "delivered"
+  | "read"
+  | "failed";
+
 export interface OtpChallengeRecord {
+  challengeId?: string;
   purpose: OtpPurpose;
   phoneNumber: string;
   uid?: string | null;
@@ -122,6 +131,23 @@ export interface OtpChallengeRecord {
   lastSentAt: number;
   cooldownUntil: number;
   consumedAt?: string | null;
+  channel?: OtpDeliveryChannel;
+  messageId?: string | null;
+  deliveryStatus?: OtpDeliveryStatus;
+  deliveryErrorCode?: string | null;
+  deliveryUpdatedAt?: string | null;
+  createdAt?: string;
+}
+
+export interface WhatsappMessageStatusRecord {
+  messageId: string;
+  purpose: OtpPurpose;
+  phoneNumber: string;
+  challengeId: string;
+  status: OtpDeliveryStatus;
+  errorCode?: string | null;
+  ttl: number;
+  updatedAt: string;
 }
 
 export interface OtpProofRecord {

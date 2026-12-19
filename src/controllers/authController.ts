@@ -35,6 +35,67 @@ export const authController = {
     }
   },
 
+  async whatsappSendOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await authService.whatsappSignupSendOtp(
+        req.body.phoneNumber,
+        req.body.countryCode,
+        getClientIp(req),
+      );
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async whatsappResendOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await authService.whatsappSignupSendOtp(
+        req.body.phoneNumber,
+        req.body.countryCode,
+        getClientIp(req),
+      );
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async whatsappVerifyOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await authService.whatsappSignupVerifyOtp({
+        phoneNumber: req.body.phoneNumber,
+        countryCode: req.body.countryCode,
+        otp: req.body.otp,
+        challengeId: req.body.challengeId,
+        clientIp: getClientIp(req),
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async whatsappChallengeStatus(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) {
+    try {
+      const result = await authService.getWhatsappChallengeStatus({
+        challengeId: String(req.params.challengeId),
+        phoneNumber: String(req.query.phoneNumber),
+        countryCode:
+          typeof req.query.countryCode === "string"
+            ? req.query.countryCode
+            : "+91",
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async signupVerifyOtp(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await authService.signupVerifyOtp(

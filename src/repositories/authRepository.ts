@@ -4,11 +4,13 @@ import { AppError } from "../middleware/errorHandler";
 import {
   AuthProvider,
   OtpChallengeRecord,
+  OtpDeliveryStatus,
   OtpProofRecord,
   OtpPurpose,
   PhoneIndexRecord,
   RefreshSessionRecord,
   User,
+  WhatsappMessageStatusRecord,
 } from "../models/domain";
 import {
   otpChallengeKey,
@@ -22,6 +24,8 @@ import {
   refreshSessionKey,
   refreshSessionKeys,
   userKeys,
+  whatsappMessageStatusKey,
+  whatsappMessageStatusKeys,
 } from "../models/dynamoKeys";
 import {
   batchWriteAll,
@@ -68,22 +72,137 @@ export const authRepository = {
   },
 
   async saveOtpChallenge(record: OtpChallengeRecord): Promise<void> {
-    await putItem({
+    const challengeItem = {
       ...record,
       ...otpChallengeKeys(record.purpose, record.phoneNumber),
-    });
+    };
+
+    if (record.channel === "whatsapp" && record.messageId && record.challengeId) {
+      const msgItem: WhatsappMessageStatusRecord & Record<string, unknown> = {
+        ...whatsappMessageStatusKeys(record.messageId),
+        messageId: record.messageId,
+        purpose: record.purpose,
+        phoneNumber: record.phoneNumber,
+        challengeId: record.challengeId,
+        status: record.deliveryStatus ?? "accepted",
+        errorCode: record.deliveryErrorCode ?? null,
+        ttl: record.ttl,
+        updatedAt: record.createdAt ?? new Date().toISOString(),
+      };
+      await transactWrite([
+        {
+          Put: {
+            TableName: TABLE_NAME,
+            Item: challengeItem,
+          },
+        },
+        {
+          Put: {
+            TableName: TABLE_NAME,
+            Item: msgItem,
+          },
+        },
+      ]);
+      return;
+    }
+
+    await putItem(challengeItem);
   },
 
-  async incrementOtpAttempts(
-    purpose: OtpPurpose,
-    phoneNumber: string,
-    attempts: number,
-  ): Promise<void> {
+  async incrementOtpAttempts(params: {
+    purpose: OtpPurpose;
+    phoneNumber: string;
+    challengeId?: string | null;
+    maxAttempts: number;
+    nowMs: number;
+  }): Promise<number> {
+    try {
+      const condParts = [
+        "attribute_exists(PK)",
+        "(attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
+        "expiresAt > :nowMs",
+        "attempts < :maxAttempts",
+      ];
+      const exprValues: Record<string, unknown> = {
+        ":one": 1,
+        ":nullVal": null,
+        ":nowMs": params.nowMs,
+        ":maxAttempts": params.maxAttempts,
+      };
+      if (params.challengeId) {
+        condParts.push("challengeId = :challengeId");
+        exprValues[":challengeId"] = params.challengeId;
+      }
+
+      const updated = await updateItem({
+        Key: otpChallengeKey(params.purpose, params.phoneNumber),
+        UpdateExpression: "SET attempts = attempts + :one",
+        ConditionExpression: condParts.join(" AND "),
+        ExpressionAttributeValues: exprValues,
+        ReturnValues: "ALL_NEW",
+      });
+      return Number(updated?.attempts ?? 0);
+    } catch (error) {
+      if (isConditionalFailure(error)) {
+        throw new AppError(
+          "Maximum OTP verification attempts exceeded. Please request a new code.",
+          429,
+          "OTP_MAX_ATTEMPTS",
+          { remainingAttempts: 0 },
+        );
+      }
+      throw error;
+    }
+  },
+
+  async updateDeliveryStatusByMessageId(params: {
+    messageId: string;
+    status: OtpDeliveryStatus;
+    errorCode?: string | null;
+    updatedAt: string;
+  }): Promise<{ updated: boolean }> {
+    const msgRecord = await getItem<WhatsappMessageStatusRecord>(
+      whatsappMessageStatusKey(params.messageId),
+      true,
+    );
+    if (!msgRecord) {
+      return { updated: false };
+    }
+
     await updateItem({
-      Key: otpChallengeKey(purpose, phoneNumber),
-      UpdateExpression: "SET attempts = :attempts",
-      ExpressionAttributeValues: { ":attempts": attempts },
-    });
+      Key: whatsappMessageStatusKey(params.messageId),
+      UpdateExpression:
+        "SET #st = :status, errorCode = :errorCode, updatedAt = :updatedAt",
+      ConditionExpression: "attribute_exists(PK)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: {
+        ":status": params.status,
+        ":errorCode": params.errorCode ?? null,
+        ":updatedAt": params.updatedAt,
+      },
+    }).catch(() => null);
+
+    try {
+      await updateItem({
+        Key: otpChallengeKey(msgRecord.purpose, msgRecord.phoneNumber),
+        UpdateExpression:
+          "SET deliveryStatus = :status, deliveryErrorCode = :errorCode, deliveryUpdatedAt = :updatedAt",
+        ConditionExpression:
+          "attribute_exists(PK) AND challengeId = :challengeId",
+        ExpressionAttributeValues: {
+          ":status": params.status,
+          ":errorCode": params.errorCode ?? null,
+          ":updatedAt": params.updatedAt,
+          ":challengeId": msgRecord.challengeId,
+        },
+      });
+    } catch (error) {
+      if (!isConditionalFailure(error)) {
+        throw error;
+      }
+    }
+
+    return { updated: true };
   },
 
   async consumeOtpAndCreateProof(params: {
@@ -238,6 +357,99 @@ export const authRepository = {
           "Your verification session has expired. Please verify your mobile number again.",
           400,
           "INVALID_OR_EXPIRED_VERIFICATION",
+        );
+      }
+      throw error;
+    }
+  },
+
+  async verifySignupOtpAndCreateUserTransaction(params: {
+    user: User;
+    challengeId?: string | null;
+    maxAttempts: number;
+    nowMs: number;
+    nowIso: string;
+  }): Promise<void> {
+    const condParts = [
+      "attribute_exists(PK)",
+      "(attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
+      "purpose = :purpose",
+      "phoneNumber = :phone",
+      "expiresAt > :nowMs",
+      "attempts < :maxAttempts",
+    ];
+    const condValues: Record<string, unknown> = {
+      ":consumedAt": params.nowIso,
+      ":nullVal": null,
+      ":purpose": "signup",
+      ":phone": params.user.phoneNumber,
+      ":nowMs": params.nowMs,
+      ":maxAttempts": params.maxAttempts,
+    };
+    if (params.challengeId) {
+      condParts.push("challengeId = :challengeId");
+      condValues[":challengeId"] = params.challengeId;
+    }
+
+    try {
+      await transactWrite([
+        {
+          Update: {
+            TableName: TABLE_NAME,
+            Key: otpChallengeKey("signup", params.user.phoneNumber),
+            UpdateExpression: "SET consumedAt = :consumedAt",
+            ConditionExpression: condParts.join(" AND "),
+            ExpressionAttributeValues: condValues,
+          },
+        },
+        {
+          Put: {
+            TableName: TABLE_NAME,
+            Item: {
+              ...params.user,
+              ...userKeys(
+                params.user.uid,
+                params.user.role,
+                params.user.createdAt ?? params.nowIso,
+                params.user.phoneNumber,
+              ),
+            },
+            ConditionExpression: "attribute_not_exists(PK)",
+          },
+        },
+        {
+          Put: {
+            TableName: TABLE_NAME,
+            Item: {
+              ...phoneIndexKeys(params.user.phoneNumber),
+              phoneNumber: params.user.phoneNumber,
+              uid: params.user.uid,
+              verified: true,
+              createdAt: params.nowIso,
+              updatedAt: params.nowIso,
+            } satisfies PhoneIndexRecord & Record<string, unknown>,
+            ConditionExpression:
+              "attribute_not_exists(PK) OR verified = :falseVal",
+            ExpressionAttributeValues: {
+              ":falseVal": false,
+            },
+          },
+        },
+      ]);
+    } catch (error) {
+      if (isConditionalFailure(error)) {
+        const owner = await this.getPhoneOwner(params.user.phoneNumber);
+        if (owner?.verified) {
+          throw new AppError(
+            "This mobile number is already registered. Please log in instead.",
+            409,
+            "PHONE_ALREADY_REGISTERED",
+          );
+        }
+        throw new AppError(
+          "This verification code is expired or has already been used. Please request a new OTP.",
+          400,
+          "OTP_ALREADY_USED",
         );
       }
       throw error;

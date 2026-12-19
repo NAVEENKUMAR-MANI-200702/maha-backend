@@ -1,7 +1,12 @@
 import { env } from "../../config/env";
 import { AppError } from "../../middleware/errorHandler";
-import { OtpPurpose } from "../../models/domain";
+import {
+  OtpDeliveryChannel,
+  OtpDeliveryStatus,
+  OtpPurpose,
+} from "../../models/domain";
 import { maskPhoneNumber } from "../../utils/phone";
+import { whatsappClient } from "../whatsapp/whatsappClient";
 
 export interface SendOtpSmsParams {
   phoneNumber: string;
@@ -12,7 +17,9 @@ export interface SendOtpSmsParams {
 
 export interface SendOtpSmsResult {
   provider: string;
+  channel?: OtpDeliveryChannel;
   messageId?: string;
+  deliveryStatus?: OtpDeliveryStatus;
 }
 
 export interface SmsProvider {
@@ -20,8 +27,7 @@ export interface SmsProvider {
 }
 
 /**
- * Temporary test-mode OTP provider used until a production SMS provider
- * (e.g., AWS End User Messaging, MSG91, Twilio) is chosen and wired in.
+ * Non-production mock OTP provider used strictly for automated/offline tests.
  */
 export class TestFixedOtpSmsProvider implements SmsProvider {
   async sendOtp(params: SendOtpSmsParams): Promise<SendOtpSmsResult> {
@@ -31,18 +37,41 @@ export class TestFixedOtpSmsProvider implements SmsProvider {
     );
     return {
       provider: "test-fixed",
+      channel: "test-fixed",
       messageId: `test-otp-${Date.now()}`,
+      deliveryStatus: "accepted",
     };
+  }
+}
+
+export class WhatsAppOtpProvider implements SmsProvider {
+  async sendOtp(params: SendOtpSmsParams): Promise<SendOtpSmsResult> {
+    return whatsappClient.sendAuthenticationOtp(params);
   }
 }
 
 export const smsProviderRegistry = {
   getProvider(): SmsProvider {
-    if (env.SMS_PROVIDER === "disabled") {
+    const activeProvider = process.env.SMS_PROVIDER ?? env.SMS_PROVIDER;
+    const activeNodeEnv = process.env.NODE_ENV ?? env.NODE_ENV;
+
+    if (activeProvider === "disabled") {
       throw new AppError(
         "OTP verification is currently disabled on this server",
         503,
-        "SMS_DISABLED",
+        "OTP_SERVICE_DISABLED",
+      );
+    }
+
+    if (activeProvider === "whatsapp") {
+      return new WhatsAppOtpProvider();
+    }
+
+    if (activeNodeEnv === "production") {
+      throw new AppError(
+        "WhatsApp OTP provider must be enabled in production",
+        500,
+        "SERVER_MISCONFIGURED",
       );
     }
 

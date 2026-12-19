@@ -7,6 +7,7 @@ import orderRoutes from "./orderRoutes";
 import paymentRoutes from "./paymentRoutes";
 import productRoutes from "./productRoutes";
 import userRoutes from "./userRoutes";
+import webhookRoutes from "./webhookRoutes";
 
 const router = Router();
 
@@ -18,5 +19,6 @@ router.use("/deliveries", deliveryRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/config", configRoutes);
+router.use("/webhooks", webhookRoutes);
 
 export default router;

@@ -15,7 +15,21 @@ const envSchema = z.object({
   FIREBASE_PROJECT_ID: z.string().optional(),
   FIREBASE_CLIENT_EMAIL: z.string().optional(),
   FIREBASE_PRIVATE_KEY: z.string().optional(),
-  SMS_PROVIDER: z.enum(["test-fixed", "disabled"]).default("test-fixed"),
+  SMS_PROVIDER: z.enum(["whatsapp", "test-fixed", "disabled"]).default("test-fixed"),
+  OTP_EXPIRY_MINUTES: z.coerce.number().int().min(1).max(30).default(10),
+  WHATSAPP_SSM_PARAM_NAME: z.string().optional(),
+  META_GRAPH_API_VERSION: z.string().trim().min(1).default("v21.0"),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
+  WHATSAPP_BUSINESS_ACCOUNT_ID: z.string().optional(),
+  WHATSAPP_ACCESS_TOKEN: z.string().optional(),
+  WHATSAPP_TEMPLATE_NAME: z.string().trim().min(1).default("otp_auth"),
+  WHATSAPP_TEMPLATE_LANGUAGE: z.string().trim().min(1).default("en"),
+  WHATSAPP_TEMPLATE_BUTTON_TYPE: z
+    .enum(["copy_code", "none"])
+    .default("copy_code"),
+  META_APP_SECRET: z.string().optional(),
+  WHATSAPP_WEBHOOK_VERIFY_TOKEN: z.string().optional(),
+  ENABLE_SMS_FALLBACK: z.enum(["true", "false"]).default("false"),
   OTP_HMAC_SECRET: z.string().optional(),
   AUTH_TOKEN_SECRET: z.string().optional(),
 });

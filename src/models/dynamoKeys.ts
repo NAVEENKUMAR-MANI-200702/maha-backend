@@ -12,6 +12,7 @@ export const ENTITY_TYPES = {
   PHONE_INDEX: "PHONE_INDEX",
   OTP_CHALLENGE: "OTP_CHALLENGE",
   OTP_PROOF: "OTP_PROOF",
+  WA_MSG: "WA_MSG",
   REFRESH_SESSION: "REFRESH_SESSION",
   RATE_LIMIT: "RATE_LIMIT",
   ADDRESS: "ADDRESS",
@@ -63,6 +64,16 @@ export const otpChallengeKey = (purpose: OtpPurpose, phoneNumber: string) => ({
 export const otpChallengeKeys = (purpose: OtpPurpose, phoneNumber: string) => ({
   ...otpChallengeKey(purpose, phoneNumber),
   entityType: ENTITY_TYPES.OTP_CHALLENGE,
+});
+
+export const whatsappMessageStatusKey = (messageId: string) => ({
+  PK: `WA_MSG#${messageId}`,
+  SK: "STATUS",
+});
+
+export const whatsappMessageStatusKeys = (messageId: string) => ({
+  ...whatsappMessageStatusKey(messageId),
+  entityType: ENTITY_TYPES.WA_MSG,
 });
 
 export const otpProofKey = (tokenHash: string) => ({

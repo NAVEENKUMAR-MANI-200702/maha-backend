@@ -34,9 +34,16 @@ function resolveSecret(configured: string | undefined, name: string): string {
 
 export const TEST_FIXED_OTP = "000000";
 
-export function generateOtpCode(): string {
-  // Temporary test OTP until an SMS provider is integrated.
-  return TEST_FIXED_OTP;
+export function generateOtpCode(providerOverride?: string): string {
+  const activeProvider =
+    providerOverride ?? process.env.SMS_PROVIDER ?? env.SMS_PROVIDER;
+  const activeNodeEnv = process.env.NODE_ENV ?? env.NODE_ENV;
+
+  if (activeProvider === "test-fixed" && activeNodeEnv !== "production") {
+    return TEST_FIXED_OTP;
+  }
+
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 export function generateSalt(): string {
@@ -63,6 +70,14 @@ export function timingSafeHexEquals(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function timingSafeUtf8Equals(a: string, b: string): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export function generateOpaqueToken(): string {

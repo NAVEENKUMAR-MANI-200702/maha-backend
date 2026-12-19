@@ -38,7 +38,32 @@ Parameters:
   SmsProvider:
     Type: String
     Default: "test-fixed"
-    AllowedValues: ["test-fixed", "disabled"]
+    AllowedValues: ["whatsapp", "test-fixed", "disabled"]
+  OtpExpiryMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 30
+  WhatsAppSsmParamName:
+    Type: String
+    Default: ""
+  MetaGraphApiVersion:
+    Type: String
+    Default: "v21.0"
+  WhatsAppTemplateName:
+    Type: String
+    Default: "otp_auth"
+  WhatsAppTemplateLanguage:
+    Type: String
+    Default: "en"
+  WhatsAppTemplateButtonType:
+    Type: String
+    Default: "copy_code"
+    AllowedValues: ["copy_code", "none"]
+  EnableSmsFallback:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
   OtpHmacSecret:
     Type: String
     NoEcho: true
@@ -51,6 +76,7 @@ Parameters:
 Conditions:
   UsePITR: !Equals [!Ref EnablePITR, "true"]
   IsProduction: !Equals [!Ref EnvironmentName, "production"]
+  HasWhatsAppSsmParam: !Not [!Equals [!Ref WhatsAppSsmParamName, ""]]
 
 Globals:
   Function:
@@ -173,12 +199,27 @@ Resources:
           FIREBASE_CLIENT_EMAIL: !Ref FirebaseClientEmail
           FIREBASE_PRIVATE_KEY: !Ref FirebasePrivateKey
           SMS_PROVIDER: !Ref SmsProvider
+          OTP_EXPIRY_MINUTES: !Ref OtpExpiryMinutes
+          WHATSAPP_SSM_PARAM_NAME: !Ref WhatsAppSsmParamName
+          META_GRAPH_API_VERSION: !Ref MetaGraphApiVersion
+          WHATSAPP_TEMPLATE_NAME: !Ref WhatsAppTemplateName
+          WHATSAPP_TEMPLATE_LANGUAGE: !Ref WhatsAppTemplateLanguage
+          WHATSAPP_TEMPLATE_BUTTON_TYPE: !Ref WhatsAppTemplateButtonType
+          ENABLE_SMS_FALLBACK: !Ref EnableSmsFallback
           OTP_HMAC_SECRET: !Ref OtpHmacSecret
           AUTH_TOKEN_SECRET: !Ref AuthTokenSecret
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref MahaasTable
+        - !If
+          - HasWhatsAppSsmParam
+          - Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/mahaas/*"
+          - !Ref "AWS::NoValue"
       Events:
         ProxyRoot:
           Type: HttpApi

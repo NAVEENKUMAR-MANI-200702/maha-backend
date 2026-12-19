@@ -55,6 +55,37 @@ router.post(
 );
 
 router.post(
+  "/whatsapp/send-otp",
+  validate({ body: phoneBodySchema }),
+  authController.whatsappSendOtp,
+);
+
+router.post(
+  "/whatsapp/resend-otp",
+  validate({ body: phoneBodySchema }),
+  authController.whatsappResendOtp,
+);
+
+router.post(
+  "/whatsapp/verify-otp",
+  validate({
+    body: otpVerifySchema.extend({
+      challengeId: z.string().trim().min(8).max(128).optional(),
+    }),
+  }),
+  authController.whatsappVerifyOtp,
+);
+
+router.get(
+  "/whatsapp/status/:challengeId",
+  validate({
+    params: z.object({ challengeId: z.string().trim().min(8).max(128) }),
+    query: phoneBodySchema,
+  }),
+  authController.whatsappChallengeStatus,
+);
+
+router.post(
   "/signup/verify-otp",
   validate({ body: otpVerifySchema }),
   authController.signupVerifyOtp,

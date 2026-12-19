@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { env } from "../config/env";
 import { createFirebaseCustomToken } from "../config/firebaseAdmin";
 import { AppError } from "../middleware/errorHandler";
 import {
@@ -22,7 +23,8 @@ import {
 } from "../utils/tokens";
 import { smsProviderRegistry } from "./sms/smsProvider";
 
-const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_EXPIRY_MINUTES = env.OTP_EXPIRY_MINUTES ?? 10;
+const OTP_EXPIRY_MS = OTP_EXPIRY_MINUTES * 60 * 1000; // 10 minutes
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_PROOF_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
@@ -84,6 +86,8 @@ async function issueOtpForPhone(params: {
     );
   }
 
+  const challengeId = randomUUID();
+  const createdAt = new Date(now).toISOString();
   const otp = generateOtpCode();
   const salt = generateSalt();
   const expiresAt = now + OTP_EXPIRY_MS;
@@ -98,10 +102,16 @@ async function issueOtpForPhone(params: {
     phoneNumber: params.phoneNumber,
     otp,
     purpose: params.purpose,
-    expiresInMinutes: 5,
+    expiresInMinutes: OTP_EXPIRY_MINUTES,
   });
 
+  const resolvedChannel =
+    providerResult.channel ??
+    (providerResult.provider === "whatsapp" ? "whatsapp" : "test-fixed");
+  const resolvedDeliveryStatus = providerResult.deliveryStatus ?? "accepted";
+
   await authRepository.saveOtpChallenge({
+    challengeId,
     purpose: params.purpose,
     phoneNumber: params.phoneNumber,
     uid: params.uid ?? null,
@@ -115,14 +125,23 @@ async function issueOtpForPhone(params: {
     lastSentAt: now,
     cooldownUntil: now + OTP_RESEND_COOLDOWN_MS,
     consumedAt: null,
+    channel: resolvedChannel,
+    messageId: providerResult.messageId ?? null,
+    deliveryStatus: resolvedDeliveryStatus,
+    deliveryErrorCode: null,
+    deliveryUpdatedAt: createdAt,
+    createdAt,
   });
 
   return {
+    challengeId,
     phoneNumber: params.phoneNumber,
     maskedPhone: maskPhoneNumber(params.phoneNumber),
     cooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
     expiresInSeconds: Math.round(OTP_EXPIRY_MS / 1000),
     provider: providerResult.provider,
+    channel: resolvedChannel,
+    deliveryStatus: resolvedDeliveryStatus,
   };
 }
 
@@ -131,6 +150,7 @@ async function verifyChallengeCode(params: {
   phoneNumber: string;
   otp: string;
   expectedUid?: string;
+  challengeId?: string;
 }) {
   const challenge = await authRepository.getOtpChallenge(
     params.purpose,
@@ -141,6 +161,17 @@ async function verifyChallengeCode(params: {
       "Verification code not found. Please request a new OTP.",
       400,
       "OTP_NOT_FOUND",
+    );
+  }
+  if (
+    params.challengeId &&
+    challenge.challengeId &&
+    challenge.challengeId !== params.challengeId
+  ) {
+    throw new AppError(
+      "This verification session is outdated. Please request a new OTP.",
+      400,
+      "OTP_CHALLENGE_MISMATCH",
     );
   }
   if (challenge.consumedAt) {
@@ -184,12 +215,13 @@ async function verifyChallengeCode(params: {
   });
 
   if (!timingSafeHexEquals(submittedHash, challenge.otpHash)) {
-    const nextAttempts = challenge.attempts + 1;
-    await authRepository.incrementOtpAttempts(
-      params.purpose,
-      params.phoneNumber,
-      nextAttempts,
-    );
+    const nextAttempts = await authRepository.incrementOtpAttempts({
+      purpose: params.purpose,
+      phoneNumber: params.phoneNumber,
+      challengeId: challenge.challengeId ?? params.challengeId ?? null,
+      maxAttempts: challenge.maxAttempts,
+      nowMs: Date.now(),
+    });
     const remaining = Math.max(0, challenge.maxAttempts - nextAttempts);
     if (remaining === 0) {
       throw new AppError(
@@ -297,6 +329,123 @@ export const authService = {
       uid: owner?.uid ?? null,
       clientIp,
     });
+  },
+
+  async whatsappSignupSendOtp(
+    rawPhone: string,
+    countryCode = "+91",
+    clientIp = "",
+  ) {
+    return this.signupSendOtp(rawPhone, countryCode, clientIp);
+  },
+
+  async whatsappSignupVerifyOtp(params: {
+    phoneNumber: string;
+    countryCode?: string;
+    otp: string;
+    challengeId?: string;
+    clientIp?: string;
+  }) {
+    await enforceRateLimit({
+      scope: "ip_otp_verify",
+      identifier: params.clientIp || "unknown",
+      limit: 30,
+      windowMs: 15 * 60 * 1000,
+    });
+
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    if (owner?.verified) {
+      throw new AppError(
+        "This mobile number is already registered. Please log in instead.",
+        409,
+        "PHONE_ALREADY_REGISTERED",
+      );
+    }
+
+    const challenge = await verifyChallengeCode({
+      purpose: "signup",
+      phoneNumber,
+      otp: params.otp,
+      challengeId: params.challengeId,
+    });
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const uid = `phone_${randomUUID()}`;
+    const newUser: User = {
+      id: uid,
+      uid,
+      name: "",
+      fullName: "",
+      email: "",
+      notificationToken: "",
+      role: "user",
+      phoneNumber,
+      phoneVerified: true,
+      phoneVerifiedAt: nowIso,
+      authProviders: ["phone"],
+      passwordHash: null,
+      photoURL: "",
+      profileImage: "",
+      address: null,
+      profileCompleted: false,
+      isBlocked: false,
+      notificationsEnabled: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await authRepository.verifySignupOtpAndCreateUserTransaction({
+      user: newUser,
+      challengeId: challenge.challengeId ?? params.challengeId ?? null,
+      maxAttempts: challenge.maxAttempts,
+      nowMs,
+      nowIso,
+    });
+
+    const createdProfile = await userRepository.getUserWithAddresses(uid);
+    if (!createdProfile) {
+      throw new AppError(
+        "Account created but profile could not be loaded",
+        500,
+        "USER_CREATE_FAILED",
+      );
+    }
+
+    return createSessionBundle(createdProfile);
+  },
+
+  async getWhatsappChallengeStatus(params: {
+    challengeId: string;
+    phoneNumber: string;
+    countryCode?: string;
+  }) {
+    const phoneNumber = normalizePhoneToE164(
+      params.phoneNumber,
+      params.countryCode ?? "+91",
+    );
+    const challenge = await authRepository.getOtpChallenge("signup", phoneNumber);
+    if (!challenge || challenge.challengeId !== params.challengeId) {
+      return {
+        challengeId: params.challengeId,
+        channel: "whatsapp" as const,
+        deliveryStatus: "unknown" as const,
+        deliveryErrorCode: null,
+        updatedAt: null,
+      };
+    }
+
+    return {
+      challengeId: challenge.challengeId,
+      channel: challenge.channel ?? "whatsapp",
+      deliveryStatus: challenge.deliveryStatus ?? "accepted",
+      deliveryErrorCode: challenge.deliveryErrorCode ?? null,
+      updatedAt: challenge.deliveryUpdatedAt ?? challenge.createdAt ?? null,
+    };
   },
 
   async signupVerifyOtp(
