@@ -551,9 +551,9 @@ describe("slice 2 on a real DynamoDB engine", () => {
     expect(conflict?.code).toBe("PAYMENT_CONFLICT");
   });
 
-  // ---- known gaps: these pass on today's (wrong) behaviour so a later fix flips them ----
+  // ---- order trust (S1): the server reads address, approval and prices from the database ----
 
-  it("KNOWN GAP G1: a snapshot that says approved for a stored pending address gives an in-progress order", async () => {
+  it("G1 fixed: a snapshot that says approved for a stored pending address gives a pending order", async () => {
     const uid = await newUser("k1");
     const [a] = await addAddr(uid);
     const stored = await getAddr(uid, a.id);
@@ -563,37 +563,36 @@ describe("slice 2 on a real DynamoDB engine", () => {
       uid,
       oneTimePayload(uid, { ...stored, isApproved: "approved" }),
     );
-    expect(order.status).toBe("in-progress");
+    expect(order.status).toBe("pending");
+    expect(order.address.isApproved).toBe("pending");
+    expect((await reload(order.id)).status).toBe("pending");
     expect((await getAddr(uid, a.id)).isApproved).toBe("pending");
   });
 
-  it("KNOWN GAP G1: a stale pending snapshot for an approved address gives a pending order and approval then returns 409", async () => {
+  it("G1 fixed: a stale pending snapshot for an approved address gives an in-progress order", async () => {
     const uid = await newUser("k2");
     const [a] = await addAddr(uid);
     const stalePending = await getAddr(uid, a.id);
     await approve(uid, a.id);
 
     const order = await orderService.placeOneTimeOrder(uid, oneTimePayload(uid, stalePending));
-    expect(order.status).toBe("pending");
-
-    const again = await failure(approve(uid, a.id, [order.id]));
-    expect(again?.statusCode).toBe(409);
-    expect(again?.code).toBe("ALREADY_REVIEWED");
-    expect((await reload(order.id)).status).toBe("pending");
+    expect(order.status).toBe("in-progress");
+    expect(order.address.isApproved).toBe("approved");
+    expect((await reload(order.id)).status).toBe("in-progress");
   });
 
-  it("KNOWN GAP G2: an item price of 1 is stored as 1 (the server does not check prices)", async () => {
+  it("G2 fixed: an item price of 1 is refused with 409 PRICE_CHANGED and nothing is saved", async () => {
     const uid = await newUser("k3");
     const [a] = await addAddr(uid);
-    const order = await orderService.placeOneTimeOrder(
-      uid,
-      oneTimePayload(uid, await getAddr(uid, a.id), 1, 1),
+    const refused = await failure(
+      orderService.placeOneTimeOrder(uid, oneTimePayload(uid, await getAddr(uid, a.id), 1, 1)),
     );
-    const stored = await reload(order.id);
-    expect(stored.orderItems[0].price).toBe(1);
-    expect(stored.totalPrice).toBe(1);
-    expect(await paymentAmount(stored)).toBe(1);
+    expect(refused?.statusCode).toBe(409);
+    expect(refused?.code).toBe("PRICE_CHANGED");
+    expect(await orderService.listAllOrdersForUser(uid)).toEqual([]);
   });
+
+  // ---- known gaps: these pass on today's (wrong) behaviour so a later fix flips them ----
 
   it("KNOWN GAP G3: the same payload twice gives two orders", async () => {
     const uid = await newUser("k4");
