@@ -109,7 +109,7 @@ router.post(
       routineType: z.enum(["morning", "evening", "both"]),
       activationDate: z.number().nullable(),
       endDate: z.number().nullable().optional(),
-      durationDays: z.number().int().positive(),
+      durationDays: z.number().int().positive().max(31),
       address: addressSnapshotSchema,
       paymentDetails: paymentDetailsSchema,
       pricingSnapshot: z

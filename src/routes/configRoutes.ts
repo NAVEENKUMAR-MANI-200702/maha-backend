@@ -17,6 +17,10 @@ router.put(
     body: z.object({
       latitude: z.number().min(-90).max(90),
       longitude: z.number().min(-180).max(180),
+      // Not sent: the stored value is kept. null: the stored value is removed.
+      name: z.string().trim().min(1).max(200).nullable().optional(),
+      address: z.string().trim().min(1).max(500).nullable().optional(),
+      highestPriceKm: z.number().min(0.1).max(100).nullable().optional(),
     }),
   }),
   configController.setHubLocation,

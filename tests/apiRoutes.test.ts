@@ -277,6 +277,72 @@ describe("Express API routes", () => {
     expect(passed.updatedAt).not.toBe("1999-01-01T00:00:00.000Z");
   });
 
+  describe("the two new prices of a size", () => {
+    const withSize = (size: Record<string, unknown>) => ({
+      ...validProduct,
+      quantities: { "1 litre": { distancePricing: [], ...size } },
+    });
+    const create = (body: unknown) =>
+      invokeApp(app, { method: "POST", url: "/api/products", headers: authHeader, body });
+
+    it("accepts both prices and stores them, with an empty km range list", async () => {
+      signInAs("admin");
+      const save = vi.spyOn(productRepository, "create").mockImplementation(async (p) => p);
+      const res = await create(withSize({ basePrice: 60, highestPrice: 65 }));
+      expect(res.status).toBe(201);
+      const saved = save.mock.calls[0][0] as { quantities: Record<string, unknown> };
+      expect(saved.quantities["1 litre"]).toMatchObject({ basePrice: 60, highestPrice: 65, distancePricing: [] });
+    });
+
+    it("accepts a highest price equal to the base and prices with 2 decimals", async () => {
+      signInAs("admin");
+      vi.spyOn(productRepository, "create").mockImplementation(async (p) => p);
+      expect((await create(withSize({ basePrice: 40, highestPrice: 40 }))).status).toBe(201);
+      expect((await create(withSize({ basePrice: 30, highestPrice: 32.5 }))).status).toBe(201);
+    });
+
+    it.each([
+      ["only the base price", { basePrice: 60 }],
+      ["only the highest price", { highestPrice: 65 }],
+      ["a base price of 0", { basePrice: 0, highestPrice: 65 }],
+      ["a negative base price", { basePrice: -1, highestPrice: 65 }],
+      ["a highest price below the base", { basePrice: 60, highestPrice: 59 }],
+      ["a price with 3 decimals", { basePrice: 60, highestPrice: 65.005 }],
+      ["a price sent as text", { basePrice: "60", highestPrice: "65" }],
+      ["a null price", { basePrice: null, highestPrice: 65 }],
+    ])("%s gives 400 VALIDATION_ERROR and nothing is written", async (_name, size) => {
+      signInAs("admin");
+      const save = vi.spyOn(productRepository, "create").mockImplementation(async (p) => p);
+      const res = await create(withSize(size));
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(save).not.toHaveBeenCalled();
+    });
+
+    it("PATCH checks the prices the same way", async () => {
+      signInAs("admin");
+      const update = vi
+        .spyOn(productRepository, "update")
+        .mockImplementation(async (id, updates) => ({ id, ...updates }) as never);
+      const patch = (size: Record<string, unknown>) =>
+        invokeApp(app, {
+          method: "PATCH",
+          url: "/api/products/p1",
+          headers: authHeader,
+          body: { quantities: { "1 litre": { distancePricing: [], ...size } } },
+        });
+      expect((await patch({ basePrice: 60 })).status).toBe(400);
+      expect(update).not.toHaveBeenCalled();
+      expect((await patch({ basePrice: 60, highestPrice: 65 })).status).toBe(200);
+    });
+
+    it("a user cannot send them (403)", async () => {
+      signInAs("user");
+      const res = await create(withSize({ basePrice: 60, highestPrice: 65 }));
+      expect(res.status).toBe(403);
+    });
+  });
+
   it("GET /api/products/unknown returns 404 PRODUCT_NOT_FOUND", async () => {
     vi.spyOn(productRepository, "getById").mockResolvedValue(null);
     const res = await invokeApp(app, { method: "GET", url: "/api/products/unknown" });
@@ -538,6 +604,20 @@ describe("Express API routes", () => {
       expect(res.status).toBe(201);
       const [, payload] = place.mock.calls[0] as [string, Record<string, unknown>];
       expect(payload.schedule).toEqual(schedule);
+    });
+
+    it("durationDays 31 is accepted and 32 is refused, with and without a schedule", async () => {
+      signInAs("user");
+      const place = vi.spyOn(orderService, "placeRecurringOrder").mockResolvedValue({ id: "o-6" } as never);
+      const schedule = { startDate: "2026-12-18", frequency: "daily" };
+      expect((await post({ durationDays: 31 })).status).toBe(201);
+      expect((await post({ durationDays: 31, schedule })).status).toBe(201);
+      expect(place).toHaveBeenCalledTimes(2);
+      const noSchedule = await post({ durationDays: 32 });
+      expect(noSchedule.status).toBe(400);
+      expect(noSchedule.body.error.code).toBe("VALIDATION_ERROR");
+      expect((await post({ durationDays: 32, schedule })).status).toBe(400);
+      expect(place).toHaveBeenCalledTimes(2);
     });
 
     it("passes no schedule when the body has none", async () => {
@@ -919,5 +999,133 @@ describe("Address coverage check", () => {
     expect(res.status).toBe(500);
     expect(res.body.error.code).toBe("COVERAGE_CONFIG_INVALID");
     expect(save).not.toHaveBeenCalled();
+  });
+});
+
+describe("Center location config routes", () => {
+  const app = createApp();
+  const auth = { Authorization: "Bearer valid-token" };
+  const stored = {
+    latitude: 11.0,
+    longitude: 77.0,
+    name: "Main shop",
+    address: "1 Market Road",
+    highestPriceKm: 15,
+  };
+
+  function signInAs(role: "admin" | "user") {
+    vi.spyOn(firebaseAdmin, "verifyFirebaseIdToken").mockResolvedValue({
+      uid: `${role}-1`,
+      email: `${role}@example.com`,
+    } as never);
+    vi.spyOn(userRepository, "getProfileById").mockResolvedValue({
+      id: `${role}-1`,
+      uid: `${role}-1`,
+      name: role,
+      email: `${role}@example.com`,
+      notificationToken: "",
+      role,
+      phoneNumber: "",
+      photoURL: "",
+      isBlocked: false,
+    });
+  }
+
+  const put = (body: unknown) =>
+    invokeApp(app, { method: "PUT", url: "/api/config/location", headers: auth, body });
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("GET is public and returns the new center fields when set", async () => {
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(stored);
+    const res = await invokeApp(app, { method: "GET", url: "/api/config/location" });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual(stored);
+  });
+
+  it("GET of a center with only a point returns only the point", async () => {
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 11, longitude: 77 });
+    const res = await invokeApp(app, { method: "GET", url: "/api/config/location" });
+    expect(res.body.data).toEqual({ latitude: 11, longitude: 77 });
+  });
+
+  it("PUT with only the point keeps the stored name, address and highestPriceKm", async () => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(stored);
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 12.5, longitude: 78.5 });
+    expect(res.status).toBe(200);
+    expect(set).toHaveBeenCalledWith({ ...stored, latitude: 12.5, longitude: 78.5 });
+    expect(res.body.data).toEqual({ ...stored, latitude: 12.5, longitude: 78.5 });
+  });
+
+  it("PUT sets new fields and keeps the others", async () => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 11, longitude: 77 });
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77, name: "Main shop", highestPriceKm: 15 });
+    expect(res.status).toBe(200);
+    expect(set).toHaveBeenCalledWith({ latitude: 11, longitude: 77, name: "Main shop", highestPriceKm: 15 });
+  });
+
+  it("PUT with null clears that field only", async () => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(stored);
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77, highestPriceKm: null });
+    expect(res.status).toBe(200);
+    const saved = set.mock.calls[0][0];
+    expect(saved).not.toHaveProperty("highestPriceKm");
+    expect(saved).toMatchObject({ name: "Main shop", address: "1 Market Road" });
+  });
+
+  it("PUT works when no center is stored yet", async () => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(null);
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77 });
+    expect(res.status).toBe(200);
+    expect(set).toHaveBeenCalledWith({ latitude: 11, longitude: 77 });
+  });
+
+  it.each([
+    ["0", 0],
+    ["0.09", 0.09],
+    ["100.5", 100.5],
+    ["text", "15"],
+  ])("highestPriceKm %s gives 400 and nothing is written", async (_name, value) => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(stored);
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77, highestPriceKm: value });
+    expect(res.status).toBe(400);
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it.each([0.1, 15, 100])("highestPriceKm %s is accepted", async (value) => {
+    signInAs("admin");
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue(null);
+    vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77, highestPriceKm: value });
+    expect(res.status).toBe(200);
+  });
+
+  it("a user gets 403 and nothing is written", async () => {
+    signInAs("user");
+    const set = vi.spyOn(configRepository, "setHubLocation").mockImplementation(async (l) => l);
+    const res = await put({ latitude: 11, longitude: 77, highestPriceKm: 15 });
+    expect(res.status).toBe(403);
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("no token gives 401", async () => {
+    const res = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/config/location",
+      body: { latitude: 11, longitude: 77 },
+    });
+    expect(res.status).toBe(401);
   });
 });

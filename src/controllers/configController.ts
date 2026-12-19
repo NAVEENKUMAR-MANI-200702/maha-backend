@@ -16,6 +16,9 @@ export const configController = {
       const location = await configService.setHubLocation({
         latitude: req.body.latitude,
         longitude: req.body.longitude,
+        name: req.body.name,
+        address: req.body.address,
+        highestPriceKm: req.body.highestPriceKm,
       });
       res.json({ data: location });
     } catch (error) {

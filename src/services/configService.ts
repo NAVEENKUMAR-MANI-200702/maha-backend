@@ -3,13 +3,30 @@ import { HubLocation } from "../models/domain";
 import { configRepository } from "../repositories/configRepository";
 import { Coverage, parseCoverage } from "../utils/geoCoverage";
 
+export type HubLocationInput = Pick<HubLocation, "latitude" | "longitude"> & {
+  name?: string | null;
+  address?: string | null;
+  highestPriceKm?: number | null;
+};
+
 export const configService = {
   async getHubLocation(): Promise<HubLocation | null> {
     return configRepository.getHubLocation();
   },
 
-  async setHubLocation(location: HubLocation): Promise<HubLocation> {
-    return configRepository.setHubLocation(location);
+  // The point is always replaced. name, address and highestPriceKm: not sent
+  // (undefined) keeps the stored value, null removes it.
+  async setHubLocation(input: HubLocationInput): Promise<HubLocation> {
+    const stored = await configRepository.getHubLocation();
+    const { latitude, longitude, ...optional } = input;
+    const merged: HubLocation = { latitude, longitude };
+    for (const key of ["name", "address", "highestPriceKm"] as const) {
+      const value = optional[key] === undefined ? stored?.[key] : optional[key];
+      if (value !== undefined && value !== null) {
+        (merged as unknown as Record<string, unknown>)[key] = value;
+      }
+    }
+    return configRepository.setHubLocation(merged);
   },
 
   // Raw GeoJSON as stored (what the app downloads), or null when not set.
