@@ -37,13 +37,18 @@ async function main() {
       price: 30,
       originalPrice: 35,
       quantities: {
+        // Base and highest price: the distance price rule. The km prices stay beside them (not used while both are set).
         "500 ml": {
+          basePrice: 30,
+          highestPrice: 33,
           distancePricing: [
             { minKm: 0, maxKm: 5, price: 30 },
             { minKm: 5, maxKm: null, price: 35 },
           ],
         },
         "1 litre": {
+          basePrice: 60,
+          highestPrice: 65,
           distancePricing: [
             { minKm: 0, maxKm: 5, price: 58 },
             { minKm: 5, maxKm: null, price: 65 },
@@ -97,9 +102,16 @@ async function main() {
   for (const product of products) {
     await productRepository.create(product);
   }
-  // Made-up hub point (Chennai centre), never the live value.
-  const hub = await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
-  console.log(`Hub location set to ${hub.latitude}, ${hub.longitude}.`);
+  // Made-up hub point (Chennai centre), never the live value. A center you already set
+  // (point, name, address, limit) is kept; only what is missing is filled in.
+  const storedHub = await configRepository.getHubLocation();
+  const hub = await configRepository.setHubLocation({
+    latitude: 13.0827,
+    longitude: 80.2707,
+    highestPriceKm: 15,
+    ...storedHub,
+  });
+  console.log(`Hub location is ${hub.latitude}, ${hub.longitude}, highest price from ${hub.highestPriceKm} km.`);
   console.log(
     `Local table ${env.DYNAMODB_TABLE_NAME} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
   );

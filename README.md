@@ -39,7 +39,7 @@ Everything runs on this PC against Amazon DynamoDB Local (needs Java 17 or newer
    npm run local:show -- <email> [YYYY-MM-DD]  # read-only: hub point, addresses, orders, payments, schedule rows
    npm run test:local                     # database tests on a separate table, maha-localTestDb
    ```
-   `local:setup` also saves a made-up hub point (latitude 13.0827, longitude 80.2707). On the Android emulator set the same GPS point with `adb emu geo fix 80.2707 13.0827` (longitude first).
+   `local:setup` also saves a made-up hub point (latitude 13.0827, longitude 80.2707) with a highest-price distance of 15 km, but keeps a center you already set (point, name, address and limit). Local Test Milk gets the new prices 60/65 (1 litre) and 30/33 (500 ml). On the Android emulator set the same GPS point with `adb emu geo fix 80.2707 13.0827` (longitude first).
    Token checks use the project ID `mahaas-development` and Google's public keys only.
 
 ## Provision DynamoDB Tables (`ap-south-1`)
