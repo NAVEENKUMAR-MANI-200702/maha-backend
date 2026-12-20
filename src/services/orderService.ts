@@ -511,6 +511,12 @@ export const orderService = {
       }
 
       const formattedDate = dayjs(params.dateString).format("YYYY-MM-DD");
+      // A delivery moved to another day is not delivered here: that would bill it twice.
+      const requestedSlots =
+        params.routineType === "both" ? (["morning", "evening"] as const) : ([params.routineType] as const);
+      if (requestedSlots.some((slot) => order.deliveryStatus?.[formattedDate]?.[slot]?.movedTo)) {
+        throw new AppError("This delivery can no longer be modified.", 409, "SLOT_LOCKED");
+      }
       const deliveredAtIso = dayjs(params.dateString).isValid()
         ? dayjs(params.dateString).toISOString()
         : new Date().toISOString();
@@ -975,7 +981,7 @@ export const orderService = {
       const scheduledTotal = scheduledTotalOf(interimOrder);
       const updatedOrder: Order = {
         ...withScheduledTotal(interimOrder),
-        scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+        scheduleVersion: (order.scheduleVersion ?? 0) + (changedSlots.length > 0 ? 1 : 0),
         updatedAt: nowIso,
       };
 

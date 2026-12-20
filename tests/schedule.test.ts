@@ -110,8 +110,10 @@ describe("slotCutoffMs (D9): morning 01:00 IST, evening 14:00 IST on the deliver
 
   it("open means now < cut-off: the last second is open, the cut-off second is not", () => {
     const cutoff = slotCutoffMs("2026-12-18", "morning");
-    expect(cutoff - 1000 < cutoff).toBe(true);
-    expect(businessToday(new Date(cutoff - 1))).toBe("2026-12-18");
+    expect(cutoff).toBe(Date.parse("2026-12-17T19:30:00Z"));
+    // 01:00 IST on the 18th: the business day is the 18th just before and at the cut-off.
+    expect(businessToday(new Date(cutoff - 1000))).toBe("2026-12-18");
+    expect(businessToday(new Date(cutoff))).toBe("2026-12-18");
   });
 });
 

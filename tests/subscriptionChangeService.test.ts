@@ -439,6 +439,9 @@ describe("history (GET /changes)", () => {
     expect(asCustomer.map((record) => record.removed[0].date)).toEqual(["2026-12-20", "2026-12-19"]);
     expect(asCustomer[0].byRole).toBe("admin");
     expect(asCustomer.every((record) => record.byName === undefined)).toBe(true);
+    // The admin's id is hidden from the customer; the customer's own id stays.
+    expect(asCustomer[0]).not.toHaveProperty("byUid");
+    expect(asCustomer[1].byUid).toBe(UID);
     expect(asCustomer[0]).not.toHaveProperty("PK");
 
     const asAdmin = await subscriptionChangeService.listChanges({ orderId: "order-sub", ...admin } as any);
@@ -570,5 +573,67 @@ describe("agent restore of a moved delivery", () => {
     expect(plain.updatedIds).toEqual(["order-sub"]);
     expect(storedOrder().deliveryStatus!["2026-12-20"].morning!.status).toBe("pending");
     expect(storedOrder().deliveryStatus!["2026-12-19"].morning).toMatchObject({ status: "skipped", movedTo: "2026-12-22" });
+  });
+});
+
+describe("marking a moved delivery as delivered", () => {
+  const deliver = (date = "2026-12-19") =>
+    orderService.markAsDelivered({ orderId: "order-sub", delivererId: "agent-1", routineType: "morning", dateString: date });
+
+  it("is refused (409 SLOT_LOCKED), nothing saved, no message; a normal delivery still works", async () => {
+    const order = storedOrder();
+    delete order.deliveryDates!["2026-12-22"];
+    delete order.deliveryStatus!["2026-12-22"];
+    table.put(order);
+    await run({ type: "move", fromDate: "2026-12-19", toDate: "2026-12-22", slots: ["morning"] });
+    const before = storedOrder();
+    notifyUser.mockClear();
+    notifyAdmins.mockClear();
+
+    await expect(deliver("2026-12-19")).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED", message: "This delivery can no longer be modified." });
+    expect(storedOrder()).toEqual(before);
+    expect(notifyUser).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+
+    await deliver("2026-12-18");
+    expect(storedOrder().deliveryStatus!["2026-12-18"].morning!.status).toBe("delivered");
+  });
+});
+
+describe("cut-off second, closed order, other user", () => {
+  const MORNING_CUTOFF = "2026-12-18T19:30:00Z"; // 01:00 IST on the 19th
+  const EVENING_CUTOFF = "2026-12-19T08:30:00Z"; // 14:00 IST on the 19th
+
+  it.each([
+    ["morning", MORNING_CUTOFF],
+    ["evening", EVENING_CUTOFF],
+  ] as const)("%s skip: one second before the cut-off works, at the cut-off second it is refused", async (slot, cutoff) => {
+    const at = Date.parse(cutoff);
+    const fresh = () => {
+      table = installMemoryTable();
+      table.put({ PK: `USER#${UID}`, SK: "PROFILE", uid: UID, name: "Test User", role: "user", notificationToken: "" });
+      seedOrder(subscription("order-sub", "pay-sub", ["morning", "evening"]));
+    };
+
+    fresh();
+    vi.setSystemTime(new Date(at - 1000));
+    await expect(run(skipChange("2026-12-19", [slot]))).resolves.toMatchObject({ changed: true });
+
+    fresh();
+    vi.setSystemTime(new Date(at));
+    await expect(run(skipChange("2026-12-19", [slot]))).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
+    expect(history()).toHaveLength(0);
+  });
+
+  it("a replay after the order was closed is still answered as a replay", async () => {
+    await run(skipChange(), { requestId: "req-closed-01" });
+    table.put({ ...storedOrder(), status: "completed" });
+    await expect(run(skipChange(), { requestId: "req-closed-01" })).resolves.toMatchObject({ changed: false, replayed: true });
+    await expect(run(skipChange("2026-12-20"), { requestId: "req-closed-02" })).rejects.toMatchObject({ code: "ORDER_CLOSED" });
+  });
+
+  it("the same requestId from another user gets 403", async () => {
+    await run(skipChange(), { requestId: "req-other-01" });
+    await expect(run(skipChange(), { requestId: "req-other-01", requesterUid: "someone-else", requesterRole: "user" })).rejects.toMatchObject({ statusCode: 403 });
   });
 });

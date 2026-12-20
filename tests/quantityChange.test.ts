@@ -443,8 +443,9 @@ describe("cut-off, order state and history (plan v6, S2)", () => {
   });
 
   it("no history record when nothing changed (same size again)", async () => {
-    load(makeOrder());
-    await change("1 litre");
+    load(makeOrder({ scheduleVersion: 4 }));
+    const unchanged = await change("1 litre");
     expect(savedItems()).toHaveLength(0);
+    expect(unchanged.scheduleVersion).toBe(4);
   });
 });

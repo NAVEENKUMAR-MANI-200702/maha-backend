@@ -274,11 +274,16 @@ export const subscriptionChangeService = {
     orderId: string;
     requesterUid: string;
     requesterRole: UserRole;
-  }): Promise<ChangeRecord[]> {
+  }): Promise<Array<Omit<ChangeRecord, "byUid"> & { byUid?: string }>> {
     await loadForRequester(params.orderId, params.requesterUid, params.requesterRole);
     const records = await orderRepository.listChanges(params.orderId);
     if (params.requesterRole === "admin") return records;
-    return records.map(({ byName: _byName, ...rest }) => rest);
+    // Names are for admins only; the id of someone else (an admin) is hidden too.
+    return records.map(({ byName: _byName, ...rest }) => {
+      if (rest.byUid === params.requesterUid) return rest;
+      const { byUid: _byUid, ...others } = rest;
+      return others;
+    });
   },
 
   /** A new request id for changes made by the server itself (the old endpoints). */
