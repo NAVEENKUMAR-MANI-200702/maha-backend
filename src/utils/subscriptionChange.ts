@@ -702,6 +702,11 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
     for (const slot of SLOTS) {
       // Delivered, agent-skipped and closed slots stay as they are.
       if (isSlotFixed(order, date, slot, now)) continue;
+      // Custom, only a new time slot: a skipped or moved slot of the new routine stays as it is (R10).
+      if (keepsCustomDates && slotsAfter.includes(slot)) {
+        const state = slotState(order, date, slot);
+        if (state === "skipped" || state === "moved") continue;
+      }
       delete next.deliveryDates[date]?.[slot];
       delete next.deliveryStatus[date]?.[slot];
       if (next.cancelledDates?.[date]) delete next.cancelledDates[date][slot];
@@ -1217,6 +1222,13 @@ export function settleAddressRequest(
   };
 
   if (decision === "declined") return remove("declined", "address_declined");
+  if (order.paymentDetails?.success === true) {
+    return remove(
+      "not_needed",
+      "address_not_needed",
+      "The subscription is already marked as paid, so the new address was not applied to the price.",
+    );
+  }
   if (order.status !== "in-progress" || repriceableSlots(order, now, false).length === 0) {
     return remove("not_needed", "address_not_needed");
   }

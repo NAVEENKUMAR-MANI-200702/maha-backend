@@ -239,6 +239,82 @@ describe("plan change, time slot from a date (D20)", () => {
     expect(result.order.schedule?.frequency).toBe("custom");
   });
 
+  describe("custom order, only a new time slot: a skipped target slot stays skipped (R10)", () => {
+    const customBoth = () => {
+      const order = build({
+        days: [2, 12, 15, 22],
+        slots: ["morning", "evening"],
+        schedule: { frequency: "custom", startDate: "2026-12-01", endDate: "2026-12-31" },
+        delivered: [2],
+      });
+      order.deliveryDates![date(15)].morning = 0;
+      order.deliveryStatus![date(15)].morning = { ...slotValue("skipped"), note: "skipped" } as never;
+      order.deliveryDates![date(15)].evening = 500;
+      return withTotal(order);
+    };
+
+    it("both -> morning: the skipped morning of the 15th stays skipped and is not billed", () => {
+      const before = customBoth();
+      const result = plan(before, { fromDate: date(10), routineType: "morning" });
+      expect(result.order.deliveryStatus![date(15)].morning?.status).toBe("skipped");
+      expect(result.order.deliveryDates![date(15)].morning).toBe(0);
+      expect(result.order.deliveryStatus![date(15)].evening).toBeUndefined();
+      expect(open(result.order, "morning")).toEqual([12, 22]);
+      expect(open(result.order, "evening")).toEqual([]);
+      expect(result.order.totalPrice).toBe(calculateScheduledItemsTotal(result.order));
+    });
+
+    it("both -> evening: the skipped evening of the 15th stays skipped", () => {
+      const order = customBoth();
+      order.deliveryDates![date(15)] = { morning: 500, evening: 0 };
+      order.deliveryStatus![date(15)] = {
+        morning: slotValue("pending") as never,
+        evening: { ...slotValue("skipped"), note: "skipped" } as never,
+      };
+      const result = plan(withTotal(order), { fromDate: date(10), routineType: "evening" });
+      expect(result.order.deliveryStatus![date(15)].evening?.status).toBe("skipped");
+      expect(result.order.deliveryDates![date(15)].evening).toBe(0);
+      expect(result.order.deliveryStatus![date(15)].morning).toBeUndefined();
+      expect(open(result.order, "evening")).toEqual([12, 22]);
+    });
+
+    it("morning -> both: a skipped morning stays skipped, the evening is added", () => {
+      const order = build({
+        days: [2, 12, 15],
+        schedule: { frequency: "custom", startDate: "2026-12-01", endDate: "2026-12-31" },
+        delivered: [2],
+      });
+      order.deliveryDates![date(15)].morning = 0;
+      order.deliveryStatus![date(15)].morning = { ...slotValue("skipped"), note: "skipped" } as never;
+      const result = plan(withTotal(order), { fromDate: date(10), routineType: "both" });
+      expect(result.order.deliveryStatus![date(15)].morning?.status).toBe("skipped");
+      expect(result.order.deliveryDates![date(15)].morning).toBe(0);
+      expect(open(result.order, "morning")).toEqual([12]);
+      expect(open(result.order, "evening")).toEqual([12]);
+    });
+
+    it("a slot moved away stays moved and is not recreated", () => {
+      const order = customBoth();
+      order.deliveryDates![date(15)].morning = 0;
+      order.deliveryStatus![date(15)].morning = { ...slotValue("skipped"), note: "moved", movedTo: date(22) } as never;
+      const result = plan(withTotal(order), { fromDate: date(10), routineType: "morning" });
+      expect(result.order.deliveryStatus![date(15)].morning?.movedTo).toBe(date(22));
+      expect(result.order.deliveryDates![date(15)].morning).toBe(0);
+    });
+
+    it("nothing would remain: still LAST_DELIVERY", () => {
+      const order = build({
+        days: [2, 15],
+        slots: ["morning", "evening"],
+        schedule: { frequency: "custom", startDate: "2026-12-01", endDate: "2026-12-31" },
+        delivered: [2],
+      });
+      order.deliveryDates![date(15)].morning = 0;
+      order.deliveryStatus![date(15)].morning = { ...slotValue("skipped"), note: "skipped" } as never;
+      expect(refusal(() => plan(withTotal(order), { fromDate: date(10), routineType: "morning" }))).toMatchObject({ code: "LAST_DELIVERY" });
+    });
+  });
+
   it("both -> morning from the 10th: the evenings from the 10th go, the mornings are made fresh", () => {
     const result = plan(build({ slots: ["morning", "evening"] }), { fromDate: date(10), routineType: "morning" });
     expect(open(result.order, "evening")).toEqual([9]);

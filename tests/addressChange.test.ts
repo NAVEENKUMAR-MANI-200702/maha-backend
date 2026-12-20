@@ -811,6 +811,44 @@ describe("address change on a running subscription", () => {
       expect(typesInHistory()).toContain("address_not_needed");
     });
 
+    it("a request that is not applied gets the plain 'approved' text, not 'now go to the new address'", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      vi.setSystemTime(new Date("2027-01-31T10:00:00Z"));
+      await approve("addr-b-new");
+      const bodies = notifyUser.mock.calls.map((call: any[]) => call[0].body);
+      expect(bodies).toContain("Your address has been approved.");
+      expect(bodies).not.toContain("Your address is approved. Your deliveries now go to the new address.");
+    });
+
+    it("a request that is applied still says the deliveries go to the new address", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      vi.setSystemTime(JAN_12_09_00);
+      await approve("addr-b-new");
+      const bodies = notifyUser.mock.calls.map((call: any[]) => call[0].body);
+      expect(bodies).toContain("Your address is approved. Your deliveries now go to the new address.");
+    });
+
+    it("a subscription marked as paid is not repriced: the request is removed, prices and payment stay (D24)", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      const waiting = savedOrder();
+      table.put({ ...waiting, paymentDetails: { ...waiting.paymentDetails!, success: true } });
+      vi.setSystemTime(JAN_12_09_00);
+      const before = savedOrder();
+      await approve("addr-b-new");
+      const saved = savedOrder();
+      expect(saved).not.toHaveProperty("pendingAddressChange");
+      expect(saved.address).toEqual(before.address);
+      expect(saved.totalPrice).toBe(before.totalPrice);
+      expect(saved.deliveryStatus).toEqual(before.deliveryStatus);
+      expect(payment().amount).toBe(1891);
+      const record = records().find((item) => item.type === "address_not_needed")!;
+      expect(record).toBeDefined();
+      expect(String(record.note)).toMatch(/paid/i);
+    });
+
     it("approval when the saved map point is not the one that was priced: the request is removed, not applied", async () => {
       seed(january());
       await run(toAddress("addr-b-new"));
@@ -901,6 +939,15 @@ describe("address change on a running subscription", () => {
       await addressService.editAddress(UID, "addr-b-new", { latitude: POINT_B.latitude, longitude: POINT_B.longitude });
     });
 
+    it("a leftover request on a finished order does not lock the address", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      table.put({ ...savedOrder(), status: "delivered" as const, GSI2PK: "ORDER_STATUS#delivered" });
+      await addressService.editAddress(UID, "addr-b-new", { latitude: "11.0", longitude: "77.06" });
+      await addressService.deleteAddress(UID, "addr-b-new");
+      expect(table.get(`USER#${UID}`, "ADDRESS#addr-b-new")).toBeUndefined();
+    });
+
     it("the same for a new order that waits for its address; other addresses are free", async () => {
       seed(january({ status: "pending", delivered: [], address: addr("addr-a-new", { isApproved: "pending", houseNumber: "99" }) }));
       expect(await refusal(addressService.editAddress(UID, "addr-a-new", { latitude: "11.0", longitude: "77.06" }))).toMatchObject({ code: "ADDRESS_IN_USE" });
@@ -939,6 +986,26 @@ describe("address change on a running subscription", () => {
       expect(running.pendingAddressChange?.address).toMatchObject({ id: "addr-b-new", houseNumber: "7B-2" });
       const fresh = list.find((order) => order.id === "order-new")!;
       expect(fresh.address).toMatchObject({ id: "addr-a-new", houseNumber: "99-C", isApproved: "pending" });
+    });
+  });
+
+  describe("a decline that races with the request", () => {
+    it("declined while the request is being saved: the request is settled as declined and the reply says so", async () => {
+      seed(january());
+      let flipped = false;
+      table.onTransact = () => {
+        if (flipped) return;
+        flipped = true;
+        putAddress(addr("addr-b-new", { ...POINT_B, isApproved: "declined", houseNumber: "7B" }));
+      };
+      const result = await run(toAddress("addr-b-new"));
+      expect(result.summary.needsApproval).toBe(false);
+      expect(result.order).not.toHaveProperty("pendingAddressChange");
+      const saved = savedOrder();
+      expect(saved).not.toHaveProperty("pendingAddressChange");
+      expect(saved.address.id).toBe("addr-a");
+      expect(saved.totalPrice).toBe(1891);
+      expect(typesInHistory()).toEqual(["address_declined", "address_requested"]);
     });
   });
 

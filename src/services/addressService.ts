@@ -31,10 +31,11 @@ async function settleWaitingRequests(
   address: Address,
   decision: AddressApprovalStatus,
   reviewedBy?: { uid: string; name?: string },
-): Promise<string[]> {
-  if (decision !== "approved" && decision !== "declined") return [];
-  const waiting = await ordersWithRequestFor(userId, address.id);
+): Promise<{ settled: string[]; applied: string[] }> {
   const settled: string[] = [];
+  const applied: string[] = [];
+  if (decision !== "approved" && decision !== "declined") return { settled, applied };
+  const waiting = await ordersWithRequestFor(userId, address.id);
   for (const order of waiting) {
     try {
       const outcome = await subscriptionChangeService.settlePendingAddress({
@@ -44,6 +45,7 @@ async function settleWaitingRequests(
         reviewer: { uid: reviewedBy?.uid, role: "admin", name: reviewedBy?.name },
       });
       if (outcome !== "none") settled.push(order.id);
+      if (outcome === "applied") applied.push(order.id);
     } catch (error) {
       console.warn(
         `Address ${decision}, but the waiting request of order ${order.id} was not settled:`,
@@ -51,7 +53,7 @@ async function settleWaitingRequests(
       );
     }
   }
-  return settled;
+  return { settled, applied };
 }
 
 async function notifyAddressDecision(
@@ -61,6 +63,7 @@ async function notifyAddressDecision(
   processedOrderIds: string[],
   addressChangeOrderIds: string[],
   activationDates: number[],
+  appliedOrderIds: string[] = addressChangeOrderIds,
 ) {
   const isApproved = decision === "approved";
   const isDeclined = decision === "declined";
@@ -80,7 +83,7 @@ async function notifyAddressDecision(
   const body = isApproved
     ? firstActivationDate
       ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
-      : requestsInvolved
+      : appliedOrderIds.length > 0
         ? "Your address is approved. Your deliveries now go to the new address."
         : "Your address has been approved."
     : cancelled
@@ -129,7 +132,8 @@ async function ordersWaitingForAddress(uid: string, addressId: string): Promise<
   const orders = await orderRepository.listAllByUser(uid);
   return orders.filter(
     (order) =>
-      order.pendingAddressChange?.address?.id === addressId ||
+      (order.pendingAddressChange?.address?.id === addressId &&
+        (order.status === "pending" || order.status === "in-progress")) ||
       (order.status === "pending" &&
         order.address?.id === addressId &&
         (order.address?.isApproved ?? "pending") === "pending"),
@@ -265,9 +269,14 @@ export const addressService = {
       // The server may have stopped after the address was saved and before the running
       // orders were settled: the same decision again finishes them. Anything else is refused.
       if (isApproved === address.isApproved && (isAddressApproved || isAddressDeclined)) {
-        const finished = await settleWaitingRequests(userId, address, isApproved, params.reviewedBy);
+        const { settled: finished, applied } = await settleWaitingRequests(
+          userId,
+          address,
+          isApproved,
+          params.reviewedBy,
+        );
         if (finished.length > 0) {
-          await notifyAddressDecision(userId, address, isApproved, [], finished, []);
+          await notifyAddressDecision(userId, address, isApproved, [], finished, [], applied);
           return { address, processedOrderIds: [], activationDates: [], addressChangeOrderIds: finished };
         }
       }
@@ -384,7 +393,7 @@ export const addressService = {
     );
 
     // Running orders that wait for this address (D22): each is settled in its own save.
-    const addressChangeOrderIds = await settleWaitingRequests(
+    const { settled: addressChangeOrderIds, applied: appliedOrderIds } = await settleWaitingRequests(
       userId,
       updatedAddress,
       isApproved,
@@ -398,6 +407,7 @@ export const addressService = {
       processedOrderIds,
       addressChangeOrderIds,
       activationDates,
+      appliedOrderIds,
     );
 
     return {

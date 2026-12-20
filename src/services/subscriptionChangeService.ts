@@ -446,11 +446,11 @@ export const subscriptionChangeService = {
           outcome.order.userId,
           outcome.requestedAddressId,
         );
-        if (fresh?.isApproved === "approved") {
+        if (fresh?.isApproved === "approved" || fresh?.isApproved === "declined") {
           const settled = await subscriptionChangeService.settlePendingAddress({
             orderId: params.orderId,
             address: fresh,
-            decision: "approved",
+            decision: fresh.isApproved,
             reviewer: { uid: params.requesterUid, role: params.requesterRole, name: profile?.name },
           });
           if (settled !== "none") {
