@@ -8,6 +8,7 @@ import {
   OrderPricingSnapshot,
   Payment,
   RoutineType,
+  ScheduleFrequency,
   UserRole,
 } from "../models/domain";
 import { configRepository } from "../repositories/configRepository";
@@ -27,6 +28,12 @@ import {
   parseQuantityToMl,
   resolveProductQuantityPrice,
 } from "../utils/pricing";
+import {
+  buildSchedule,
+  businessToday,
+  istDayEndMs,
+  istDayStartMs,
+} from "../utils/schedule";
 import { notificationService } from "./notificationService";
 
 function assertOrderAccess(
@@ -188,11 +195,33 @@ export const orderService = {
       address: Order["address"];
       paymentDetails: Omit<Payment, "id" | "paidAt">;
       pricingSnapshot?: OrderPricingSnapshot;
+      schedule?: {
+        startDate: string;
+        frequency: ScheduleFrequency;
+        weekdays?: number[];
+        dates?: string[];
+      };
     },
   ): Promise<Order> {
     if (payload.address.isApproved === "declined") {
       throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
     }
+
+    // With a schedule the server derives the dates (IST) and ignores the
+    // client activationDate/endDate/durationDays.
+    const built = payload.schedule
+      ? buildSchedule(payload.schedule, businessToday())
+      : null;
+    if (built && !built.ok) {
+      throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE", {
+        reason: built.error,
+        ...(built.date ? { date: built.date } : {}),
+      });
+    }
+    const generated = built?.ok ? built : null;
+    const scheduledStartMs = generated
+      ? istDayStartMs(generated.startDate)
+      : null;
 
     const orderId = randomUUID();
     const paymentId = randomUUID();
@@ -213,16 +242,20 @@ export const orderService = {
 
     const productName = orderItems[0]?.productName ?? "Subscription";
     const tomorrow = dayjs().add(1, "day");
-    const durationDays = payload.durationDays ?? 1;
-    const endDate =
-      payload.endDate ??
+    const durationDays = generated
+      ? generated.periodDays
+      : (payload.durationDays ?? 1);
+    const activationInput = scheduledStartMs ?? payload.activationDate;
+    const endDate = generated
+      ? istDayEndMs(generated.endDate)
+      : (payload.endDate ??
       (payload.activationDate !== null
         ? dayjs(payload.activationDate)
             .add(durationDays - 1, "day")
             .valueOf()
         : payload.address.isApproved === "approved"
           ? tomorrow.add(durationDays - 1, "day").valueOf()
-          : null);
+          : null));
 
     const initialItem = orderItems[0];
     const initialQuantityKey = String(
@@ -265,12 +298,14 @@ export const orderService = {
         payload.address.isApproved === "approved" ? "in-progress" : "pending",
       activationDate:
         payload.address.isApproved === "approved"
-          ? (payload.activationDate ?? tomorrow.valueOf())
+          ? (activationInput ?? tomorrow.valueOf())
           : null,
       endDate,
-      requestedStartDate: payload.activationDate ?? null,
+      requestedStartDate: activationInput ?? null,
       isRecurring: true,
-      recurrenceType: payload.recurrenceType,
+      recurrenceType: generated
+        ? (`${durationDays}days` as Order["recurrenceType"])
+        : payload.recurrenceType,
       quantity: payload.quantity,
       routineType: payload.routineType,
       completedAt: null,
@@ -279,6 +314,23 @@ export const orderService = {
       address: payload.address,
       paymentId,
       paymentDetails: payment,
+      ...(generated
+        ? {
+            schedule: {
+              frequency: payload.schedule!.frequency,
+              ...(payload.schedule!.frequency === "weekdays"
+                ? {
+                    weekdays: [...new Set(payload.schedule!.weekdays ?? [])].sort(
+                      (a, b) => a - b,
+                    ),
+                  }
+                : {}),
+              startDate: generated.startDate,
+              endDate: generated.endDate,
+            },
+            scheduleVersion: 0,
+          }
+        : {}),
     };
 
     const requestedStartDate =
@@ -287,7 +339,9 @@ export const orderService = {
       order.activationDate ?? requestedStartDate ?? tomorrow.valueOf();
 
     if (durationDays > 0) {
-      const totalDays = generateAvailableDates(startMs, durationDays);
+      const totalDays = generated
+        ? generated.dates.map((value) => ({ value }))
+        : generateAvailableDates(startMs, durationDays);
       const qty = parseQuantityToMl(order.orderItems?.[0]?.quantity);
       const deliveryDates: NonNullable<Order["deliveryDates"]> = {};
       const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
@@ -323,6 +377,28 @@ export const orderService = {
 
       order.deliveryDates = deliveryDates;
       order.deliveryStatus = deliveryStatus;
+    }
+
+    if (generated) {
+      const serverTotal = calculateScheduledItemsTotal(order);
+      if (serverTotal === null) {
+        throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE", {
+          reason: "EMPTY_SCHEDULE",
+        });
+      }
+      if (Math.abs(serverTotal - payload.totalPrice) > 0.01) {
+        throw new AppError(
+          "Schedule changed, please review again",
+          409,
+          "SCHEDULE_CHANGED",
+          { totalPrice: serverTotal },
+        );
+      }
+      order.totalPrice = serverTotal;
+      order.orderItems = order.orderItems.map((item, index) =>
+        index === 0 ? { ...item, totalPrice: serverTotal } : item,
+      );
+      payment.amount = serverTotal;
     }
 
     await orderRepository.saveOrderAndPayment(order, payment);
