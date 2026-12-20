@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { priceForDistance } from "../src/utils/priceRule";
 
@@ -101,5 +104,16 @@ describe("priceForDistance: edges", () => {
       expect(price).toBeGreaterThanOrEqual(last);
       last = price;
     }
+  });
+});
+
+// The app has the same file (Mahaa/src/util/priceRule.ts) and the same fingerprint in its own test.
+// Line endings are removed first so Windows and Linux checkouts give the same value.
+const PRICE_RULE_SHA256 = "7e57506da6ab6ab0394dd46f9e841c0fe8e6f9c0544321b707a474a7aee39355";
+
+describe("priceRule.ts fingerprint", () => {
+  it("matches the value written here: change both repos, then update both values", () => {
+    const source = readFileSync(join(__dirname, "../src/utils/priceRule.ts"), "utf8").replace(/\r/g, "");
+    expect(createHash("sha256").update(source).digest("hex")).toBe(PRICE_RULE_SHA256);
   });
 });

@@ -1,3 +1,4 @@
+// Two identical copies: maha-backend/src/utils/priceRule.ts and Mahaa/src/util/priceRule.ts. Change both together, then update the fingerprint in both priceRule tests.
 /** Final unit price. Integers (10 m steps and paise), so exact steps round the same everywhere. */
 export function priceForDistance(
   basePrice: number,
