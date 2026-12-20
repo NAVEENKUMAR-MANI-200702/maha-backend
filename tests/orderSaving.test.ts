@@ -7,6 +7,7 @@ import { deliveryService } from "../src/services/deliveryService";
 import { notificationService } from "../src/services/notificationService";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
+import { transactWrite } from "../src/repositories/baseRepository";
 import { cancelled, installMemoryTable, Item, MemoryTable } from "./helpers/memoryTable";
 
 // Safe order saving (plan v6, slice S1). Two requests that read the same order must not
@@ -528,5 +529,118 @@ describe("(h) approval day is an IST day, in any server zone", () => {
     expect(storedOrder("order-pending").revision).toBe(1);
     // New and approved orders still get their rows after the approval.
     expect(table.where("SCHEDULE#").length).toBeGreaterThan(0);
+  });
+
+  const approve = () =>
+    addressService.reviewAddressApproval({ userId: UID, addressId: "addr-1", isApproved: "approved", orderIds: ["order-pending"] });
+
+  it("a late row sync does not set a delivered row back (an agent marks the slot right after the approval commit)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-20T06:30:00.000Z"));
+    seedPendingSubscription();
+    let writes = 0;
+    const beforeWrite = async () => {
+      writes += 1;
+      if (writes !== 2) return; // 1 = the approval, 2 = the row sync
+      table.onTransact = undefined;
+      table.onBatchWrite = undefined;
+      await agentDeliver(["order-pending"], "2026-12-20");
+    };
+    table.onTransact = beforeWrite;
+    table.onBatchWrite = beforeWrite;
+
+    await approve();
+
+    expect(storedOrder("order-pending").deliveryStatus!["2026-12-20"].morning!.status).toBe("delivered");
+    expect(table.get("SCHEDULE#2026-12-20#morning", "ORDER#order-pending")).toMatchObject({ slotStatus: "delivered" });
+    expect(table.get("SCHEDULE#2026-12-21#morning", "ORDER#order-pending")).toMatchObject({ slotStatus: "pending" });
+  });
+
+  it("a row sync that fails three times: the approval still succeeds and is reported as approved, the customer is told", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-20T06:30:00.000Z"));
+    seedPendingSubscription();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let writes = 0;
+    const failAfterApproval = async () => {
+      writes += 1;
+      if (writes >= 2) throw cancelled(["ConditionalCheckFailed", "None"]);
+    };
+    table.onTransact = failAfterApproval;
+    table.onBatchWrite = failAfterApproval;
+
+    const result = await approve();
+
+    expect(result.processedOrderIds).toEqual(["order-pending"]);
+    expect(table.get(`USER#${UID}`, "ADDRESS#addr-1")!.isApproved).toBe("approved");
+    expect(storedOrder("order-pending").status).toBe("in-progress");
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+    // The log names the order, nothing personal.
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain("order-pending");
+    expect(logged).not.toContain("Test User");
+    expect(logged).not.toContain("9000000000");
+  });
+});
+
+describe("(i) a new subscription is saved with its rows, in one transaction", () => {
+  const newOrder = () => ({ ...subscription("order-new", "pay-new"), revision: undefined }) as Order;
+
+  it("order is item 0, payment item 1, then the rows; one transaction", async () => {
+    const order = newOrder();
+    await orderRepository.saveOrderAndPayment(order, order.paymentDetails as never);
+
+    expect(table.transactCount()).toBe(1);
+    const ops = table.sent.find((s) => s.name === "TransactWriteCommand")!.input.TransactItems as Item[];
+    expect(ops[0].Put.Item.PK).toBe("ORDER#order-new");
+    expect(ops[1].Put.Item.PK).toBe("PAYMENT#pay-new");
+    expect(table.where("SCHEDULE#")).toHaveLength(16);
+    expect(table.sent.some((s) => s.name === "BatchWriteCommand")).toBe(false);
+  });
+
+  it("a failing save leaves no order, no payment and no rows", async () => {
+    table.onTransact = async () => {
+      throw cancelled(["None", "None", "ValidationError"]);
+    };
+    const order = newOrder();
+    await expect(orderRepository.saveOrderAndPayment(order, order.paymentDetails as never)).rejects.toBeDefined();
+    expect(table.get("ORDER#order-new")).toBeUndefined();
+    expect(table.get("PAYMENT#pay-new")).toBeUndefined();
+    expect(table.where("SCHEDULE#")).toHaveLength(0);
+  });
+
+  it("a one-time order has no rows", async () => {
+    const order = oneTimeOrder();
+    await orderRepository.saveOrderAndPayment(order, order.paymentDetails as never);
+    expect(table.where("SCHEDULE#")).toHaveLength(0);
+    expect(table.get("ORDER#order-once")).toBeDefined();
+  });
+});
+
+describe("(j) at most 100 items in one transaction", () => {
+  const puts = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ Put: { TableName: "t", Item: { PK: `X#${i}`, SK: "METADATA" } } }));
+
+  it("100 items are saved", async () => {
+    await transactWrite(puts(100));
+    expect(table.transactCount()).toBe(1);
+    expect(table.where("X#")).toHaveLength(100);
+  });
+
+  it("101 items are refused before DynamoDB is called, nothing saved", async () => {
+    await expect(transactWrite(puts(101))).rejects.toMatchObject({ code: "TOO_MANY_WRITES" });
+    expect(table.transactCount()).toBe(0);
+    expect(table.where("X#")).toHaveLength(0);
+  });
+
+  it("an order save with 101 items (order + rows + extra) is refused the same way", async () => {
+    seedOrder(subscription());
+    const before = storedOrder("order-sub");
+    await expect(
+      orderRepository.saveOrder(before, { previous: before, extraItems: puts(100) as never }),
+    ).rejects.toMatchObject({ code: "TOO_MANY_WRITES" });
+    expect(table.transactCount()).toBe(0);
+    expect(storedOrder("order-sub").revision).toBeUndefined();
   });
 });

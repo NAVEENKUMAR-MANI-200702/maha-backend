@@ -14,7 +14,6 @@ import {
   UserRole,
 } from "../models/domain";
 import { configRepository } from "../repositories/configRepository";
-import { deliveryRepository } from "../repositories/deliveryRepository";
 import { orderRepository, withOrderRetry } from "../repositories/orderRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
@@ -454,8 +453,8 @@ export const orderService = {
     );
     payment.amount = serverTotal;
 
+    // The order, its payment and its agent-list rows are saved in one transaction.
     await orderRepository.saveOrderAndPayment(order, payment);
-    await deliveryRepository.syncOrderSchedule(order);
 
     try {
       const customer = await userRepository.getProfileById(uid);

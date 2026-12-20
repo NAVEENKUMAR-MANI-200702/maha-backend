@@ -12,6 +12,7 @@ import {
   UpdateCommandInput,
 } from "@aws-sdk/lib-dynamodb";
 import { docClient, TABLE_NAME } from "../config/dynamodb";
+import { AppError } from "../middleware/errorHandler";
 import { stripDynamoKeys } from "../models/dynamoKeys";
 
 export type DynamoKey = { PK: string; SK: string };
@@ -261,10 +262,21 @@ export async function batchWriteAll(requests: BatchWriteRequest[]): Promise<void
   }
 }
 
+/** DynamoDB allows at most 100 items in one transaction. */
+export const MAX_TRANSACT_ITEMS = 100;
+
 export async function transactWrite(
   transactItems: NonNullable<TransactWriteCommandInput["TransactItems"]>,
 ) {
   if (transactItems.length === 0) return;
+  // Every transaction passes here. Refuse before calling DynamoDB, so nothing is saved.
+  if (transactItems.length > MAX_TRANSACT_ITEMS) {
+    throw new AppError(
+      `Too many changes in one save (${transactItems.length}, the limit is ${MAX_TRANSACT_ITEMS}).`,
+      500,
+      "TOO_MANY_WRITES",
+    );
+  }
   await docClient.send(
     new TransactWriteCommand({
       TransactItems: transactItems,

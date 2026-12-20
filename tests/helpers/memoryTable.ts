@@ -122,6 +122,8 @@ export interface MemoryTable {
    * `items` directly. Throw cancelled([...]) to simulate a cancelled transaction.
    */
   onTransact?: (items: TransactItem[]) => void | Promise<void>;
+  /** Same idea for a BatchWrite (a blind write of many items). */
+  onBatchWrite?: () => void | Promise<void>;
   put(item: Item): void;
   get(pk: string, sk?: string): Item | undefined;
   /** All stored items whose PK starts with the text. */
@@ -184,6 +186,7 @@ export function installMemoryTable(): MemoryTable {
       case "TransactWriteCommand":
         return transact(input.TransactItems as TransactItem[]);
       case "BatchWriteCommand":
+        if (table.onBatchWrite) await table.onBatchWrite();
         for (const requests of Object.values(input.RequestItems) as any[]) {
           for (const request of requests) {
             if (request.PutRequest) table.put(request.PutRequest.Item);

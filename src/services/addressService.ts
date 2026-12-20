@@ -5,7 +5,6 @@ import { AppError } from "../middleware/errorHandler";
 import { Address, AddressApprovalStatus, Order } from "../models/domain";
 import { addressKeys } from "../models/dynamoKeys";
 import { TransactItem } from "../repositories/baseRepository";
-import { deliveryRepository } from "../repositories/deliveryRepository";
 import {
   orderPut,
   orderRepository,
@@ -288,11 +287,20 @@ export const addressService = {
       transactItems.slice(1).map((_, index) => index + 1),
     );
 
-    // Sync schedule adjacency records for affected recurring orders
+    // The approval is saved. The agent-list rows follow, per order, from a fresh read and
+    // only if the order did not change meanwhile. A failure here must not turn a saved
+    // approval into an error (repeating it would answer ALREADY_REVIEWED), so it is logged.
     await Promise.all(
       updatedOrders
         .filter((order) => order.isRecurring)
-        .map((order) => deliveryRepository.syncOrderSchedule(order)),
+        .map((order) =>
+          orderRepository.syncScheduleRows(order.id).catch((error) => {
+            console.warn(
+              `Address approved, but the delivery rows of order ${order.id} were not updated:`,
+              (error as { code?: string })?.code ?? (error as Error)?.name,
+            );
+          }),
+        ),
     );
 
     const customer = await userRepository.getProfileById(userId);

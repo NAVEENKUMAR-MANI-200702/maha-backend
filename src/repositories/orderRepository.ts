@@ -218,6 +218,7 @@ export const orderRepository = {
     });
   },
 
+  /** A new order: order (item 0), payment (item 1), then the agent-list rows, all in one transaction. */
   async saveOrderAndPayment(order: Order, payment: Payment): Promise<void> {
     const paymentCreatedAt = payment.createdAt ?? order.orderDate;
     await transactWrite([
@@ -240,7 +241,39 @@ export const orderRepository = {
           },
         },
       },
+      ...deliveryRepository.buildScheduleRowWrites(undefined, order),
     ]);
+  },
+
+  /**
+   * Writes all rows of an order as it is stored now, only if it is still at the revision
+   * that was read (a ConditionCheck on the order is item 0). A newer save is read again.
+   * Three tries; then the last error is thrown.
+   */
+  async syncScheduleRows(orderId: string): Promise<void> {
+    await withOrderRetry(async () => {
+      const order = await this.getById(orderId);
+      if (!order || !order.isRecurring) return;
+      const rows = deliveryRepository.buildScheduleRowWrites(undefined, order);
+      if (rows.length === 0) return;
+      const expected = order.revision ?? 0;
+      await orderTransact([
+        {
+          ConditionCheck: {
+            TableName: TABLE_NAME,
+            Key: { PK: `ORDER#${order.id}`, SK: "METADATA" },
+            ConditionExpression:
+              expected > 0
+                ? "attribute_exists(PK) AND revision = :expectedRevision"
+                : "attribute_exists(PK) AND attribute_not_exists(revision)",
+            ...(expected > 0
+              ? { ExpressionAttributeValues: { ":expectedRevision": expected } }
+              : {}),
+          },
+        },
+        ...rows,
+      ]);
+    });
   },
 
   async saveOrder(order: Order, options: SaveOptions = {}): Promise<Order> {

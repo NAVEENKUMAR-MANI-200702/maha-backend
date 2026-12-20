@@ -8,7 +8,9 @@ import { assertLocalTarget } from "../../scripts/local/localEnv";
 import { createLocalTable } from "../../scripts/local/table";
 import { env } from "../../src/config/env";
 import { Address, Order, Payment } from "../../src/models/domain";
-import { updateItem } from "../../src/repositories/baseRepository";
+import { putItem, updateItem } from "../../src/repositories/baseRepository";
+import { addressKeys } from "../../src/models/dynamoKeys";
+import { addressService } from "../../src/services/addressService";
 import { deliveryRepository } from "../../src/repositories/deliveryRepository";
 import { orderRepository } from "../../src/repositories/orderRepository";
 import { deliveryService } from "../../src/services/deliveryService";
@@ -116,9 +118,9 @@ async function seedSubscription(days = 16, slots: ("morning" | "evening")[] = ["
     paymentId,
     paymentDetails: payment,
   } as Order;
+  // The rows are saved with the new order (no separate sync).
   await orderRepository.saveOrderAndPayment(order, payment);
-  await deliveryRepository.syncOrderSchedule(order);
-  return { id, paymentId, total };
+  return { id, paymentId, total, order };
 }
 
 const skip = (orderId: string, selectedDate: string) =>
@@ -246,6 +248,32 @@ describe("safe order saving on a real DynamoDB engine", () => {
     expect(rows["2026-12-10|morning"]).toBeUndefined();
     expect(Object.keys(rows)).toHaveLength(15);
     expect((await orderRepository.getById(id))!.revision).toBe(1);
+  });
+
+  it("(i) a new subscription is saved with its rows (31 days, two slots: 62 rows + order + payment in one transaction)", async () => {
+    const { id } = await seedSubscription(31, ["morning", "evening"]);
+    const rows = Object.values(await rowsOf(id));
+    expect(rows).toHaveLength(62);
+    expect(rows.find((r) => r.date === "2026-12-01" && r.slot === "morning")!.slotStatus).toBe("delivered");
+  });
+
+  it("(i) approval: the order is approved and its rows follow (approved address, in-progress order)", async () => {
+    const pendingAddress = { ...address, id: "addr-pending", isApproved: "pending" } as Address;
+    await putItem({ ...pendingAddress, ...addressKeys(UID, pendingAddress.id), entityType: "ADDRESS" });
+    const { id, order } = await seedSubscription(5);
+    // Make it a waiting order: pending address, pending status.
+    const waiting = { ...order, status: "pending", activationDate: null, address: pendingAddress } as Order;
+    await putItem({ ...waiting, PK: `ORDER#${id}`, SK: "METADATA", GSI1PK: `USER_ORDERS#${UID}`, GSI1SK: `${order.orderDate}#${id}`, GSI2PK: "ORDER_STATUS#pending", GSI2SK: `${order.orderDate}#${id}`, GSI3PK: "ENTITY#ORDER", GSI3SK: `${order.orderDate}#${id}`, entityType: "ORDER" });
+
+    const result = await addressService.reviewAddressApproval({ userId: UID, addressId: pendingAddress.id, isApproved: "approved", orderIds: [id] });
+
+    expect(result.processedOrderIds).toEqual([id]);
+    const saved = (await orderRepository.getById(id))!;
+    expect(saved.status).toBe("in-progress");
+    expect(saved.revision).toBe(1);
+    const rows = Object.values(await rowsOf(id));
+    expect(rows).toHaveLength(5);
+    expect(rows.every((r) => r.addressIsApproved === "approved" && r.orderStatus === "in-progress")).toBe(true);
   });
 
   it("(f) a 31-day subscription with two slots is cancelled in one transaction (62 rows + order + payment)", async () => {
