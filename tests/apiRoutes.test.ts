@@ -763,6 +763,48 @@ describe("Express API routes", () => {
       expect(change).toHaveBeenCalledTimes(3);
     });
 
+    it("a plan change is accepted with a frequency, a time slot, or both, and reaches the service as sent", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      const bodies = [
+        { type: "plan", fromDate: "2026-12-20", frequency: "alternate" },
+        { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [1, 3, 5] },
+        { type: "plan", fromDate: "2026-12-20", frequency: "custom", dates: ["2026-12-22", "2026-12-24"] },
+        { type: "plan", fromDate: "2026-12-20", routineType: "evening" },
+        { type: "plan", fromDate: "2026-12-20", frequency: "daily", routineType: "both" },
+      ];
+      for (const body of bodies) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change).toHaveBeenCalledTimes(5);
+      expect(change.mock.calls.map((call) => call[0].change)).toEqual(bodies);
+      const preview = vi
+        .spyOn(subscriptionChangeService, "preview")
+        .mockResolvedValue({ scheduleVersion: 0, summary: {} } as never);
+      expect((await post("/api/orders/o-1/changes/preview", { change: bodies[0] })).status).toBe(200);
+      expect(preview).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["a plan with neither frequency nor time slot", { type: "plan", fromDate: "2026-12-20" }],
+      ["a plan without a date", { type: "plan", frequency: "daily" }],
+      ["a plan with an unknown frequency", { type: "plan", fromDate: "2026-12-20", frequency: "monthly" }],
+      ["a plan with an unknown time slot", { type: "plan", fromDate: "2026-12-20", routineType: "noon" }],
+      ["a plan with weekday 7", { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [7] }],
+      ["a plan with a repeated weekday", { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [1, 1] }],
+      ["a plan with no custom date", { type: "plan", fromDate: "2026-12-20", frequency: "custom", dates: [] }],
+      ["a plan with a date that is not YYYY-MM-DD", { type: "plan", fromDate: "20/12/2026", frequency: "daily" }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, body) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, change: body });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
     it("old POST /skip and /restore: same body, same reply shape", async () => {
       signInAs("user");
       const skip = vi

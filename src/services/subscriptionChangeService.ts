@@ -11,6 +11,7 @@ import { userRepository } from "../repositories/userRepository";
 import {
   ApplyOptions,
   applyDayChange,
+  applyPlanChange,
   assertOrderAccess,
   assertOrderOpen,
   buildChangeRecord,
@@ -110,6 +111,13 @@ async function notifyAfterChange(order: Order, change: DayChange, summary: Chang
         orderId: order.id,
         persistInApp: false,
       });
+    } else if (change.type === "plan") {
+      await notificationService.notifyAdmins({
+        title: `${userName} - Delivery Plan Changed`,
+        body: `${userName} changed the delivery plan of ${productNames} from ${change.fromDate}.`,
+        type: "subscription_changed",
+        orderId: order.id,
+      });
     } else if (change.type === "add") {
       await notificationService.notifyAdmins({
         title: `${userName} - Delivery Added`,
@@ -128,6 +136,39 @@ async function notifyAfterChange(order: Order, change: DayChange, summary: Chang
   } catch (error) {
     console.warn("Change saved, but notifications failed:", error);
   }
+}
+
+interface AppliedChange {
+  order: Order;
+  summary: ChangeSummary;
+  changed: boolean;
+  /** What the history record adds to the common fields. */
+  record: { fromDate?: string; toDate?: string; planBefore?: string; planAfter?: string };
+}
+
+/** Works out one change with the pure rules. Nothing is read from the clock here: `now` comes in. */
+function applyChange(
+  order: Order,
+  change: DayChange,
+  now: Date,
+  options: ApplyOptions,
+): AppliedChange {
+  if (change.type === "plan") {
+    const result = applyPlanChange(order, change, now);
+    return {
+      ...result,
+      record: {
+        fromDate: change.fromDate,
+        planBefore: result.planBefore,
+        planAfter: result.planAfter,
+      },
+    };
+  }
+  const result = applyDayChange(order, change, now, options);
+  return {
+    ...result,
+    record: change.type === "move" ? { fromDate: change.fromDate, toDate: change.toDate } : {},
+  };
 }
 
 async function loadForRequester(
@@ -155,7 +196,7 @@ export const subscriptionChangeService = {
       params.requesterRole,
     );
     assertOrderOpen(order);
-    const { summary } = applyDayChange(order, params.change, new Date());
+    const { summary } = applyChange(order, params.change, new Date(), {});
     return { scheduleVersion: order.scheduleVersion ?? 0, summary };
   },
 
@@ -197,7 +238,7 @@ export const subscriptionChangeService = {
       }
 
       const now = new Date();
-      const applied = applyDayChange(order, params.change, now, options);
+      const applied = applyChange(order, params.change, now, options);
       if (
         params.totalPrice !== undefined &&
         !sameTotal(params.totalPrice, applied.summary.totalAfter)
@@ -225,9 +266,7 @@ export const subscriptionChangeService = {
         requesterRole: params.requesterRole,
         requesterName: profile?.name,
         summary: applied.summary,
-        ...(params.change.type === "move"
-          ? { fromDate: params.change.fromDate, toDate: params.change.toDate }
-          : {}),
+        ...applied.record,
       });
       const saveOptions = { previous: order, marker: orderRepository.changeItem(record) };
       const total = scheduledTotalOf(applied.order);

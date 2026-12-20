@@ -4,6 +4,9 @@ import {
   DeliverySlot,
   DeliveryStatusValue,
   Order,
+  OrderSchedule,
+  RoutineType,
+  ScheduleFrequency,
   UserRole,
 } from "../models/domain";
 import {
@@ -13,6 +16,7 @@ import {
 } from "./pricing";
 import {
   businessToday,
+  datesForRule,
   isBeforeActivation,
   isRealDate,
   slotCutoffMs,
@@ -28,11 +32,25 @@ export interface SlotRef {
   slot: DeliverySlot;
 }
 
-export type DayChange =
+/** Changes of single days. */
+export type SingleDayChange =
   | { type: "skip"; date: string; slots: DeliverySlot[] }
   | { type: "restore"; date: string; slots: DeliverySlot[] }
   | { type: "add"; date: string; slots: DeliverySlot[] }
   | { type: "move"; fromDate: string; toDate: string; slots: DeliverySlot[] };
+
+/** Frequency and/or time slot from `fromDate` to the end of the month (R10). One of the two is needed. */
+export interface PlanChange {
+  type: "plan";
+  fromDate: string;
+  frequency?: ScheduleFrequency;
+  weekdays?: number[];
+  dates?: string[];
+  routineType?: RoutineType;
+}
+
+/** Every change the changes endpoint accepts. */
+export type DayChange = SingleDayChange | PlanChange;
 
 export interface ChangeSummary {
   removed: SlotRef[];
@@ -278,7 +296,7 @@ const uniqueSlots = (slots: DeliverySlot[]) => [...new Set(slots)];
  */
 export function applyDayChange(
   order: Order,
-  change: DayChange,
+  change: SingleDayChange,
   now: Date,
   options: ApplyOptions = {},
 ): { order: Order; summary: ChangeSummary; changed: boolean } {
@@ -472,6 +490,248 @@ export function applyDayChange(
   return {
     order: result,
     changed: true,
+    summary: {
+      removed,
+      added,
+      deliveriesBefore,
+      deliveriesAfter: countDeliveries(result),
+      totalBefore,
+      totalAfter: result.totalPrice,
+    },
+  };
+}
+
+const ROUTINE_SLOTS: Record<RoutineType, DeliverySlot[]> = {
+  morning: ["morning"],
+  evening: ["evening"],
+  both: ["morning", "evening"],
+};
+
+/** The time slot choice of an order. Old data without it: read from the slots that exist. */
+function routineOf(order: Order): RoutineType {
+  if (order.routineType) return order.routineType;
+  const found = new Set<DeliverySlot>();
+  for (const slots of Object.values(order.deliveryDates ?? {})) {
+    for (const slot of SLOTS) if (slots[slot] !== undefined) found.add(slot);
+  }
+  if (found.has("morning") && found.has("evening")) return "both";
+  return found.has("evening") ? "evening" : "morning";
+}
+
+const compareSlotRefs = (a: SlotRef, b: SlotRef) =>
+  a.date === b.date ? a.slot.localeCompare(b.slot) : a.date.localeCompare(b.date);
+
+/** The deliveries still to come from `fromDate` on: planned, not delivered or skipped, and not fixed. */
+function comingSlots(order: Order, fromDate: string, now: Date): SlotRef[] {
+  const found: SlotRef[] = [];
+  for (const date of Object.keys(order.deliveryDates ?? {})) {
+    if (date < fromDate) continue;
+    for (const slot of SLOTS) {
+      if (slotState(order, date, slot) === "open" && !isSlotFixed(order, date, slot, now)) {
+        found.push({ date, slot });
+      }
+    }
+  }
+  return found.sort(compareSlotRefs);
+}
+
+const sameSlot = (a: SlotRef, b: SlotRef) => a.date === b.date && a.slot === b.slot;
+
+export interface PlanResult {
+  order: Order;
+  summary: ChangeSummary;
+  changed: boolean;
+  /** Short texts for the history, like "daily, morning". */
+  planBefore: string;
+  planAfter: string;
+}
+
+/**
+ * R10 (D15, D20): changes the frequency and/or the time slot from `fromDate` (today or later)
+ * to the end of the subscription month. All deliveries from that date that are not fixed
+ * are removed, including skips, extras and moves; then the dates of the rule are created
+ * again, only where the slot is open. Delivered, agent-skipped and closed slots stay.
+ * A new frequency starts its rule on `fromDate`; only a new time slot keeps the old rule
+ * ("alternate" counts from where it started). With Custom and only a new time slot there
+ * is no rule: dates with an open delivery are kept, other dates stay as they are.
+ */
+export function applyPlanChange(order: Order, change: PlanChange, now: Date): PlanResult {
+  const period = periodOf(order);
+  const today = businessToday(now);
+  const { fromDate } = change;
+  if (
+    !period ||
+    !isRealDate(fromDate) ||
+    fromDate < today ||
+    fromDate < period.start ||
+    fromDate > period.end
+  ) {
+    throw refuse(
+      "DATE_OUTSIDE_PERIOD",
+      400,
+      "Please choose a date inside your subscription month.",
+    );
+  }
+  if (change.frequency === undefined && change.routineType === undefined) {
+    throw refuse("INVALID_SCHEDULE", 400, "Invalid delivery schedule", { reason: "NO_CHANGE" });
+  }
+
+  const routineBefore = routineOf(order);
+  const routineAfter = change.routineType ?? routineBefore;
+  const scheduleBefore: OrderSchedule = order.schedule ?? {
+    frequency: "daily",
+    startDate: period.start,
+    endDate: period.end,
+  };
+  const frequencyChanged = change.frequency !== undefined;
+  const planBefore = `${scheduleBefore.frequency}, ${routineBefore}`;
+  const planAfter = `${change.frequency ?? scheduleBefore.frequency}, ${routineAfter}`;
+
+  const deliveriesBefore = countDeliveries(order);
+  const totalBefore = scheduledTotalOf(order) ?? order.totalPrice;
+  if (!frequencyChanged && routineAfter === routineBefore) {
+    return {
+      order,
+      changed: false,
+      planBefore,
+      planAfter,
+      summary: {
+        removed: [],
+        added: [],
+        deliveriesBefore,
+        deliveriesAfter: deliveriesBefore,
+        totalBefore,
+        totalAfter: totalBefore,
+      },
+    };
+  }
+
+  // The dates the new plan delivers on, or (Custom, only a new time slot) the dates that are kept.
+  let targetDates: Set<string>;
+  let datesToRebuild: (existing: string[]) => string[];
+  const keepsCustomDates = !frequencyChanged && scheduleBefore.frequency === "custom";
+  if (keepsCustomDates) {
+    targetDates = new Set(
+      Object.keys(order.deliveryDates ?? {}).filter(
+        (date) =>
+          date >= fromDate && SLOTS.some((slot) => slotState(order, date, slot) === "open"),
+      ),
+    );
+    datesToRebuild = () => [...targetDates];
+  } else {
+    const rule = frequencyChanged
+      ? datesForRule(
+          { frequency: change.frequency!, weekdays: change.weekdays, dates: change.dates },
+          fromDate,
+          period.end,
+        )
+      : datesForRule(
+          { frequency: scheduleBefore.frequency, weekdays: scheduleBefore.weekdays },
+          fromDate,
+          period.end,
+          scheduleBefore.patternStart ?? scheduleBefore.startDate,
+        );
+    if (!rule.ok) {
+      if (rule.error === "DATE_OUTSIDE_PERIOD") {
+        throw refuse(
+          "DATE_OUTSIDE_PERIOD",
+          400,
+          "Please choose a date inside your subscription month.",
+        );
+      }
+      throw refuse("INVALID_SCHEDULE", 400, "Invalid delivery schedule", {
+        reason: rule.error,
+        ...(rule.date ? { date: rule.date } : {}),
+      });
+    }
+    targetDates = new Set(rule.dates);
+    datesToRebuild = (existing) => [...new Set([...existing, ...rule.dates])];
+  }
+
+  const next: Order = structuredClone(order);
+  next.deliveryDates ??= {};
+  next.deliveryStatus ??= {};
+  const quantityKey = ownQuantityKey(order);
+  const unitPrice = orderUnitPrice(order, quantityKey);
+  const quantity = parseQuantityToMl(order.orderItems?.[0]?.quantity);
+  if (unitPrice === null || !(quantity > 0)) {
+    throw refuse(
+      "QUANTITY_UNAVAILABLE",
+      400,
+      `The ${quantityKey} size is no longer available for this product.`,
+    );
+  }
+
+  const existingDates = [
+    ...new Set([
+      ...Object.keys(next.deliveryDates),
+      ...Object.keys(next.deliveryStatus),
+      ...Object.keys(next.cancelledDates ?? {}),
+    ]),
+  ].filter((date) => date >= fromDate);
+  const slotsAfter = ROUTINE_SLOTS[routineAfter];
+
+  for (const date of datesToRebuild(existingDates)) {
+    if (keepsCustomDates && !targetDates.has(date)) continue;
+    for (const slot of SLOTS) {
+      // Delivered, agent-skipped and closed slots stay as they are.
+      if (isSlotFixed(order, date, slot, now)) continue;
+      delete next.deliveryDates[date]?.[slot];
+      delete next.deliveryStatus[date]?.[slot];
+      if (next.cancelledDates?.[date]) delete next.cancelledDates[date][slot];
+      if (!targetDates.has(date) || !slotsAfter.includes(slot)) continue;
+      next.deliveryDates[date] ??= {};
+      next.deliveryStatus[date] ??= {};
+      next.deliveryDates[date][slot] = quantity;
+      next.deliveryStatus[date][slot] = {
+        ...buildDefaultSlotStatus(quantity, quantityKey || undefined, unitPrice),
+        status: startStatus(order, date),
+      };
+    }
+    if (Object.keys(next.deliveryDates[date] ?? {}).length === 0) delete next.deliveryDates[date];
+    if (Object.keys(next.deliveryStatus[date] ?? {}).length === 0) delete next.deliveryStatus[date];
+    if (next.cancelledDates?.[date] && Object.keys(next.cancelledDates[date]).length === 0) {
+      delete next.cancelledDates[date];
+    }
+  }
+
+  assertDeliveryRemains(next, now);
+
+  const weekdays =
+    frequencyChanged && change.frequency === "weekdays"
+      ? [...new Set(change.weekdays ?? [])].sort((a, b) => a - b)
+      : undefined;
+  next.routineType = routineAfter;
+  next.schedule = frequencyChanged
+    ? {
+        frequency: change.frequency!,
+        ...(weekdays ? { weekdays } : {}),
+        startDate: period.start,
+        endDate: period.end,
+        ...(change.frequency === "alternate" ? { patternStart: fromDate } : {}),
+      }
+    : {
+        ...scheduleBefore,
+        startDate: period.start,
+        endDate: period.end,
+      };
+
+  const before = comingSlots(order, fromDate, now);
+  const after = comingSlots(next, fromDate, now);
+  const removed = before.filter((ref) => !after.some((other) => sameSlot(ref, other)));
+  const added = after.filter((ref) => !before.some((other) => sameSlot(ref, other)));
+
+  const priced = withScheduledTotal(next);
+  const result: Order = {
+    ...priced,
+    scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+    updatedAt: now.toISOString(),
+  };
+  return {
+    order: result,
+    changed: true,
+    planBefore,
+    planAfter,
     summary: {
       removed,
       added,

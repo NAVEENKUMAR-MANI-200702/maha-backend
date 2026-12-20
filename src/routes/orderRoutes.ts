@@ -188,7 +188,23 @@ const slotList = z
   .min(1)
   .max(2)
   .refine((list) => new Set(list).size === list.length);
+const planChangeSchema = z
+  .object({
+    type: z.literal("plan"),
+    fromDate: dateText,
+    frequency: z.enum(["daily", "alternate", "weekdays", "custom"]).optional(),
+    weekdays: z
+      .array(z.number().int().min(0).max(6))
+      .min(1)
+      .max(7)
+      .refine((list) => new Set(list).size === list.length)
+      .optional(),
+    dates: z.array(dateText).min(1).max(31).optional(),
+    routineType: z.enum(["morning", "evening", "both"]).optional(),
+  })
+  .refine((change) => change.frequency !== undefined || change.routineType !== undefined);
 const dayChangeSchema = z.union([
+  planChangeSchema,
   z.object({
     type: z.union([z.literal("skip"), z.literal("restore"), z.literal("add")]),
     date: dateText,
