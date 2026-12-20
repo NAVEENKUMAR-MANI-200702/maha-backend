@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSchedule, businessToday, isRealDate, monthEnd, slotCutoffMs } from "../src/utils/schedule";
+import { buildSchedule, businessToday, datesForRule, isRealDate, monthEnd, slotCutoffMs } from "../src/utils/schedule";
 
 // Expected results are the POC worked examples in
 // reports/features/2026-12-17-milk-subscription-schedule/analysis.md section 6.
@@ -125,5 +125,72 @@ describe("isRealDate", () => {
     expect(isRealDate("2026-12-32")).toBe(false);
     expect(isRealDate("2026-1-5")).toBe(false);
     expect(isRealDate(20261231)).toBe(false);
+  });
+});
+
+// datesForRule: the dates of a rule between two business dates. buildSchedule uses it for a
+// new subscription, a plan change (S3) for the rest of the month.
+describe("datesForRule", () => {
+  it("daily gives every date from the first to the last, both included", () => {
+    expect(datesForRule({ frequency: "daily" }, "2026-12-10", "2026-12-14")).toEqual({
+      ok: true,
+      dates: days("2026-12", [10, 11, 12, 13, 14]),
+    });
+  });
+
+  it("alternate counts from the first date unless a pattern start is given", () => {
+    expect(datesForRule({ frequency: "alternate" }, "2026-12-10", "2026-12-16")).toEqual({
+      ok: true,
+      dates: days("2026-12", [10, 12, 14, 16]),
+    });
+    // The rhythm of an order that started on the 1st: 1, 3, 5, ... so the 11th, 13th, ...
+    expect(datesForRule({ frequency: "alternate" }, "2026-12-10", "2026-12-16", "2026-12-01")).toEqual({
+      ok: true,
+      dates: days("2026-12", [11, 13, 15]),
+    });
+    // A pattern start on the first date itself is the same as none.
+    expect(datesForRule({ frequency: "alternate" }, "2026-12-10", "2026-12-16", "2026-12-10")).toEqual({
+      ok: true,
+      dates: days("2026-12", [10, 12, 14, 16]),
+    });
+  });
+
+  it("weekdays keeps the chosen days (0 = Sunday), and refuses none or a bad one", () => {
+    expect(datesForRule({ frequency: "weekdays", weekdays: [1, 3] }, "2026-12-14", "2026-12-20")).toEqual({
+      ok: true,
+      dates: ["2026-12-14", "2026-12-16"],
+    });
+    expect(datesForRule({ frequency: "weekdays", weekdays: [] }, "2026-12-14", "2026-12-20")).toEqual({ ok: false, error: "NO_WEEKDAYS" });
+    expect(datesForRule({ frequency: "weekdays", weekdays: [9] }, "2026-12-14", "2026-12-20")).toEqual({ ok: false, error: "INVALID_WEEKDAY" });
+  });
+
+  it("custom keeps the given dates, sorted, once each, inside the period", () => {
+    expect(datesForRule({ frequency: "custom", dates: ["2026-12-25", "2026-12-12", "2026-12-25"] }, "2026-12-10", "2026-12-31")).toEqual({
+      ok: true,
+      dates: ["2026-12-12", "2026-12-25"],
+    });
+    expect(datesForRule({ frequency: "custom", dates: ["2026-12-09"] }, "2026-12-10", "2026-12-31")).toEqual({
+      ok: false,
+      error: "DATE_OUTSIDE_PERIOD",
+      date: "2026-12-09",
+    });
+    expect(datesForRule({ frequency: "custom", dates: ["2026-02-30"] }, "2026-12-10", "2026-12-31")).toEqual({
+      ok: false,
+      error: "INVALID_DATE",
+      date: "2026-02-30",
+    });
+  });
+
+  it("an empty result and an unknown frequency are refused", () => {
+    expect(datesForRule({ frequency: "weekdays", weekdays: [0] }, "2026-12-14", "2026-12-18")).toEqual({ ok: false, error: "EMPTY_SCHEDULE" });
+    expect(datesForRule({ frequency: "custom", dates: [] }, "2026-12-14", "2026-12-18")).toEqual({ ok: false, error: "EMPTY_SCHEDULE" });
+    expect(datesForRule({ frequency: "monthly" as never }, "2026-12-14", "2026-12-18")).toEqual({ ok: false, error: "UNKNOWN_FREQUENCY" });
+  });
+
+  it("a month and a year end are handled in IST dates", () => {
+    expect(datesForRule({ frequency: "daily" }, "2026-12-30", "2027-01-02")).toEqual({
+      ok: true,
+      dates: ["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"],
+    });
   });
 });

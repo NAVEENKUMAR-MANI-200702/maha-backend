@@ -61,11 +61,72 @@ export function monthEnd(startDate: string): string {
   return fmt(ist(startDate).endOf("month"));
 }
 
+export interface RuleInput {
+  frequency: ScheduleFrequency;
+  weekdays?: number[];
+  dates?: string[];
+}
+
+export type RuleResult =
+  | { ok: true; dates: string[] }
+  | { ok: false; error: ScheduleError; date?: string };
+
+/**
+ * The dates of a rule from `from` to `to` (both IST dates, both included). Alternate days
+ * count from `patternStart` (default: `from`), so an order that started on the 1st keeps
+ * its rhythm when it is looked at from the 10th. Used for a new subscription and for a
+ * plan change on a running one.
+ */
+export function datesForRule(
+  rule: RuleInput,
+  from: string,
+  to: string,
+  patternStart: string = from,
+): RuleResult {
+  const { frequency } = rule;
+  const start = ist(from);
+  const periodDays = ist(to).diff(start, "day") + 1;
+
+  const period: dayjs.Dayjs[] = [];
+  for (let i = 0; i < periodDays; i++) period.push(start.add(i, "day"));
+
+  let dates: string[];
+  if (frequency === "daily") {
+    dates = period.map(fmt);
+  } else if (frequency === "alternate") {
+    const anchor = ist(patternStart);
+    dates = period.filter((d) => Math.abs(d.diff(anchor, "day")) % 2 === 0).map(fmt);
+  } else if (frequency === "weekdays") {
+    const weekdays = new Set(rule.weekdays ?? []);
+    if (weekdays.size === 0) return { ok: false, error: "NO_WEEKDAYS" };
+    for (const w of weekdays) {
+      if (!Number.isInteger(w) || w < 0 || w > 6) {
+        return { ok: false, error: "INVALID_WEEKDAY" };
+      }
+    }
+    dates = period.filter((d) => weekdays.has(d.day())).map(fmt);
+  } else if (frequency === "custom") {
+    const custom = rule.dates ?? [];
+    for (const date of custom) {
+      if (!isRealDate(date)) return { ok: false, error: "INVALID_DATE", date };
+      if (date < from || date > to) {
+        return { ok: false, error: "DATE_OUTSIDE_PERIOD", date };
+      }
+    }
+    dates = [...new Set(custom)].sort();
+  } else {
+    return { ok: false, error: "UNKNOWN_FREQUENCY" };
+  }
+
+  if (dates.length === 0) return { ok: false, error: "EMPTY_SCHEDULE" };
+  return { ok: true, dates };
+}
+
 export function buildSchedule(
   input: ScheduleInput,
   today: string,
 ): ScheduleResult {
-  const { startDate, frequency } = input;
+  const { startDate } = input;
   if (!isRealDate(startDate)) return { ok: false, error: "INVALID_DATE" };
 
   const start = ist(startDate);
@@ -77,41 +138,11 @@ export function buildSchedule(
   }
 
   const endDate = monthEnd(startDate);
-  const end = ist(endDate);
-  const periodDays = end.diff(start, "day") + 1;
+  const periodDays = ist(endDate).diff(start, "day") + 1;
 
-  const period: dayjs.Dayjs[] = [];
-  for (let i = 0; i < periodDays; i++) period.push(start.add(i, "day"));
-
-  let dates: string[];
-  if (frequency === "daily") {
-    dates = period.map(fmt);
-  } else if (frequency === "alternate") {
-    dates = period.filter((_, i) => i % 2 === 0).map(fmt);
-  } else if (frequency === "weekdays") {
-    const weekdays = new Set(input.weekdays ?? []);
-    if (weekdays.size === 0) return { ok: false, error: "NO_WEEKDAYS" };
-    for (const w of weekdays) {
-      if (!Number.isInteger(w) || w < 0 || w > 6) {
-        return { ok: false, error: "INVALID_WEEKDAY" };
-      }
-    }
-    dates = period.filter((d) => weekdays.has(d.day())).map(fmt);
-  } else if (frequency === "custom") {
-    const custom = input.dates ?? [];
-    for (const date of custom) {
-      if (!isRealDate(date)) return { ok: false, error: "INVALID_DATE", date };
-      if (date < startDate || date > endDate) {
-        return { ok: false, error: "DATE_OUTSIDE_PERIOD", date };
-      }
-    }
-    dates = [...new Set(custom)].sort();
-  } else {
-    return { ok: false, error: "UNKNOWN_FREQUENCY" };
-  }
-
-  if (dates.length === 0) return { ok: false, error: "EMPTY_SCHEDULE" };
-  return { ok: true, startDate, endDate, periodDays, dates };
+  const rule = datesForRule(input, startDate, endDate);
+  if (!rule.ok) return rule;
+  return { ok: true, startDate, endDate, periodDays, dates: rule.dates };
 }
 
 /** Epoch ms of IST midnight at the start of a business date. */

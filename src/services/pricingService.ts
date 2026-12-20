@@ -11,6 +11,8 @@ import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
   ADDRESS_DECLINED_MESSAGE,
+  buildBasePriceSnapshot,
+  buildQuantityPriceSnapshot,
   calculateDistanceKm,
   resolveProductQuantityPrice,
 } from "../utils/pricing";
@@ -44,6 +46,27 @@ export function snapshotCenter(center: HubLocation): NonNullable<OrderPricingSna
     latitude: center.latitude,
     longitude: center.longitude,
     ...(center.name ? { name: center.name } : {}),
+  };
+}
+
+/**
+ * The prices an order keeps of the product at the distance it was priced for: every
+ * available size with its price and base price, the limit and the centre. Used when an
+ * order is placed and when its address changes.
+ */
+export function buildOrderPricingSnapshot(
+  product: Product,
+  distanceKm: number | null,
+  center: HubLocation,
+): OrderPricingSnapshot {
+  const highestPriceKm = center.highestPriceKm ?? null;
+  const basePrices = buildBasePriceSnapshot(product, distanceKm, highestPriceKm);
+  return {
+    distanceKm,
+    quantityPrices: buildQuantityPriceSnapshot(product, distanceKm, highestPriceKm),
+    ...(Object.keys(basePrices).length > 0 ? { basePrices } : {}),
+    highestPriceKm,
+    center: snapshotCenter(center),
   };
 }
 

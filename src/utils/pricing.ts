@@ -1,7 +1,7 @@
 import dayjs from "dayjs";
-import { DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
+import { Address, DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
 import { priceForDistance } from "./priceRule";
-import { isBeforeActivation } from "./schedule";
+import { businessToday, isBeforeActivation, istDayStartMs } from "./schedule";
 
 export const ADDRESS_DECLINED_MESSAGE =
   "Sorry, delivery is not available to this address. Please contact 9600900258.";
@@ -380,6 +380,61 @@ export function reconcileDeliverySchedule(
   });
 
   return deliveryStatus;
+}
+
+/** What a delivery needs from an address: copied into an order when the address is approved. */
+function deliveryFieldsOf(address: Address) {
+  return {
+    customName: address.customName,
+    contactName: address.contactName,
+    phoneNumber: address.phoneNumber,
+    houseNumber: address.houseNumber,
+    locality: address.locality,
+    landmark: address.landmark,
+    city: address.city,
+    state: address.state,
+    country: address.country,
+    postalCode: address.postalCode,
+    latitude: address.latitude,
+    longitude: address.longitude,
+    addressType: address.addressType,
+  };
+}
+
+/**
+ * An order that waited for its address to be approved starts now: in progress, activation
+ * on the later of the wished start and today (an IST day), its delivery rows reconciled
+ * with that day. The address copy takes the saved address's text and point (F1), the price
+ * the customer agreed to stays. Pure: the order that is passed in is not changed.
+ */
+export function activateApprovedOrder(
+  order: Order,
+  address: Address,
+  now: Date,
+): { order: Order; activationDate: number } {
+  const nowIso = now.toISOString();
+  const activationDate = Math.max(
+    order.requestedStartDate ?? 0,
+    istDayStartMs(businessToday(now)),
+  );
+  const deliveryStatus = order.isRecurring
+    ? reconcileDeliverySchedule(order, activationDate)
+    : order.deliveryStatus;
+  const next: Order = {
+    ...order,
+    address: {
+      ...order.address,
+      ...deliveryFieldsOf(address),
+      isApproved: "approved",
+      updatedAt: nowIso,
+    },
+    activationDate,
+    status: "in-progress",
+    updatedAt: nowIso,
+    ...(deliveryStatus ? { deliveryStatus } : {}),
+  };
+  delete next.requestedStartDate;
+  return { order: next, activationDate };
 }
 
 export function paymentConfirmationBody(

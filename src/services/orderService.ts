@@ -47,6 +47,7 @@ import {
 import { notificationService } from "./notificationService";
 import {
   PRICE_CHANGED_MESSAGE,
+  buildOrderPricingSnapshot,
   getDeliveryDistance,
   priceOrder,
   snapshotCenter,
@@ -316,24 +317,12 @@ export const orderService = {
 
     const initialQuantityKey = quantityKey;
 
-    const highestPriceKm = priced.center.highestPriceKm ?? null;
     const snapshotProduct = priced.products.get(sentItem.productId) as Product;
-    const basePrices = buildBasePriceSnapshot(
+    const pricingSnapshot = buildOrderPricingSnapshot(
       snapshotProduct,
       priced.distanceKm,
-      highestPriceKm,
+      priced.center,
     );
-    const pricingSnapshot: OrderPricingSnapshot = {
-      distanceKm: priced.distanceKm,
-      quantityPrices: buildQuantityPriceSnapshot(
-        snapshotProduct,
-        priced.distanceKm,
-        highestPriceKm,
-      ),
-      ...(Object.keys(basePrices).length > 0 ? { basePrices } : {}),
-      highestPriceKm,
-      center: snapshotCenter(priced.center),
-    };
 
     const payment: Payment = {
       ...payload.paymentDetails,

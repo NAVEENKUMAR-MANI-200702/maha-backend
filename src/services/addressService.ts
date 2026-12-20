@@ -11,46 +11,10 @@ import {
   orderTransact,
 } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
-import {
-  ADDRESS_DECLINED_MESSAGE,
-  reconcileDeliverySchedule,
-} from "../utils/pricing";
-import { CoverageArea, findCoverageArea } from "../utils/geoCoverage";
-import { businessToday, istDayStartMs } from "../utils/schedule";
+import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
+import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
-
-const OUTSIDE_COVERAGE_MESSAGE =
-  "Sorry! We currently deliver only within selected areas of Coimbatore. Please select a location inside the highlighted area.";
-
-// Coverage off (nothing configured) returns null and nothing changes.
-// Coverage on: the point must exist and fall inside an area; the matched area
-// then decides city, state and country.
-async function matchCoverageArea(point: {
-  latitude?: string;
-  longitude?: string;
-}): Promise<CoverageArea | null> {
-  const coverage = await configService.getParsedCoverage();
-  if (!coverage) return null;
-
-  const hasPoint =
-    Boolean(point.latitude?.trim()) && Boolean(point.longitude?.trim());
-  const latitude = hasPoint ? Number(point.latitude) : Number.NaN;
-  const longitude = hasPoint ? Number(point.longitude) : Number.NaN;
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-    throw new AppError(
-      "Select your delivery location on the map.",
-      400,
-      "ADDRESS_LOCATION_REQUIRED",
-    );
-  }
-
-  const area = findCoverageArea(coverage, latitude, longitude);
-  if (!area) {
-    throw new AppError(OUTSIDE_COVERAGE_MESSAGE, 422, "ADDRESS_OUTSIDE_COVERAGE");
-  }
-  return area;
-}
 
 const samePoint = (a: Address, b: Address) =>
   Number(a.latitude) === Number(b.latitude) &&
@@ -62,7 +26,7 @@ export const addressService = {
     addressInput: Omit<Address, "id" | "isApproved" | "createdAt" | "updatedAt">,
     setAsDefault = false,
   ) {
-    const area = await matchCoverageArea(addressInput);
+    const area = await configService.matchCoverageArea(addressInput);
     const existingAddresses = await userRepository.getAddresses(uid);
     const shouldBeDefault = setAsDefault || existingAddresses.length === 0;
     const now = new Date().toISOString();
@@ -107,7 +71,7 @@ export const addressService = {
     const pointChanged =
       !existing.latitude || !existing.longitude || !samePoint(existing, merged);
     // Saved points outside the area stay editable while the point is unchanged.
-    const area = pointChanged ? await matchCoverageArea(merged) : null;
+    const area = pointChanged ? await configService.matchCoverageArea(merged) : null;
 
     const allAddresses = await userRepository.getAddresses(uid);
     const updatedAddress: Address = {
@@ -199,8 +163,6 @@ export const addressService = {
         order.status === "pending",
     );
 
-    // The approval day is an IST day, whatever zone the server runs in.
-    const approvalDay = istDayStartMs(businessToday());
     const activationDates: number[] = [];
     const processedOrderIds: string[] = [];
     const updatedOrders: Order[] = [];
@@ -226,48 +188,33 @@ export const addressService = {
     ];
 
     for (const order of eligibleOrders) {
-      const requestedStartDate = order.requestedStartDate ?? null;
-      const activationDate = isAddressApproved
-        ? Math.max(requestedStartDate ?? 0, approvalDay)
-        : null;
-      const deliveryStatus =
-        isAddressApproved && order.isRecurring && activationDate !== null
-          ? reconcileDeliverySchedule(order, activationDate)
-          : order.deliveryStatus;
-
-      if (isAddressApproved && activationDate !== null) {
-        activationDates.push(activationDate);
-      }
       processedOrderIds.push(order.id);
 
-      const nextStatus = isAddressApproved
-        ? ("in-progress" as const)
-        : isAddressDeclined
-          ? ("cancelled" as const)
-          : ("pending" as const);
-
-      const nextOrder: Order = {
-        ...order,
-        address: {
-          ...order.address,
-          isApproved,
+      let nextOrder: Order;
+      if (isAddressApproved) {
+        // The approval day is an IST day, whatever zone the server runs in.
+        const started = activateApprovedOrder(order, updatedAddress, new Date(reviewedAt));
+        activationDates.push(started.activationDate);
+        nextOrder = started.order;
+      } else {
+        nextOrder = {
+          ...order,
+          address: {
+            ...order.address,
+            isApproved,
+            updatedAt: reviewedAt,
+          },
+          activationDate: null,
+          status: isAddressDeclined ? "cancelled" : "pending",
           updatedAt: reviewedAt,
-        },
-        activationDate,
-        status: nextStatus,
-        updatedAt: reviewedAt,
-        ...(deliveryStatus ? { deliveryStatus } : {}),
-        ...(isAddressDeclined
-          ? {
-              cancelledAt: reviewedAt,
-              cancelledBy: "admin",
-              cancellationReason: ADDRESS_DECLINED_MESSAGE,
-            }
-          : {}),
-      };
-
-      if (isAddressApproved && activationDate !== null) {
-        delete nextOrder.requestedStartDate;
+          ...(isAddressDeclined
+            ? {
+                cancelledAt: reviewedAt,
+                cancelledBy: "admin",
+                cancellationReason: ADDRESS_DECLINED_MESSAGE,
+              }
+            : {}),
+        };
       }
 
       updatedOrders.push(nextOrder);
