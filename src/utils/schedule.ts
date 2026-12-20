@@ -48,6 +48,14 @@ export function businessToday(now: Date = new Date()): string {
   return dayjs(now).tz(TZ).format("YYYY-MM-DD");
 }
 
+/**
+ * True when the business date ("YYYY-MM-DD") lies before the IST day on which the order
+ * was activated. Both sides are IST dates, so the server's zone does not matter.
+ */
+export function isBeforeActivation(date: string, activationDate: number): boolean {
+  return date < businessToday(new Date(activationDate));
+}
+
 /** The last IST calendar day of the month that contains `startDate`. */
 export function monthEnd(startDate: string): string {
   return fmt(ist(startDate).endOf("month"));

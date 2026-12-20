@@ -1,3 +1,4 @@
+import { TABLE_NAME } from "../config/dynamodb";
 import {
   DeliveryScheduleEntry,
   DeliverySlot,
@@ -10,6 +11,7 @@ import {
   BatchWriteRequest,
   queryAll,
   queryPage,
+  TransactItem,
 } from "./baseRepository";
 
 export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntry[] {
@@ -48,7 +50,62 @@ export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntr
   return entries;
 }
 
+const rowId = (entry: DeliveryScheduleEntry) => `${entry.date}|${entry.slot}`;
+
+/**
+ * The row writes that bring the agent's list in line with a changed order, to be
+ * saved in the same transaction as the order. A row is put only when something the
+ * list shows differs (status, quantity, approval, order status) and deleted when its
+ * date or slot is gone. `before` missing means every row is new.
+ */
+function buildScheduleRowWrites(
+  before: Order | null | undefined,
+  after: Order,
+): TransactItem[] {
+  if (!after.isRecurring) return [];
+  const previous = new Map(
+    (before?.isRecurring ? buildScheduleEntriesForOrder(before) : []).map((entry) => [
+      rowId(entry),
+      entry,
+    ]),
+  );
+  const next = buildScheduleEntriesForOrder(after);
+  const writes: TransactItem[] = [];
+
+  for (const entry of next) {
+    const old = previous.get(rowId(entry));
+    previous.delete(rowId(entry));
+    if (
+      old &&
+      old.slotStatus === entry.slotStatus &&
+      old.quantity === entry.quantity &&
+      old.addressIsApproved === entry.addressIsApproved &&
+      old.orderStatus === entry.orderStatus
+    ) {
+      continue;
+    }
+    writes.push({
+      Put: {
+        TableName: TABLE_NAME,
+        Item: {
+          ...entry,
+          ...scheduleKeys(entry.date, entry.slot, entry.orderId, entry.slotStatus),
+        },
+      },
+    });
+  }
+
+  for (const gone of previous.values()) {
+    const { PK, SK } = scheduleKeys(gone.date, gone.slot, gone.orderId, gone.slotStatus);
+    writes.push({ Delete: { TableName: TABLE_NAME, Key: { PK, SK } } });
+  }
+
+  return writes;
+}
+
 export const deliveryRepository = {
+  buildScheduleRowWrites,
+
   async listByDateAndSlot(date: string, slot: DeliverySlot): Promise<DeliveryScheduleEntry[]> {
     return queryAll<DeliveryScheduleEntry>({
       KeyConditionExpression: "PK = :pk",

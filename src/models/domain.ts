@@ -180,6 +180,8 @@ export interface Order {
   pricingSnapshot?: OrderPricingSnapshot;
   schedule?: OrderSchedule;
   scheduleVersion?: number;
+  /** Counts every save of the order. Missing means 0. Each save checks it, so two requests cannot overwrite each other. */
+  revision?: number;
 }
 
 export interface DeliveryScheduleEntry {

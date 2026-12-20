@@ -1,6 +1,7 @@
 import dayjs from "dayjs";
 import { DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
 import { priceForDistance } from "./priceRule";
+import { isBeforeActivation } from "./schedule";
 
 export const ADDRESS_DECLINED_MESSAGE =
   "Sorry, delivery is not available to this address. Please contact 9600900258.";
@@ -350,12 +351,11 @@ export function reconcileDeliverySchedule(
   order: Order,
   activationDate: number,
 ): NonNullable<Order["deliveryStatus"]> {
-  const activationDay = dayjs(activationDate).startOf("day");
   const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
 
   Object.entries(order.deliveryDates ?? {}).forEach(([dateKey, slots]) => {
     const existingStatus = order.deliveryStatus?.[dateKey] ?? {};
-    const dateIsActive = !dayjs(dateKey).startOf("day").isBefore(activationDay);
+    const dateIsActive = !isBeforeActivation(dateKey, activationDate);
     const statusEntry: NonNullable<Order["deliveryStatus"]>[string] = {};
 
     (Object.keys(slots) as Array<"morning" | "evening">).forEach((slot) => {

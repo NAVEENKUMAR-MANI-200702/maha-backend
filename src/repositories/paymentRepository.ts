@@ -1,7 +1,8 @@
 import { TABLE_NAME } from "../config/dynamodb";
 import { Order, Payment } from "../models/domain";
-import { orderKeys, paymentKeys } from "../models/dynamoKeys";
-import { getItem, putItem, queryAll, transactWrite } from "./baseRepository";
+import { paymentKeys } from "../models/dynamoKeys";
+import { getItem, putItem, queryAll } from "./baseRepository";
+import { orderPut, orderTransact } from "./orderRepository";
 
 export const paymentRepository = {
   async getById(paymentId: string): Promise<Payment | null> {
@@ -45,7 +46,9 @@ export const paymentRepository = {
     payment: Payment,
   ): Promise<void> {
     const createdAt = payment.createdAt ?? order.orderDate;
-    await transactWrite([
+    // The order is item 0, so a failed order check can be told from anything else.
+    await orderTransact([
+      orderPut(order),
       {
         Put: {
           TableName: TABLE_NAME,
@@ -53,15 +56,6 @@ export const paymentRepository = {
             ...payment,
             createdAt,
             ...paymentKeys(payment.id, payment.userId, createdAt),
-          },
-        },
-      },
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...order,
-            ...orderKeys(order.id, order.userId, order.status, order.orderDate),
           },
         },
       },

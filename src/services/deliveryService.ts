@@ -6,10 +6,15 @@ import {
   DeliveryStatusValue,
   Order,
 } from "../models/domain";
-import { isEligibleScheduleRecord, orderKeys, scheduleKeys } from "../models/dynamoKeys";
-import { transactWrite } from "../repositories/baseRepository";
+import { isEligibleScheduleRecord } from "../models/dynamoKeys";
+import { TransactItem } from "../repositories/baseRepository";
 import { deliveryRepository } from "../repositories/deliveryRepository";
-import { orderRepository } from "../repositories/orderRepository";
+import {
+  OrderBusyError,
+  OrderConflictError,
+  orderRepository,
+  withOrderRetry,
+} from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
   calculateDeliveredMetrics,
@@ -17,6 +22,7 @@ import {
   isDeliveryPlanComplete,
   parseQuantityToMl,
 } from "../utils/pricing";
+import { isBeforeActivation } from "../utils/schedule";
 import { notificationService } from "./notificationService";
 
 const MAX_BULK_DELIVERIES = 30;
@@ -131,6 +137,47 @@ async function notifyDeliveryCustomers(params: {
   );
 }
 
+/**
+ * One read-change-save per order. After a clash the order is read again and the change
+ * is worked out again from that fresh copy. An order that still clashes after the last
+ * try, or that no longer fits the change on the fresh read, is left out (the caller
+ * reports it as a conflict); the other orders are not held up. Notifications are the
+ * caller's job, after this returns, so a retry never sends one twice.
+ */
+async function updateEachOrder(
+  orders: Order[],
+  apply: (order: Order) => Promise<Order | null>,
+): Promise<Order[]> {
+  const updated: Order[] = [];
+  for (const first of orders) {
+    let alreadyRead: Order | null = first;
+    try {
+      const saved = await withOrderRetry(async () => {
+        const order = alreadyRead ?? (await orderRepository.getById(first.id));
+        alreadyRead = null;
+        return order ? apply(order) : null;
+      });
+      if (saved) updated.push(saved);
+    } catch (error) {
+      if (error instanceof OrderConflictError || error instanceof OrderBusyError) continue;
+      throw error;
+    }
+  }
+  return updated;
+}
+
+/** The payment amount follows a changed scheduled total (as before: no condition on the payment). */
+function paymentAmountItem(paymentId: string, amount: number): TransactItem {
+  return {
+    Update: {
+      TableName: TABLE_NAME,
+      Key: { PK: `PAYMENT#${paymentId}`, SK: "METADATA" },
+      UpdateExpression: "SET amount = :amount",
+      ExpressionAttributeValues: { ":amount": amount },
+    },
+  };
+}
+
 export const deliveryService = {
   async getDeliveryStats(date: string, slot: DeliverySlot) {
     const entries = await deliveryRepository.listByDateAndSlot(date, slot);
@@ -215,15 +262,12 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       if (getDeliveryOutcome(order, params.date, params.slot) !== "pending") {
-        continue;
+        return null;
       }
       const quantity = getScheduledQuantity(order, params.date, params.slot);
-      if (quantity <= 0) continue;
+      if (quantity <= 0) return null;
 
       const currentStatusMap = order.deliveryStatus ?? {};
       const currentDateStatuses = currentStatusMap[params.date] ?? {};
@@ -307,60 +351,16 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      const transactItems: any[] = [
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: params.outcome,
-              quantity: nextSlotStatus.quantity ?? quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(
-                params.date,
-                params.slot,
-                nextOrder.id,
-                params.outcome,
-              ),
-            },
-          },
-        },
-      ];
-
-      if (scheduledTotal !== null && order.paymentId) {
-        transactItems.push({
-          Update: {
-            TableName: TABLE_NAME,
-            Key: { PK: `PAYMENT#${order.paymentId}`, SK: "METADATA" },
-            UpdateExpression: "SET amount = :amount",
-            ExpressionAttributeValues: { ":amount": scheduledTotal },
-          },
-        });
-      }
-
-      await transactWrite(transactItems);
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      await orderRepository.saveOrder(nextOrder, {
+        previous: order,
+        extraItems:
+          scheduledTotal !== null && order.paymentId
+            ? [paymentAmountItem(order.paymentId, scheduledTotal)]
+            : [],
+      });
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,
@@ -391,12 +391,9 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
-      if (currentStatus?.status !== "skipped") continue;
+      if (currentStatus?.status !== "skipped") return null;
 
       const savedQuantity = Number(currentStatus.quantity ?? 0);
       const currentQuantity = Number(
@@ -408,11 +405,11 @@ export const deliveryService = {
           : currentQuantity > 0
             ? currentQuantity
             : parseQuantityToMl(order.orderItems?.[0]?.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      if (!Number.isFinite(quantity) || quantity <= 0) return null;
 
       const restoredStatus =
         order.activationDate &&
-        dayjs(params.date).isBefore(dayjs(order.activationDate), "day")
+        isBeforeActivation(params.date, order.activationDate)
           ? ("not_activated" as const)
           : ("pending" as const);
 
@@ -483,60 +480,16 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      const transactItems: any[] = [
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: restoredStatus,
-              quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(
-                params.date,
-                params.slot,
-                nextOrder.id,
-                restoredStatus,
-              ),
-            },
-          },
-        },
-      ];
-
-      if (scheduledTotal !== null && order.paymentId) {
-        transactItems.push({
-          Update: {
-            TableName: TABLE_NAME,
-            Key: { PK: `PAYMENT#${order.paymentId}`, SK: "METADATA" },
-            UpdateExpression: "SET amount = :amount",
-            ExpressionAttributeValues: { ":amount": scheduledTotal },
-          },
-        });
-      }
-
-      await transactWrite(transactItems);
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      await orderRepository.saveOrder(nextOrder, {
+        previous: order,
+        extraItems:
+          scheduledTotal !== null && order.paymentId
+            ? [paymentAmountItem(order.paymentId, scheduledTotal)]
+            : [],
+      });
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,
@@ -566,12 +519,9 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       if (getDeliveryOutcome(order, params.date, params.slot) !== "delivered") {
-        continue;
+        return null;
       }
 
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
@@ -585,7 +535,7 @@ export const deliveryService = {
           : scheduledQuantity > 0
             ? scheduledQuantity
             : parseQuantityToMl(order.orderItems?.[0]?.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      if (!Number.isFinite(quantity) || quantity <= 0) return null;
 
       const nextDeliveryDates = {
         ...(order.deliveryDates ?? {}),
@@ -633,43 +583,10 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      await transactWrite([
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: "pending",
-              quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(params.date, params.slot, nextOrder.id, "pending"),
-            },
-          },
-        },
-      ]);
-
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      await orderRepository.saveOrder(nextOrder, { previous: order });
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,

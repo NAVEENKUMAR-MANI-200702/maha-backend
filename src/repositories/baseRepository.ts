@@ -16,6 +16,10 @@ import { stripDynamoKeys } from "../models/dynamoKeys";
 
 export type DynamoKey = { PK: string; SK: string };
 
+export type TransactItem = NonNullable<
+  TransactWriteCommandInput["TransactItems"]
+>[number];
+
 export type BatchWriteRequest =
   | { PutRequest: { Item: Record<string, unknown> } }
   | { DeleteRequest: { Key: DynamoKey } };
@@ -51,11 +55,15 @@ export function decodeCursor(
   }
 }
 
-export async function getItem<T>(key: DynamoKey): Promise<T | null> {
+export async function getItem<T>(
+  key: DynamoKey,
+  options: { consistent?: boolean } = {},
+): Promise<T | null> {
   const result = await docClient.send(
     new GetCommand({
       TableName: TABLE_NAME,
       Key: key,
+      ...(options.consistent ? { ConsistentRead: true } : {}),
     }),
   );
   return result.Item ? stripDynamoKeys<T>(result.Item) : null;

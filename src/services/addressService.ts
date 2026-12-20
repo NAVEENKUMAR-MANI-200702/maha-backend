@@ -3,16 +3,21 @@ import dayjs from "dayjs";
 import { TABLE_NAME } from "../config/dynamodb";
 import { AppError } from "../middleware/errorHandler";
 import { Address, AddressApprovalStatus, Order } from "../models/domain";
-import { addressKeys, orderKeys } from "../models/dynamoKeys";
-import { transactWrite } from "../repositories/baseRepository";
+import { addressKeys } from "../models/dynamoKeys";
+import { TransactItem } from "../repositories/baseRepository";
 import { deliveryRepository } from "../repositories/deliveryRepository";
-import { orderRepository } from "../repositories/orderRepository";
+import {
+  orderPut,
+  orderRepository,
+  orderTransact,
+} from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
   ADDRESS_DECLINED_MESSAGE,
   reconcileDeliverySchedule,
 } from "../utils/pricing";
 import { CoverageArea, findCoverageArea } from "../utils/geoCoverage";
+import { businessToday, istDayStartMs } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
 
@@ -195,7 +200,8 @@ export const addressService = {
         order.status === "pending",
     );
 
-    const approvalDate = dayjs().startOf("day");
+    // The approval day is an IST day, whatever zone the server runs in.
+    const approvalDay = istDayStartMs(businessToday());
     const activationDates: number[] = [];
     const processedOrderIds: string[] = [];
     const updatedOrders: Order[] = [];
@@ -206,7 +212,7 @@ export const addressService = {
       updatedAt: reviewedAt,
     };
 
-    const transactItems: any[] = [
+    const transactItems: TransactItem[] = [
       {
         Put: {
           TableName: TABLE_NAME,
@@ -223,7 +229,7 @@ export const addressService = {
     for (const order of eligibleOrders) {
       const requestedStartDate = order.requestedStartDate ?? null;
       const activationDate = isAddressApproved
-        ? Math.max(requestedStartDate ?? 0, approvalDate.valueOf())
+        ? Math.max(requestedStartDate ?? 0, approvalDay)
         : null;
       const deliveryStatus =
         isAddressApproved && order.isRecurring && activationDate !== null
@@ -266,21 +272,21 @@ export const addressService = {
       }
 
       updatedOrders.push(nextOrder);
-      transactItems.push({
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...nextOrder,
-            ...orderKeys(nextOrder.id, nextOrder.userId, nextOrder.status, nextOrder.orderDate),
-          },
-          ConditionExpression: "attribute_exists(PK) AND #status = :pending",
-          ExpressionAttributeNames: { "#status": "status" },
-          ExpressionAttributeValues: { ":pending": "pending" },
-        },
-      });
+      // Each order must still be pending and unchanged since it was read (nextOrder was built with ...order).
+      transactItems.push(
+        orderPut(nextOrder, {
+          expression: "#status = :pending",
+          names: { "#status": "status" },
+          values: { ":pending": "pending" },
+        }),
+      );
     }
 
-    await transactWrite(transactItems);
+    // Item 0 is the address; the orders follow. A changed order refuses the whole approval (409).
+    await orderTransact(
+      transactItems,
+      transactItems.slice(1).map((_, index) => index + 1),
+    );
 
     // Sync schedule adjacency records for affected recurring orders
     await Promise.all(
@@ -301,7 +307,7 @@ export const addressService = {
         : "Address approval updated";
     const notificationBody = isAddressApproved
       ? firstActivationDate
-        ? `Your address is approved. Your orders will start from ${dayjs(firstActivationDate).format("DD MMM YYYY")}.`
+        ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
         : "Your address has been approved."
       : isAddressDeclined
         ? ADDRESS_DECLINED_MESSAGE

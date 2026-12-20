@@ -1,18 +1,165 @@
+import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import { TABLE_NAME } from "../config/dynamodb";
+import { AppError } from "../middleware/errorHandler";
 import { Order, OrderStatus, Payment } from "../models/domain";
 import { orderKeys, paymentKeys } from "../models/dynamoKeys";
 import {
   batchGetAll,
   getItem,
-  putItem,
   queryAll,
   queryPage,
+  TransactItem,
   transactWrite,
 } from "./baseRepository";
+import { deliveryRepository } from "./deliveryRepository";
+
+/** Another request saved the order after this one read it. Read it again and retry. */
+export class OrderConflictError extends AppError {
+  constructor() {
+    super(
+      "This order was just changed. Please check it and try again.",
+      409,
+      "ORDER_CHANGED",
+    );
+    this.name = "OrderConflictError";
+  }
+}
+
+/** The table is throttling. Retried like a clash; after the last try the caller sees 503. */
+export class OrderBusyError extends AppError {
+  constructor() {
+    super("The server is busy. Please try again.", 503, "BUSY");
+    this.name = "OrderBusyError";
+  }
+}
+
+/** What an extra condition on the order item may carry (approval: the order must still be pending). */
+export interface OrderCondition {
+  expression: string;
+  names?: Record<string, string>;
+  values?: Record<string, unknown>;
+}
+
+/**
+ * The order's item of a save. It raises `revision` by one and only succeeds if the
+ * stored revision is still the one this order was read with (`order.revision`, missing
+ * means 0). Callers build the new order with `...order` so the old revision comes along,
+ * and always put this item first in the transaction.
+ */
+export function orderPut(order: Order, extra?: OrderCondition): TransactItem {
+  const expected = order.revision ?? 0;
+  const revisionCheck =
+    expected > 0 ? "revision = :expectedRevision" : "attribute_not_exists(revision)";
+  return {
+    Put: {
+      TableName: TABLE_NAME,
+      Item: {
+        ...order,
+        revision: expected + 1,
+        ...orderKeys(order.id, order.userId, order.status, order.orderDate),
+      },
+      ConditionExpression: `attribute_exists(PK) AND ${revisionCheck}${
+        extra ? ` AND (${extra.expression})` : ""
+      }`,
+      ...(extra?.names ? { ExpressionAttributeNames: extra.names } : {}),
+      ...(expected > 0 || extra?.values
+        ? {
+            ExpressionAttributeValues: {
+              ...(expected > 0 ? { ":expectedRevision": expected } : {}),
+              ...(extra?.values ?? {}),
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+function cancellationCodes(error: unknown): string[] | null {
+  if (
+    !(error instanceof TransactionCanceledException) &&
+    (error as { name?: string } | null)?.name !== "TransactionCanceledException"
+  ) {
+    return null;
+  }
+  const reasons = (error as TransactionCanceledException).CancellationReasons ?? [];
+  return reasons.map((reason) => reason.Code ?? "None");
+}
+
+/**
+ * Saves a transaction that holds order items (at `orderIndexes`). A failed order
+ * condition or a transaction conflict is an OrderConflictError, throttling is an
+ * OrderBusyError. Any other failure (for example a missing payment) stays what it is.
+ */
+export async function orderTransact(
+  items: TransactItem[],
+  orderIndexes: number[] = [0],
+): Promise<void> {
+  try {
+    await transactWrite(items);
+  } catch (error) {
+    const codes = cancellationCodes(error);
+    if (codes) {
+      if (
+        orderIndexes.some((index) => codes[index] === "ConditionalCheckFailed") ||
+        codes.includes("TransactionConflict")
+      ) {
+        throw new OrderConflictError();
+      }
+      if (
+        codes.includes("ProvisionedThroughputExceeded") ||
+        codes.includes("ThrottlingError")
+      ) {
+        throw new OrderBusyError();
+      }
+    }
+    throw error;
+  }
+}
+
+const RETRY_DELAYS_MS = [40, 120];
+
+/**
+ * Runs a read-change-save of one order. After a clash it runs again, so `run` must read
+ * the order itself (never reuse an old one). Three tries, then the last error is thrown.
+ * Messages to people belong after this call, not inside `run`.
+ */
+export async function withOrderRetry<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      const retryable =
+        error instanceof OrderConflictError || error instanceof OrderBusyError;
+      if (!retryable || attempt >= RETRY_DELAYS_MS.length) throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, RETRY_DELAYS_MS[attempt] + Math.random() * 25),
+      );
+    }
+  }
+}
+
+export interface SaveOptions {
+  /** The order as it was read. Its changed rows are saved, and removed rows deleted, in the same transaction. */
+  previous?: Order;
+  extraItems?: TransactItem[];
+}
+
+function saveItems(order: Order, options: SaveOptions): TransactItem[] {
+  return [
+    orderPut(order),
+    ...(options.previous
+      ? deliveryRepository.buildScheduleRowWrites(options.previous, order)
+      : []),
+    ...(options.extraItems ?? []),
+  ];
+}
 
 export const orderRepository = {
   async getById(orderId: string): Promise<Order | null> {
-    return getItem<Order>({ PK: `ORDER#${orderId}`, SK: "METADATA" });
+    return getItem<Order>(
+      { PK: `ORDER#${orderId}`, SK: "METADATA" },
+      { consistent: true },
+    );
   },
 
   async getByIds(orderIds: string[]): Promise<Order[]> {
@@ -81,6 +228,7 @@ export const orderRepository = {
             ...order,
             ...orderKeys(order.id, order.userId, order.status, order.orderDate),
           },
+          ConditionExpression: "attribute_not_exists(PK)",
         },
       },
       {
@@ -95,11 +243,8 @@ export const orderRepository = {
     ]);
   },
 
-  async saveOrder(order: Order): Promise<Order> {
-    await putItem({
-      ...order,
-      ...orderKeys(order.id, order.userId, order.status, order.orderDate),
-    });
+  async saveOrder(order: Order, options: SaveOptions = {}): Promise<Order> {
+    await orderTransact(saveItems(order, options));
     return order;
   },
 
@@ -108,17 +253,12 @@ export const orderRepository = {
     paymentId: string,
     amount: number,
     cancelledAt?: string,
+    options: SaveOptions = {},
   ): Promise<void> {
-    await transactWrite([
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...order,
-            ...orderKeys(order.id, order.userId, order.status, order.orderDate),
-          },
-        },
-      },
+    const [orderItem, ...rest] = saveItems(order, options);
+    // The order stays item 0, so a failed order check can be told from a missing payment.
+    await orderTransact([
+      orderItem,
       {
         Update: {
           TableName: TABLE_NAME,
@@ -132,6 +272,7 @@ export const orderRepository = {
           ConditionExpression: "attribute_exists(PK)",
         },
       },
+      ...rest,
     ]);
   },
 };
