@@ -150,6 +150,7 @@ export const userController = {
         addressId: String(req.params.addressId),
         isApproved: req.body.isApproved,
         orderIds: req.body.orderIds ?? [],
+        reviewedBy: { uid: req.auth!.uid, name: req.auth!.user?.name },
       });
       res.json({ data: result });
     } catch (error) {

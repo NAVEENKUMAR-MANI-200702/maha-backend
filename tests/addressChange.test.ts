@@ -733,6 +733,20 @@ describe("address change on a running subscription", () => {
       expect(titles).toContain("New address not approved");
     });
 
+    it("the history shows the admin who decided; the customer sees neither name nor id", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      vi.setSystemTime(JAN_12_09_00);
+      await approve("addr-b-new");
+      vi.spyOn(orderRepository, "listChanges").mockImplementation(async () => records() as never);
+      const asAdmin = await subscriptionChangeService.listChanges({ orderId: ORDER_ID, requesterUid: "admin-1", requesterRole: "admin" });
+      expect(asAdmin.find((r) => r.type === "address")).toMatchObject({ byUid: "admin-1", byName: "Admin Anu", byRole: "admin" });
+      const asCustomer = await subscriptionChangeService.listChanges({ orderId: ORDER_ID, ...customer });
+      const decided = asCustomer.find((r) => r.type === "address")!;
+      expect(decided).not.toHaveProperty("byUid");
+      expect(decided).not.toHaveProperty("byName");
+    });
+
     it("a second request while one waits replaces it", async () => {
       seed(january());
       await run(toAddress("addr-b-new"));

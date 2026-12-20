@@ -440,6 +440,21 @@ describe("Express API routes", () => {
     expect(review).toHaveBeenCalledTimes(1);
   });
 
+  it("address approval: the service gets the signed-in admin as reviewedBy, not one from the body", async () => {
+    const review = vi
+      .spyOn(addressService, "reviewAddressApproval")
+      .mockResolvedValue({ address: {}, processedOrderIds: [], activationDates: [] } as never);
+    signInAs("admin");
+    const res = await invokeApp(app, {
+      method: "POST",
+      url: "/api/users/u-1/addresses/addr-1/approval",
+      headers: authHeader,
+      body: { isApproved: "approved", orderIds: [], reviewedBy: { uid: "someone-else", name: "Fake" } },
+    });
+    expect(res.status).toBe(200);
+    expect(review.mock.calls[0][0]).toMatchObject({ reviewedBy: { uid: "u-1", name: "U" } });
+  });
+
   const oneTimeBody = {
     userId: "u-1",
     orderItems: [
