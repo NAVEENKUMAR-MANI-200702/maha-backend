@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { authRepository } from "../src/repositories/authRepository";
@@ -361,9 +361,12 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
   const app = createApp();
   let capturedOtps: { phoneNumber: string; otp: string; purpose: string }[];
   let store: ReturnType<typeof createInMemoryDynamoStore>;
+  let prevSmsProvider: string | undefined;
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    prevSmsProvider = process.env.SMS_PROVIDER;
+    process.env.SMS_PROVIDER = "test-fixed";
     capturedOtps = [];
     store = createInMemoryDynamoStore();
     store.wireMocks();
@@ -381,6 +384,14 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
     vi.spyOn(firebaseAdmin, "createFirebaseCustomToken").mockImplementation(
       async (uid) => `custom-token-${uid}`,
     );
+  });
+
+  afterEach(() => {
+    if (prevSmsProvider === undefined) {
+      delete process.env.SMS_PROVIDER;
+    } else {
+      process.env.SMS_PROVIDER = prevSmsProvider;
+    }
   });
 
   it("normalizes and masks E.164 phone numbers accurately", () => {

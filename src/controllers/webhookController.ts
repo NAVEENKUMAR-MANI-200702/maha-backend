@@ -127,9 +127,12 @@ export const webhookController = {
             }
 
             const status = rawStatus as OtpDeliveryStatus;
-            const rawCode = Array.isArray(item.errors) ? item.errors[0]?.code : undefined;
+            const firstErr = Array.isArray(item.errors) ? item.errors[0] : undefined;
+            const rawCode = firstErr?.code;
             const errorCode =
               rawCode !== undefined && rawCode !== null ? String(rawCode) : null;
+            const errorTitle =
+              typeof firstErr?.title === "string" ? firstErr.title : null;
             const tsSeconds = Number(item.timestamp);
             const updatedAt =
               Number.isFinite(tsSeconds) && tsSeconds > 0
@@ -141,6 +144,12 @@ export const webhookController = {
               status,
               errorCode,
               updatedAt,
+            });
+            console.info("[WhatsAppWebhook] Status event", {
+              status,
+              errorCode,
+              errorTitle,
+              matched: result.updated,
             });
             if (result.updated) {
               processed += 1;
