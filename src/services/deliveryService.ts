@@ -23,6 +23,7 @@ import {
   parseQuantityToMl,
 } from "../utils/pricing";
 import { isBeforeActivation } from "../utils/schedule";
+import { addressForSlot } from "../utils/subscriptionChange";
 import { notificationService } from "./notificationService";
 
 const MAX_BULK_DELIVERIES = 30;
@@ -237,7 +238,11 @@ export const deliveryService = {
       });
 
     return {
-      items: ordered,
+      // R12: each slot goes to the address that was current when it closed.
+      items: ordered.map((order) => ({
+        ...order,
+        address: addressForSlot(order, params.date, params.slot),
+      })),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
     };

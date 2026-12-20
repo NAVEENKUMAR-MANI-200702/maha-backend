@@ -205,6 +205,8 @@ const planChangeSchema = z
   .refine((change) => change.frequency !== undefined || change.routineType !== undefined);
 const dayChangeSchema = z.union([
   planChangeSchema,
+  z.object({ type: z.literal("address"), addressId: z.string().min(1).max(128) }),
+  z.object({ type: z.literal("cancelAddress") }),
   z.object({
     type: z.union([z.literal("skip"), z.literal("restore"), z.literal("add")]),
     date: dateText,

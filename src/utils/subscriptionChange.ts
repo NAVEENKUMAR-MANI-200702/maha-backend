@@ -1,15 +1,20 @@
 import { AppError } from "../middleware/errorHandler";
 import {
+  Address,
   ChangeRecord,
   DeliverySlot,
   DeliveryStatusValue,
   Order,
+  OrderPricingSnapshot,
   OrderSchedule,
+  PendingAddressChange,
+  PreviousAddress,
   RoutineType,
   ScheduleFrequency,
   UserRole,
 } from "../models/domain";
 import {
+  activateApprovedOrder,
   buildDefaultSlotStatus,
   calculateScheduledItemsTotal,
   parseQuantityToMl,
@@ -49,8 +54,19 @@ export interface PlanChange {
   routineType?: RoutineType;
 }
 
+/** The delivery address of the order changes to one of the customer's saved addresses (R11-R14). */
+export interface AddressChange {
+  type: "address";
+  addressId: string;
+}
+
+/** Removes a waiting address request. */
+export interface CancelAddressChange {
+  type: "cancelAddress";
+}
+
 /** Every change the changes endpoint accepts. */
-export type DayChange = SingleDayChange | PlanChange;
+export type DayChange = SingleDayChange | PlanChange | AddressChange | CancelAddressChange;
 
 export interface ChangeSummary {
   removed: SlotRef[];
@@ -59,6 +75,16 @@ export interface ChangeSummary {
   deliveriesAfter: number;
   totalBefore: number;
   totalAfter: number;
+  /** Address change: the price of one delivery before and after, for the order's own size. */
+  priceBefore?: number;
+  priceAfter?: number;
+  /** Address change: how many open deliveries get another price. */
+  priceChangedDeliveries?: number;
+  /** Address change: the first delivery that is affected. */
+  firstDate?: string;
+  firstSlot?: DeliverySlot;
+  /** Address change: the address waits for an admin; nothing is applied yet. */
+  needsApproval?: boolean;
 }
 
 export interface ApplyOptions {
@@ -743,6 +769,473 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
   };
 }
 
+// ---- Address changes (R11-R14, D21-D23) ---------------------------------------------------
+
+const normalized = (value: string | null | undefined) => String(value ?? "").trim();
+
+const hasPoint = (address: Address) =>
+  normalized(address.latitude) !== "" &&
+  normalized(address.longitude) !== "" &&
+  Number.isFinite(Number(address.latitude)) &&
+  Number.isFinite(Number(address.longitude));
+
+/** Both addresses have a map point and it is the same one. */
+export function sameMapPoint(a: Address, b: Address): boolean {
+  return (
+    hasPoint(a) &&
+    hasPoint(b) &&
+    Number(a.latitude) === Number(b.latitude) &&
+    Number(a.longitude) === Number(b.longitude)
+  );
+}
+
+/** SAME_ADDRESS: map point, house number, locality, landmark, contact, phone and postal code are all equal. */
+export function isSameAddress(a: Address, b: Address): boolean {
+  return (
+    sameMapPoint(a, b) &&
+    (["houseNumber", "locality", "landmark", "contactName", "phoneNumber", "postalCode"] as const).every(
+      (field) => normalized(a[field]) === normalized(b[field]),
+    )
+  );
+}
+
+/** A short text of an address for the history ("12, Behind test school"). */
+export function addressText(address: Address): string {
+  return [address.houseNumber, address.locality].map(normalized).filter(Boolean).join(", ");
+}
+
+/**
+ * R12: the address a delivery goes to. The first entry of `previousAddresses` (oldest first)
+ * that was replaced at or after the slot's cut-off; else the order's address. So a slot that
+ * had closed when the address was replaced still goes to the old address.
+ */
+export function addressForSlot(order: Order, date: string, slot: DeliverySlot): Address {
+  const cutoff = slotCutoffMs(date, slot);
+  for (const entry of order.previousAddresses ?? []) {
+    if (cutoff <= Date.parse(entry.replacedAt)) return entry.address;
+  }
+  return order.address;
+}
+
+function slotDates(order: Order): string[] {
+  return [
+    ...new Set([
+      ...Object.keys(order.deliveryDates ?? {}),
+      ...Object.keys(order.deliveryStatus ?? {}),
+    ]),
+  ].sort();
+}
+
+/** The price of a slot as the order's totals read it now: its own price, else the snapshot, else the item price. */
+function slotUnitPrice(order: Order, date: string, slot: DeliverySlot): number | null {
+  const status = order.deliveryStatus?.[date]?.[slot];
+  const saved = Number(status?.unitPrice);
+  if (status?.unitPrice !== undefined && Number.isFinite(saved) && saved >= 0) return saved;
+  const planned = Number(order.deliveryDates?.[date]?.[slot] ?? 0);
+  const quantity = planned > 0 ? planned : Number(status?.quantity ?? 0);
+  if (!(quantity > 0)) return null;
+  const item = order.orderItems?.[0];
+  const key = status?.quantityKey ?? ownQuantityKey(order);
+  const snapshot = order.pricingSnapshot?.quantityPrices?.[key];
+  if (snapshot !== undefined && snapshot !== null && Number.isFinite(Number(snapshot))) {
+    return Number(snapshot);
+  }
+  const packageQuantity = parseQuantityToMl(item?.quantity);
+  return packageQuantity > 0 ? (quantity / packageQuantity) * Number(item?.price) : 0;
+}
+
+/** The slot's status entry; old orders may have none, then one is made from what the order says. */
+function ensureStatus(order: Order, date: string, slot: DeliverySlot): DeliveryStatusValue {
+  order.deliveryStatus ??= {};
+  order.deliveryStatus[date] ??= {};
+  let status = order.deliveryStatus[date][slot];
+  if (!status) {
+    status = {
+      status: order.deliveredDates?.[date]?.[slot]
+        ? "delivered"
+        : order.cancelledDates?.[date]?.[slot]
+          ? "skipped"
+          : "pending",
+      quantity: Number(order.deliveryDates?.[date]?.[slot] ?? 0),
+      deliveredBy: "N/A",
+      deliveredAt: null,
+      note: "N/A",
+    };
+    order.deliveryStatus[date][slot] = status;
+  }
+  return status;
+}
+
+/** R11 step 1: writes the current price into every delivery that has none, so a new snapshot never changes it. */
+function fillMissingPrices(order: Order, next: Order) {
+  for (const date of slotDates(next)) {
+    for (const slot of SLOTS) {
+      const status = next.deliveryStatus?.[date]?.[slot];
+      const planned = Number(next.deliveryDates?.[date]?.[slot] ?? 0);
+      if (!(planned > 0) && !(Number(status?.quantity ?? 0) > 0)) continue;
+      const saved = Number(status?.unitPrice);
+      if (status?.unitPrice !== undefined && Number.isFinite(saved) && saved >= 0) continue;
+      const price = slotUnitPrice(order, date, slot);
+      if (price === null) continue;
+      ensureStatus(next, date, slot).unitPrice = price;
+    }
+  }
+}
+
+/**
+ * The deliveries an address change can reprice: open or skipped by the customer (a skipped
+ * one may be restored later). On a running order only slots whose cut-off has not passed;
+ * on an order that still waits for approval no delivery was possible yet, so all of them.
+ */
+function repriceableSlots(order: Order, now: Date, all: boolean): SlotRef[] {
+  const found: SlotRef[] = [];
+  for (const date of slotDates(order)) {
+    for (const slot of SLOTS) {
+      const state = slotState(order, date, slot);
+      if (state !== "open" && state !== "skipped") continue;
+      if (!all && isSlotFixed(order, date, slot, now)) continue;
+      found.push({ date, slot });
+    }
+  }
+  return found;
+}
+
+const sizeOfSlot = (order: Order, date: string, slot: DeliverySlot) =>
+  order.deliveryStatus?.[date]?.[slot]?.quantityKey ?? ownQuantityKey(order);
+
+/** The sizes the server must price for an address change: the order's own and those of the deliveries that change. */
+export function sizesForAddressChange(order: Order, now: Date): string[] {
+  const sizes = new Set(
+    repriceableSlots(order, now, order.status === "pending").map((ref) =>
+      sizeOfSlot(order, ref.date, ref.slot),
+    ),
+  );
+  sizes.add(ownQuantityKey(order));
+  return [...sizes].filter(Boolean).sort();
+}
+
+/** What the server worked out for a new address; `pricing` is null when the map point is the same (prices stay). */
+export interface AddressQuote {
+  address: Address;
+  pricing: { price: number; basePrice?: number; snapshot: OrderPricingSnapshot } | null;
+}
+
+export interface AddressRecordFields {
+  type: ChangeRecord["type"];
+  fromDate?: string;
+  addressBefore?: string;
+  addressAfter?: string;
+  priceBefore?: number;
+  priceAfter?: number;
+  note?: string;
+}
+
+export interface AddressResult {
+  order: Order;
+  summary: ChangeSummary;
+  changed: boolean;
+  record: AddressRecordFields;
+}
+
+function withItemPrice(order: Order, pricing: NonNullable<AddressQuote["pricing"]>): Order["orderItems"] {
+  return order.orderItems.map((item, index) => {
+    if (index !== 0) return item;
+    const { basePrice: _basePrice, ...rest } = item;
+    return {
+      ...rest,
+      price: pricing.price,
+      ...(pricing.basePrice !== undefined ? { basePrice: pricing.basePrice } : {}),
+    };
+  });
+}
+
+function addressSummary(
+  order: Order,
+  result: Order,
+  quote: AddressQuote,
+  changedCount: number,
+  first: SlotRef | undefined,
+): ChangeSummary {
+  const deliveries = countDeliveries(order);
+  const priceBefore = Number(order.orderItems[0]?.price);
+  return {
+    removed: [],
+    added: [],
+    deliveriesBefore: deliveries,
+    deliveriesAfter: countDeliveries(result),
+    totalBefore: scheduledTotalOf(order) ?? order.totalPrice,
+    totalAfter: result.totalPrice,
+    priceBefore,
+    priceAfter: quote.pricing?.price ?? priceBefore,
+    priceChangedDeliveries: changedCount,
+    ...(first ? { firstDate: first.date, firstSlot: first.slot } : {}),
+  };
+}
+
+const noDeliveryLeft = () =>
+  refuse("NOTHING_TO_CHANGE", 409, "There are no deliveries left to change.");
+
+/** R11 on a running order: the new address and price apply from the deliveries that are still open. */
+function applyApprovedAddress(order: Order, quote: AddressQuote, now: Date): AddressResult {
+  const slots = repriceableSlots(order, now, false);
+  if (slots.length === 0) throw noDeliveryLeft();
+
+  const next: Order = structuredClone(order);
+  const item = order.orderItems[0];
+  const earlier: PreviousAddress = {
+    address: structuredClone(order.address),
+    replacedAt: now.toISOString(),
+    price: Number(item.price),
+    ...(item.basePrice !== undefined ? { basePrice: item.basePrice } : {}),
+    ...(order.pricingSnapshot ? { pricingSnapshot: structuredClone(order.pricingSnapshot) } : {}),
+  };
+
+  const missing = new Set<string>();
+  let changedCount = 0;
+  if (quote.pricing) {
+    fillMissingPrices(order, next);
+    for (const ref of slots) {
+      const status = ensureStatus(next, ref.date, ref.slot);
+      const size = status.quantityKey ?? ownQuantityKey(order);
+      const price = quote.pricing.snapshot.quantityPrices?.[size];
+      if (price === undefined || price === null || !Number.isFinite(Number(price))) {
+        // A size the request has no price for keeps the price it has.
+        missing.add(size);
+        continue;
+      }
+      if (
+        slotState(order, ref.date, ref.slot) === "open" &&
+        slotUnitPrice(order, ref.date, ref.slot) !== Number(price)
+      ) {
+        changedCount++;
+      }
+      status.unitPrice = Number(price);
+    }
+    next.pricingSnapshot = structuredClone(quote.pricing.snapshot);
+    next.orderItems = withItemPrice(next, quote.pricing);
+  }
+  next.previousAddresses = [...(next.previousAddresses ?? []), earlier];
+  next.address = { ...quote.address };
+  delete next.pendingAddressChange;
+
+  const first = slots.find((ref) => slotState(order, ref.date, ref.slot) === "open") ?? slots[0];
+  const result: Order = {
+    ...withScheduledTotal(next),
+    scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+    updatedAt: now.toISOString(),
+  };
+  const summary = addressSummary(order, result, quote, changedCount, first);
+  return {
+    order: result,
+    summary,
+    changed: true,
+    record: {
+      type: "address",
+      fromDate: first?.date,
+      addressBefore: addressText(order.address),
+      addressAfter: addressText(quote.address),
+      priceBefore: summary.priceBefore,
+      priceAfter: summary.priceAfter,
+      ...(missing.size > 0
+        ? { note: `No new price for ${[...missing].sort().join(", ")}: the price stays.` }
+        : {}),
+    },
+  };
+}
+
+/** R13: an order that still waits for approval. Nothing was delivered, so the address is simply replaced. */
+function applyToWaitingOrder(order: Order, quote: AddressQuote, now: Date): AddressResult {
+  const next: Order = structuredClone(order);
+  let changedCount = 0;
+  const slots = repriceableSlots(order, now, true);
+  if (quote.pricing) {
+    for (const ref of slots) {
+      const status = ensureStatus(next, ref.date, ref.slot);
+      const price = quote.pricing.snapshot.quantityPrices?.[status.quantityKey ?? ownQuantityKey(order)];
+      if (price === undefined || price === null || !Number.isFinite(Number(price))) continue;
+      if (
+        slotState(order, ref.date, ref.slot) === "open" &&
+        slotUnitPrice(order, ref.date, ref.slot) !== Number(price)
+      ) {
+        changedCount++;
+      }
+      status.unitPrice = Number(price);
+    }
+    next.pricingSnapshot = structuredClone(quote.pricing.snapshot);
+    next.orderItems = withItemPrice(next, quote.pricing);
+  }
+  delete next.pendingAddressChange;
+  let replaced: Order = { ...next, address: { ...quote.address } };
+  if (quote.address.isApproved === "approved") {
+    // The new address is approved already: the order starts as after a normal approval.
+    replaced = activateApprovedOrder(replaced, quote.address, now).order;
+  }
+  const result: Order = {
+    ...withScheduledTotal(replaced),
+    scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+    updatedAt: now.toISOString(),
+  };
+  const first = slots.find((ref) => slotState(order, ref.date, ref.slot) === "open") ?? slots[0];
+  const summary = addressSummary(order, result, quote, changedCount, first);
+  return {
+    order: result,
+    summary,
+    changed: true,
+    record: {
+      type: "address",
+      fromDate: first?.date,
+      addressBefore: addressText(order.address),
+      addressAfter: addressText(quote.address),
+      priceBefore: summary.priceBefore,
+      priceAfter: summary.priceAfter,
+    },
+  };
+}
+
+/** R14 (D22): a running order and an address that is not approved yet: only the request is saved. */
+function requestAddress(
+  order: Order,
+  quote: AddressQuote,
+  now: Date,
+  actor: { uid: string; role: UserRole },
+): AddressResult {
+  // Works out the numbers as if it were approved now (and refuses when nothing is left to change).
+  const asApproved = applyApprovedAddress(order, quote, now);
+  const next: Order = structuredClone(order);
+  const item = order.orderItems[0];
+  const basePrice = quote.pricing ? quote.pricing.basePrice : item.basePrice;
+  next.pendingAddressChange = {
+    address: { ...quote.address },
+    price: quote.pricing?.price ?? Number(item.price),
+    ...(basePrice !== undefined ? { basePrice } : {}),
+    ...(quote.pricing ? { pricingSnapshot: structuredClone(quote.pricing.snapshot) } : {}),
+    requestedAt: now.toISOString(),
+    requestedBy: actor.uid,
+    requestedByRole: actor.role === "admin" ? "admin" : "customer",
+  };
+  next.scheduleVersion = (order.scheduleVersion ?? 0) + 1;
+  next.updatedAt = now.toISOString();
+  return {
+    order: next,
+    changed: true,
+    summary: { ...asApproved.summary, needsApproval: true },
+    record: { ...asApproved.record, type: "address_requested" },
+  };
+}
+
+/**
+ * A new address for the order. A running order with an address that is not approved yet only
+ * saves the request (the old address keeps being delivered); an approved address applies at
+ * once from the open deliveries; an order that still waits for approval is simply changed.
+ */
+export function applyAddressChange(
+  order: Order,
+  quote: AddressQuote,
+  now: Date,
+  actor: { uid: string; role: UserRole },
+): AddressResult {
+  if (order.status === "pending") return applyToWaitingOrder(order, quote, now);
+  if (quote.address.isApproved !== "approved") return requestAddress(order, quote, now, actor);
+  return applyApprovedAddress(order, quote, now);
+}
+
+function withoutRequest(order: Order, now: Date): { next: Order; waiting?: PendingAddressChange } {
+  const { pendingAddressChange: waiting, ...rest } = structuredClone(order);
+  return {
+    waiting,
+    next: {
+      ...rest,
+      scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+      updatedAt: now.toISOString(),
+    },
+  };
+}
+
+function unchangedSummary(order: Order): ChangeSummary {
+  const total = scheduledTotalOf(order) ?? order.totalPrice;
+  const deliveries = countDeliveries(order);
+  return {
+    removed: [],
+    added: [],
+    deliveriesBefore: deliveries,
+    deliveriesAfter: deliveries,
+    totalBefore: total,
+    totalAfter: total,
+  };
+}
+
+/** The customer takes the waiting address back (or picks the current address again). */
+export function applyCancelAddress(order: Order, now: Date): AddressResult {
+  if (!order.pendingAddressChange) {
+    return { order, changed: false, summary: unchangedSummary(order), record: { type: "address_request_cancelled" } };
+  }
+  const { next, waiting } = withoutRequest(order, now);
+  return {
+    order: next,
+    changed: true,
+    summary: unchangedSummary(order),
+    record: {
+      type: "address_request_cancelled",
+      addressBefore: addressText(order.address),
+      addressAfter: waiting ? addressText(waiting.address) : undefined,
+    },
+  };
+}
+
+export type SettleOutcome = "applied" | "not_needed" | "declined";
+
+/**
+ * An admin approved or declined the address of a waiting request. Declined: the request goes,
+ * the old address and price stay and the order keeps running. Approved: applied to the
+ * deliveries that are still open, at the price saved with the request. Nothing left to change,
+ * a finished order, or a map point that is not the one that was priced: the request just goes.
+ * Null when the order has no request for this address.
+ */
+export function settleAddressRequest(
+  order: Order,
+  address: Address,
+  decision: "approved" | "declined",
+  now: Date,
+): (AddressResult & { outcome: SettleOutcome }) | null {
+  const waiting = order.pendingAddressChange;
+  if (!waiting || waiting.address.id !== address.id) return null;
+
+  const remove = (outcome: SettleOutcome, type: ChangeRecord["type"], note?: string) => {
+    const { next } = withoutRequest(order, now);
+    return {
+      order: next,
+      changed: true,
+      outcome,
+      summary: unchangedSummary(order),
+      record: {
+        type,
+        addressBefore: addressText(order.address),
+        addressAfter: addressText(waiting.address),
+        ...(note ? { note } : {}),
+      },
+    };
+  };
+
+  if (decision === "declined") return remove("declined", "address_declined");
+  if (order.status !== "in-progress" || repriceableSlots(order, now, false).length === 0) {
+    return remove("not_needed", "address_not_needed");
+  }
+  if (!sameMapPoint(waiting.address, address)) {
+    return remove(
+      "not_needed",
+      "address_not_needed",
+      "The map point of the address changed after the request, so it was not applied.",
+    );
+  }
+  const quote: AddressQuote = {
+    address: { ...address, isApproved: "approved" },
+    pricing: waiting.pricingSnapshot
+      ? { price: waiting.price, basePrice: waiting.basePrice, snapshot: waiting.pricingSnapshot }
+      : null,
+  };
+  return { ...applyApprovedAddress(order, quote, now), outcome: "applied" };
+}
+
 /** True when the total the customer saw is still the total after the change (to the paisa). */
 export function sameTotal(seen: number, actual: number): boolean {
   return Math.abs(seen - actual) <= TOTAL_TOLERANCE;
@@ -762,6 +1255,11 @@ export function buildChangeRecord(params: {
   toDate?: string;
   planBefore?: string;
   planAfter?: string;
+  addressBefore?: string;
+  addressAfter?: string;
+  priceBefore?: number;
+  priceAfter?: number;
+  note?: string;
 }): ChangeRecord {
   const { summary } = params;
   return {
@@ -778,6 +1276,11 @@ export function buildChangeRecord(params: {
     ...(params.toDate ? { toDate: params.toDate } : {}),
     ...(params.planBefore ? { planBefore: params.planBefore } : {}),
     ...(params.planAfter ? { planAfter: params.planAfter } : {}),
+    ...(params.addressBefore ? { addressBefore: params.addressBefore } : {}),
+    ...(params.addressAfter ? { addressAfter: params.addressAfter } : {}),
+    ...(params.priceBefore !== undefined ? { priceBefore: params.priceBefore } : {}),
+    ...(params.priceAfter !== undefined ? { priceAfter: params.priceAfter } : {}),
+    ...(params.note ? { note: params.note } : {}),
     totalBefore: summary.totalBefore,
     totalAfter: summary.totalAfter,
     deliveriesBefore: summary.deliveriesBefore,

@@ -4,6 +4,7 @@ import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { configRepository } from "../src/repositories/configRepository";
 import { productRepository } from "../src/repositories/productRepository";
+import { orderRepository } from "../src/repositories/orderRepository";
 import { userRepository } from "../src/repositories/userRepository";
 import { addressService } from "../src/services/addressService";
 import { deliveryService } from "../src/services/deliveryService";
@@ -787,6 +788,32 @@ describe("Express API routes", () => {
       expect(preview).toHaveBeenCalledTimes(1);
     });
 
+    it("an address change and a cancel of the waiting request are accepted", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      const bodies = [{ type: "address", addressId: "addr-b" }, { type: "cancelAddress" }];
+      for (const body of bodies) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change.mock.calls.map((call) => call[0].change)).toEqual(bodies);
+    });
+
+    it.each([
+      ["an address change without an address", { type: "address" }],
+      ["an address change with an empty address id", { type: "address", addressId: "" }],
+      ["an address change with an address id that is too long", { type: "address", addressId: "a".repeat(129) }],
+      ["a cancel with an unknown type spelling", { type: "cancel_address" }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, body) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, change: body });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["a plan with neither frequency nor time slot", { type: "plan", fromDate: "2026-12-20" }],
       ["a plan without a date", { type: "plan", frequency: "daily" }],
@@ -1021,6 +1048,8 @@ describe("Address coverage check", () => {
   }
 
   function spies(existing: any[] = []) {
+    // Moving a pin now checks for orders that wait for the address: none here.
+    vi.spyOn(orderRepository, "listAllByUser").mockResolvedValue([]);
     vi.spyOn(userRepository, "getAddresses").mockResolvedValue(existing as never);
     vi.spyOn(userRepository, "getAddressById").mockImplementation(
       async (_uid, id) => (existing.find((a) => a.id === id) ?? null) as never,

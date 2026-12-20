@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AppError } from "../middleware/errorHandler";
-import { ChangeRecord, DeliverySlot, Order, UserRole } from "../models/domain";
+import { Address, ChangeRecord, DeliverySlot, Order, UserRole } from "../models/domain";
 import {
   ChangeAlreadyRecordedError,
   OrderConflictError,
@@ -8,8 +8,13 @@ import {
   withOrderRetry,
 } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
+import { ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
 import {
+  AddressQuote,
+  AddressRecordFields,
   ApplyOptions,
+  applyAddressChange,
+  applyCancelAddress,
   applyDayChange,
   applyPlanChange,
   assertOrderAccess,
@@ -18,10 +23,21 @@ import {
   ChangeSummary,
   countDeliveries,
   DayChange,
+  isSameAddress,
+  sameMapPoint,
   sameTotal,
   scheduledTotalOf,
+  settleAddressRequest,
+  SettleOutcome,
+  sizesForAddressChange,
 } from "../utils/subscriptionChange";
+import { configService } from "./configService";
 import { notificationService } from "./notificationService";
+import {
+  ADDRESS_NOT_FOUND_MESSAGE,
+  buildOrderPricingSnapshot,
+  priceOrder,
+} from "./pricingService";
 
 // Changes to a running subscription (plan v6, slice S2): day changes. One request is:
 // read the order, check who and what, calculate with the pure rules, then save order,
@@ -72,6 +88,10 @@ function summaryOfRecord(record: ChangeRecord, order: Order): ChangeSummary {
     deliveriesAfter: record.deliveriesAfter ?? now,
     totalBefore: record.totalBefore,
     totalAfter: record.totalAfter,
+    ...(record.priceBefore !== undefined ? { priceBefore: record.priceBefore } : {}),
+    ...(record.priceAfter !== undefined ? { priceAfter: record.priceAfter } : {}),
+    ...(record.type === "address" && record.fromDate ? { firstDate: record.fromDate } : {}),
+    ...(record.type === "address_requested" ? { needsApproval: true } : {}),
   };
 }
 
@@ -118,6 +138,24 @@ async function notifyAfterChange(order: Order, change: DayChange, summary: Chang
         type: "subscription_changed",
         orderId: order.id,
       });
+    } else if (change.type === "address") {
+      await notificationService.notifyAdmins({
+        title: summary.needsApproval
+          ? `${userName} - Address Change Requested`
+          : `${userName} - Delivery Address Changed`,
+        body: summary.needsApproval
+          ? `${userName} asked to deliver ${productNames} to a new address. It needs approval; deliveries continue to the current address until then.`
+          : `${userName} changed the delivery address of ${productNames}.`,
+        type: "subscription_changed",
+        orderId: order.id,
+      });
+    } else if (change.type === "cancelAddress") {
+      await notificationService.notifyAdmins({
+        title: `${userName} - Address Change Cancelled`,
+        body: `${userName} cancelled the request for a new delivery address for ${productNames}.`,
+        type: "subscription_changed",
+        orderId: order.id,
+      });
     } else if (change.type === "add") {
       await notificationService.notifyAdmins({
         title: `${userName} - Delivery Added`,
@@ -142,17 +180,99 @@ interface AppliedChange {
   order: Order;
   summary: ChangeSummary;
   changed: boolean;
-  /** What the history record adds to the common fields. */
-  record: { fromDate?: string; toDate?: string; planBefore?: string; planAfter?: string };
+  /** What the history record adds to the common fields (and its type, when it is not the type of the change). */
+  record: Partial<AddressRecordFields> & {
+    toDate?: string;
+    planBefore?: string;
+    planAfter?: string;
+  };
+}
+
+const addressTooFar = () =>
+  new AppError(
+    "We do not deliver to this address. Your current address stays the same.",
+    422,
+    "ADDRESS_TOO_FAR",
+  );
+
+/**
+ * What a new address means for the order: the saved address, and (when its map point is not
+ * the order's) the delivery area and the prices at the new distance, from today's product
+ * prices (D26). Too far, or outside the area, is refused and nothing is changed (D23).
+ */
+async function quoteAddress(order: Order, address: Address, now: Date): Promise<AddressQuote> {
+  if (sameMapPoint(order.address, address)) return { address, pricing: null };
+
+  try {
+    await configService.matchCoverageArea(address);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ADDRESS_OUTSIDE_COVERAGE") throw addressTooFar();
+    throw error;
+  }
+
+  const item = order.orderItems[0];
+  const ownSize = String(item.quantityKey ?? item.quantity);
+  let priced;
+  try {
+    priced = await priceOrder(
+      order.userId,
+      address.id,
+      sizesForAddressChange(order, now).map((size) => ({
+        productId: item.productId,
+        quantityKey: size,
+        quantity: size,
+        price: 0,
+        totalPrice: 0,
+      })),
+    );
+  } catch (error) {
+    if ((error as { code?: string }).code === "DELIVERY_UNAVAILABLE") throw addressTooFar();
+    throw error;
+  }
+  const own = priced.items.find((pricedItem) => pricedItem.quantityKey === ownSize);
+  const product = priced.products.get(item.productId);
+  if (!own || !product) {
+    throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
+  }
+  return {
+    address,
+    pricing: {
+      price: own.price,
+      ...(own.basePrice !== undefined ? { basePrice: own.basePrice } : {}),
+      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center),
+    },
+  };
+}
+
+async function applyAddress(
+  order: Order,
+  change: { addressId: string },
+  now: Date,
+  actor: { uid: string; role: UserRole },
+): Promise<AppliedChange> {
+  const address = await userRepository.getAddressById(order.userId, change.addressId);
+  if (!address) throw new AppError(ADDRESS_NOT_FOUND_MESSAGE, 404, "ADDRESS_NOT_FOUND");
+  if (address.isApproved === "declined") {
+    throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
+  }
+  if (isSameAddress(order.address, address)) {
+    // The current address picked again takes a waiting request back.
+    if (order.pendingAddressChange) return applyCancelAddress(order, now);
+    throw new AppError("This is already the delivery address.", 400, "SAME_ADDRESS");
+  }
+  return applyAddressChange(order, await quoteAddress(order, address, now), now, actor);
 }
 
 /** Works out one change with the pure rules. Nothing is read from the clock here: `now` comes in. */
-function applyChange(
+async function applyChange(
   order: Order,
   change: DayChange,
   now: Date,
   options: ApplyOptions,
-): AppliedChange {
+  actor: { uid: string; role: UserRole },
+): Promise<AppliedChange> {
+  if (change.type === "address") return applyAddress(order, change, now, actor);
+  if (change.type === "cancelAddress") return applyCancelAddress(order, now);
   if (change.type === "plan") {
     const result = applyPlanChange(order, change, now);
     return {
@@ -169,6 +289,23 @@ function applyChange(
     ...result,
     record: change.type === "move" ? { fromDate: change.fromDate, toDate: change.toDate } : {},
   };
+}
+
+/** Order, payment amount, agent-list rows and the history record in one transaction. */
+async function saveWithRecord(previous: Order, next: Order, record: ChangeRecord) {
+  const saveOptions = { previous, marker: orderRepository.changeItem(record) };
+  const total = scheduledTotalOf(next);
+  if (total !== null && previous.paymentId) {
+    await orderRepository.saveOrderWithPaymentAmount(
+      next,
+      previous.paymentId,
+      total,
+      undefined,
+      saveOptions,
+    );
+  } else {
+    await orderRepository.saveOrder(next, saveOptions);
+  }
 }
 
 async function loadForRequester(
@@ -196,7 +333,10 @@ export const subscriptionChangeService = {
       params.requesterRole,
     );
     assertOrderOpen(order);
-    const { summary } = applyChange(order, params.change, new Date(), {});
+    const { summary } = await applyChange(order, params.change, new Date(), {}, {
+      uid: params.requesterUid,
+      role: params.requesterRole,
+    });
     return { scheduleVersion: order.scheduleVersion ?? 0, summary };
   },
 
@@ -238,7 +378,10 @@ export const subscriptionChangeService = {
       }
 
       const now = new Date();
-      const applied = applyChange(order, params.change, now, options);
+      const applied = await applyChange(order, params.change, now, options, {
+        uid: params.requesterUid,
+        role: params.requesterRole,
+      });
       if (
         params.totalPrice !== undefined &&
         !sameTotal(params.totalPrice, applied.summary.totalAfter)
@@ -257,31 +400,20 @@ export const subscriptionChangeService = {
         };
       }
 
+      const { type: recordType, ...recordFields } = applied.record;
       const record = buildChangeRecord({
         id: params.requestId,
         order,
-        type: params.change.type,
+        type: recordType ?? (params.change.type as ChangeRecord["type"]),
         now,
         requesterUid: params.requesterUid,
         requesterRole: params.requesterRole,
         requesterName: profile?.name,
         summary: applied.summary,
-        ...applied.record,
+        ...recordFields,
       });
-      const saveOptions = { previous: order, marker: orderRepository.changeItem(record) };
-      const total = scheduledTotalOf(applied.order);
       try {
-        if (total !== null && order.paymentId) {
-          await orderRepository.saveOrderWithPaymentAmount(
-            applied.order,
-            order.paymentId,
-            total,
-            undefined,
-            saveOptions,
-          );
-        } else {
-          await orderRepository.saveOrder(applied.order, saveOptions);
-        }
+        await saveWithRecord(order, applied.order, record);
       } catch (error) {
         if (error instanceof ChangeAlreadyRecordedError) {
           // Only the history record clashed: the same tap was saved a moment ago.
@@ -293,6 +425,11 @@ export const subscriptionChangeService = {
       return {
         kind: "saved" as const,
         order,
+        // A waiting address: the admin may have approved it while this was being saved.
+        requestedAddressId:
+          applied.record.type === "address_requested" && params.change.type === "address"
+            ? params.change.addressId
+            : undefined,
         result: {
           order: asStored(applied.order, order),
           changed: true,
@@ -303,9 +440,68 @@ export const subscriptionChangeService = {
     });
 
     if (outcome.kind === "saved") {
-      await notifyAfterChange(outcome.order, params.change, outcome.result.summary);
+      let result = outcome.result;
+      if (outcome.requestedAddressId) {
+        const fresh = await userRepository.getAddressById(
+          outcome.order.userId,
+          outcome.requestedAddressId,
+        );
+        if (fresh?.isApproved === "approved") {
+          const settled = await subscriptionChangeService.settlePendingAddress({
+            orderId: params.orderId,
+            address: fresh,
+            decision: "approved",
+            reviewer: { uid: params.requesterUid, role: params.requesterRole, name: profile?.name },
+          });
+          if (settled !== "none") {
+            const current = await orderRepository.getById(params.orderId);
+            result = {
+              ...result,
+              order: current ?? result.order,
+              summary: { ...result.summary, needsApproval: false },
+            };
+          }
+        }
+      }
+      await notifyAfterChange(outcome.order, params.change, result.summary);
+      return result;
     }
     return outcome.result;
+  },
+
+  /**
+   * An admin approved or declined an address that a running order waits for (or the address was
+   * approved while the request was saved). Settles the request in its own save, with its own
+   * history record. "none" when the order has no request for this address. The pure rules are
+   * in `settleAddressRequest`.
+   */
+  async settlePendingAddress(params: {
+    orderId: string;
+    address: Address;
+    decision: "approved" | "declined";
+    reviewer?: { uid?: string; role?: UserRole; name?: string };
+  }): Promise<SettleOutcome | "none"> {
+    return withOrderRetry(async () => {
+      const order = await orderRepository.getById(params.orderId);
+      if (!order) return "none" as const;
+      const now = new Date();
+      const settled = settleAddressRequest(order, params.address, params.decision, now);
+      if (!settled) return "none" as const;
+      const { type, ...fields } = settled.record;
+      const record = buildChangeRecord({
+        id: randomUUID(),
+        order,
+        type: type as ChangeRecord["type"],
+        now,
+        requesterUid: params.reviewer?.uid ?? "admin",
+        requesterRole: params.reviewer?.role ?? "admin",
+        requesterName: params.reviewer?.name,
+        summary: settled.summary,
+        ...fields,
+      });
+      await saveWithRecord(order, settled.order, record);
+      return settled.outcome;
+    });
   },
 
   /** The order's change history, newest first. Names of admins are for admins only. */

@@ -12,7 +12,11 @@ import {
   buildScheduleEntriesForOrder,
   deliveryRepository,
 } from "../../src/repositories/deliveryRepository";
+import { configRepository } from "../../src/repositories/configRepository";
 import { orderRepository } from "../../src/repositories/orderRepository";
+import { productRepository } from "../../src/repositories/productRepository";
+import { userRepository } from "../../src/repositories/userRepository";
+import { addressService } from "../../src/services/addressService";
 import { paymentRepository } from "../../src/repositories/paymentRepository";
 import { subscriptionChangeService } from "../../src/services/subscriptionChangeService";
 
@@ -142,6 +146,20 @@ describe("plan and address changes on a real DynamoDB engine", () => {
     expect(env.DYNAMODB_TABLE_NAME).toBe("maha-localAddressChangeTestDb");
     await dropTable();
     await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+    // The centre and a milk product: 500 ml is 60 at the centre, up to 65 at 10 km.
+    await configRepository.setHubLocation({ latitude: 10.97, longitude: 77.05, name: "Hub", highestPriceKm: 10 });
+    await productRepository.create({
+      id: "milk",
+      name: "Milk",
+      description: "LOCAL-ONLY",
+      mainImage: "https://example.com/p.png",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      isRecurringOrder: true,
+      price: 60,
+      originalPrice: 60,
+      quantities: { "500 ml": { basePrice: 60, highestPrice: 65, maxDistanceKm: 6, distancePricing: [] } },
+    } as never);
   });
 
   beforeEach(() => {
@@ -218,6 +236,70 @@ describe("plan and address changes on a real DynamoDB engine", () => {
     expect(Object.keys(rows).every((key) => key.endsWith("|evening"))).toBe(true);
     expect(await storedRows(id)).toEqual(expectedRows(stored));
     expect(await orderRepository.listChanges(id)).toHaveLength(1);
+  });
+
+  const placed = (id: string, latitude: string, extra: Partial<Address> = {}) =>
+    ({ ...address, id, latitude, longitude: "77.05", ...extra }) as Address;
+
+  it("address change, approved address (D21): 10 x 61 + 21 x 63 = 1,933 on order, payment and rows", async () => {
+    vi.setSystemTime(new Date("2027-01-10T14:30:00Z")); // 10 Jan 20:00 IST
+    const { id, paymentId } = await seedSubscription("2027-01", 31, ["morning"], 61);
+    await userRepository.saveAddress(UID, placed("addr-b", "11.0195"));
+
+    const result = await change(id, { type: "address", addressId: "addr-b" });
+    expect(result.summary).toMatchObject({ priceBefore: 61, priceAfter: 63, priceChangedDeliveries: 21, totalBefore: 1891, totalAfter: 1933 });
+
+    const stored = (await orderRepository.getById(id))!;
+    expect(stored.totalPrice).toBe(1933);
+    expect(await paymentAmount(paymentId)).toBe(1933);
+    expect(stored.address.id).toBe("addr-b");
+    expect(stored.previousAddresses).toHaveLength(1);
+    expect(stored.deliveryStatus!["2027-01-10"].morning?.unitPrice).toBe(61);
+    expect(stored.deliveryStatus!["2027-01-11"].morning?.unitPrice).toBe(63);
+    expect(await storedRows(id)).toEqual(expectedRows(stored));
+    expect(await orderRepository.listChanges(id)).toHaveLength(1);
+  });
+
+  it("address change, address waiting (D22): approval on the 12th gives 12 x 61 + 19 x 63 = 1,929", async () => {
+    vi.setSystemTime(new Date("2027-01-10T14:30:00Z"));
+    const { id, paymentId } = await seedSubscription("2027-01", 31, ["morning"], 61);
+    await userRepository.saveAddress(UID, placed("addr-w", "11.0195", { isApproved: "pending", houseNumber: "7B" }));
+
+    const requested = await change(id, { type: "address", addressId: "addr-w" });
+    expect(requested.summary).toMatchObject({ needsApproval: true, totalAfter: 1933 });
+    let stored = (await orderRepository.getById(id))!;
+    // Only the request is saved: address, total, payment and rows stay.
+    expect(stored.address.id).toBe("addr-1");
+    expect(stored.totalPrice).toBe(1891);
+    expect(await paymentAmount(paymentId)).toBe(1891);
+    expect(stored.pendingAddressChange?.price).toBe(63);
+    expect(await storedRows(id)).toEqual(expectedRows(stored));
+
+    vi.setSystemTime(new Date("2027-01-12T03:30:00Z")); // 12 Jan 09:00 IST
+    const approved = await addressService.reviewAddressApproval({
+      userId: UID,
+      addressId: "addr-w",
+      isApproved: "approved",
+      orderIds: [],
+      reviewedBy: { uid: "admin-1", name: "Admin" },
+    });
+    expect(approved.addressChangeOrderIds).toEqual([id]);
+
+    stored = (await orderRepository.getById(id))!;
+    expect(stored.totalPrice).toBe(1929);
+    expect(await paymentAmount(paymentId)).toBe(1929);
+    expect(stored.address).toMatchObject({ id: "addr-w", houseNumber: "7B", isApproved: "approved" });
+    expect(stored.pendingAddressChange).toBeUndefined();
+    expect(stored.deliveryStatus!["2027-01-12"].morning?.unitPrice).toBe(61);
+    expect(stored.deliveryStatus!["2027-01-13"].morning?.unitPrice).toBe(63);
+    expect(await storedRows(id)).toEqual(expectedRows(stored));
+    const types = (await orderRepository.listChanges(id)).map((record) => record.type).sort();
+    expect(types).toEqual(["address", "address_requested"]);
+
+    // A repeat of the same decision finds nothing left.
+    await expect(
+      addressService.reviewAddressApproval({ userId: UID, addressId: "addr-w", isApproved: "approved", orderIds: [] }),
+    ).rejects.toMatchObject({ code: "ALREADY_REVIEWED" });
   });
 
   it("the same requestId twice: one plan change, one history record", async () => {

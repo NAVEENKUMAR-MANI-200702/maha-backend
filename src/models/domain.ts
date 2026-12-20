@@ -250,6 +250,8 @@ export interface ChangeRecord {
   /** Not in the plan's list: lets a replay answer with the same numbers. */
   deliveriesBefore?: number;
   deliveriesAfter?: number;
+  /** Not in the plan's list: a short remark, for example a size that kept its old price. */
+  note?: string;
 }
 
 export interface DeliveryScheduleEntry {

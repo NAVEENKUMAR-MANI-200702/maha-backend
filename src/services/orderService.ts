@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
 import {
+  Address,
   DeliverySlot,
   DeliveryStatusValue,
   HubLocation,
@@ -24,6 +25,7 @@ import {
   buildQuantityPriceSnapshot,
   calculateDeliveredMetrics,
   calculateScheduledItemsTotal,
+  deliveryFieldsOf,
   generateAvailableDates,
   isDeliveryPlanComplete,
   parseQuantityToMl,
@@ -84,10 +86,38 @@ export const orderService = {
 
   async listPendingApprovals(): Promise<Order[]> {
     const pendingOrders = await orderRepository.listByStatus("pending");
-    return pendingOrders.filter(
+    const waitingNew = pendingOrders.filter(
       (order) =>
         order.address?.isApproved === "pending" && order.status === "pending",
     );
+    // Running orders whose customer asked for another address that is not approved yet.
+    const running = await orderRepository.listByStatus("in-progress");
+    const waitingChange = running.filter((order) => order.pendingAddressChange);
+
+    // The admin sees the address as it is saved now (house number and landmark may have been edited).
+    const saved = new Map<string, Address | null>();
+    const fresh = async (uid: string, addressId: string) => {
+      const key = `${uid}#${addressId}`;
+      if (!saved.has(key)) saved.set(key, await userRepository.getAddressById(uid, addressId));
+      return saved.get(key) ?? null;
+    };
+    const newOrders = await Promise.all(
+      waitingNew.map(async (order) => {
+        const current = order.address?.id ? await fresh(order.userId, order.address.id) : null;
+        if (!current) return order;
+        return { ...order, address: { ...order.address, ...deliveryFieldsOf(current) } };
+      }),
+    );
+    const requests = await Promise.all(
+      waitingChange.map(async (order) => {
+        const waiting = order.pendingAddressChange!;
+        const current = await fresh(order.userId, waiting.address.id);
+        return current
+          ? { ...order, pendingAddressChange: { ...waiting, address: { ...waiting.address, ...deliveryFieldsOf(current) } } }
+          : order;
+      }),
+    );
+    return [...newOrders, ...requests];
   },
 
   async getOrderById(
@@ -1061,8 +1091,10 @@ export const orderService = {
       const paymentCancelledAt = closePayment
         ? (order.paymentDetails?.cancelledAt ?? nowIso)
         : undefined;
+      // A waiting address request goes with the subscription.
+      const { pendingAddressChange: _waiting, ...withoutRequest } = order;
       const updatedOrder: Order = {
-        ...order,
+        ...withoutRequest,
         ...(reduce
           ? {
               totalPrice: deliveredTotal,

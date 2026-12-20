@@ -383,7 +383,7 @@ export function reconcileDeliverySchedule(
 }
 
 /** What a delivery needs from an address: copied into an order when the address is approved. */
-function deliveryFieldsOf(address: Address) {
+export function deliveryFieldsOf(address: Address) {
   return {
     customName: address.customName,
     contactName: address.contactName,
