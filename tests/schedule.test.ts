@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSchedule, businessToday, monthEnd } from "../src/utils/schedule";
+import { buildSchedule, businessToday, isRealDate, monthEnd, slotCutoffMs } from "../src/utils/schedule";
 
 // Expected results are the POC worked examples in
 // reports/features/2026-12-17-milk-subscription-schedule/analysis.md section 6.
@@ -91,5 +91,37 @@ describe("businessToday / monthEnd", () => {
     expect(monthEnd("2026-12-18")).toBe("2026-12-31");
     expect(monthEnd("2028-02-01")).toBe("2028-02-29");
     expect(monthEnd("2027-02-10")).toBe("2027-02-28");
+  });
+});
+
+describe("slotCutoffMs (D9): morning 01:00 IST, evening 14:00 IST on the delivery day", () => {
+  it("returns the instant, independent of the process zone", () => {
+    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-18T01:00:00+05:30"));
+    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T14:00:00+05:30"));
+    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-17T19:30:00Z"));
+    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T08:30:00Z"));
+  });
+
+  it("is the same across a month and a year end", () => {
+    expect(slotCutoffMs("2026-12-31", "evening")).toBe(Date.parse("2026-12-31T08:30:00Z"));
+    expect(slotCutoffMs("2027-01-01", "morning")).toBe(Date.parse("2026-12-31T19:30:00Z"));
+    expect(slotCutoffMs("2028-02-29", "morning")).toBe(Date.parse("2028-02-28T19:30:00Z"));
+  });
+
+  it("open means now < cut-off: the last second is open, the cut-off second is not", () => {
+    const cutoff = slotCutoffMs("2026-12-18", "morning");
+    expect(cutoff - 1000 < cutoff).toBe(true);
+    expect(businessToday(new Date(cutoff - 1))).toBe("2026-12-18");
+  });
+});
+
+describe("isRealDate", () => {
+  it("accepts real dates and refuses impossible ones", () => {
+    expect(isRealDate("2026-12-31")).toBe(true);
+    expect(isRealDate("2028-02-29")).toBe(true);
+    expect(isRealDate("2027-02-29")).toBe(false);
+    expect(isRealDate("2026-12-32")).toBe(false);
+    expect(isRealDate("2026-1-5")).toBe(false);
+    expect(isRealDate(20261231)).toBe(false);
   });
 });

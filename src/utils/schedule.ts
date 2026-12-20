@@ -1,7 +1,7 @@
 import dayjs from "dayjs";
 import timezone from "dayjs/plugin/timezone";
 import utc from "dayjs/plugin/utc";
-import type { ScheduleFrequency } from "../models/domain";
+import type { DeliverySlot, ScheduleFrequency } from "../models/domain";
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -40,7 +40,7 @@ export type ScheduleResult =
 
 const ist = (date: string) => dayjs.tz(date, TZ);
 const fmt = (d: dayjs.Dayjs) => d.format("YYYY-MM-DD");
-const isRealDate = (date: unknown): date is string =>
+export const isRealDate = (date: unknown): date is string =>
   typeof date === "string" && DATE_RE.test(date) && fmt(ist(date)) === date;
 
 /** The IST calendar date of an instant. */
@@ -122,4 +122,18 @@ export function istDayStartMs(date: string): number {
 /** Epoch ms of the last millisecond of a business date in IST. */
 export function istDayEndMs(date: string): number {
   return ist(date).endOf("day").valueOf();
+}
+
+// Changes to a delivery close at a fixed time of the delivery day (decision D9). The only
+// place these hours are written.
+const CUTOFF_HOUR_IST: Record<DeliverySlot, number> = { morning: 1, evening: 14 };
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * The instant at which a delivery slot can no longer be changed: 01:00 IST on the day for
+ * the morning, 14:00 IST for the evening. A slot is open while `now < slotCutoffMs(...)`.
+ * IST has no daylight saving, so adding hours to IST midnight is exact.
+ */
+export function slotCutoffMs(date: string, slot: DeliverySlot): number {
+  return istDayStartMs(date) + CUTOFF_HOUR_IST[slot] * HOUR_MS;
 }
