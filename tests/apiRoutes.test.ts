@@ -9,6 +9,8 @@ import { addressService } from "../src/services/addressService";
 import { deliveryService } from "../src/services/deliveryService";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
+import { subscriptionChangeService } from "../src/services/subscriptionChangeService";
+import { AppError } from "../src/middleware/errorHandler";
 import fakeCoverage from "./fixtures/fake-coverage.json";
 
 function invokeApp(
@@ -657,6 +659,142 @@ describe("Express API routes", () => {
     const asAgent = await invokeApp(app, { method: "GET", url, headers: authHeader });
     expect(asAgent.status).toBe(200);
     expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  describe("day changes (plan v6, S2)", () => {
+    const changeBody = {
+      requestId: "req-12345678",
+      scheduleVersion: 0,
+      totalPrice: 478,
+      change: { type: "skip", date: "2026-12-19", slots: ["morning"] },
+    };
+    const post = (url: string, body: unknown) =>
+      invokeApp(app, { method: "POST", url, headers: authHeader, body });
+
+    it("POST /changes: the service gets the order, the person, and the body as sent", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: true, replayed: false, summary: {} } as never);
+      const res = await post("/api/orders/o-1/changes", changeBody);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ changed: true, replayed: false });
+      expect(change).toHaveBeenCalledWith({
+        orderId: "o-1",
+        requesterUid: "u-1",
+        requesterRole: "user",
+        requestId: "req-12345678",
+        scheduleVersion: 0,
+        totalPrice: 478,
+        change: changeBody.change,
+      });
+    });
+
+    it("POST /changes/preview needs no requestId, version or total, and saves nothing", async () => {
+      signInAs("user");
+      const preview = vi
+        .spyOn(subscriptionChangeService, "preview")
+        .mockResolvedValue({ scheduleVersion: 3, summary: { totalAfter: 478 } } as never);
+      const res = await post("/api/orders/o-1/changes/preview", { change: changeBody.change });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ scheduleVersion: 3, summary: { totalAfter: 478 } });
+      expect(preview).toHaveBeenCalledWith({
+        orderId: "o-1",
+        requesterUid: "u-1",
+        requesterRole: "user",
+        change: changeBody.change,
+      });
+    });
+
+    it("GET /changes returns the history for the order", async () => {
+      signInAs("admin");
+      const list = vi.spyOn(subscriptionChangeService, "listChanges").mockResolvedValue([{ id: "req-1" }] as never);
+      const res = await invokeApp(app, { method: "GET", url: "/api/orders/o-1/changes", headers: authHeader });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual([{ id: "req-1" }]);
+      expect(list).toHaveBeenCalledWith({ orderId: "o-1", requesterUid: "u-1", requesterRole: "admin" });
+    });
+
+    it("a blocked user gets 403 USER_BLOCKED, and without a token 401", async () => {
+      signInAs("user", true);
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const blocked = await post("/api/orders/o-1/changes", changeBody);
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.error.code).toBe("USER_BLOCKED");
+      expect(change).not.toHaveBeenCalled();
+
+      const anonymous = await invokeApp(app, { method: "POST", url: "/api/orders/o-1/changes", body: changeBody });
+      expect(anonymous.status).toBe(401);
+    });
+
+    it.each([
+      ["a short requestId", { requestId: "abc" }],
+      ["a requestId with a space", { requestId: "req 12345678" }],
+      ["a requestId of 65 characters", { requestId: "a".repeat(65) }],
+      ["no scheduleVersion", { scheduleVersion: undefined }],
+      ["no totalPrice", { totalPrice: undefined }],
+      ["an unknown type", { change: { type: "teleport", date: "2026-12-19", slots: ["morning"] } }],
+      ["no slots", { change: { type: "skip", date: "2026-12-19", slots: [] } }],
+      ["the same slot twice", { change: { type: "skip", date: "2026-12-19", slots: ["morning", "morning"] } }],
+      ["three slots", { change: { type: "skip", date: "2026-12-19", slots: ["morning", "evening", "morning"] } }],
+      ["a date that is not YYYY-MM-DD", { change: { type: "skip", date: "19/12/2026", slots: ["morning"] } }],
+      ["a move without toDate", { change: { type: "move", fromDate: "2026-12-19", slots: ["morning"] } }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, patch) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, ...patch });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
+    it("restore, add and move are accepted", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      for (const body of [
+        { type: "restore", date: "2026-12-19", slots: ["morning", "evening"] },
+        { type: "add", date: "2026-12-20", slots: ["evening"] },
+        { type: "move", fromDate: "2026-12-19", toDate: "2026-12-22", slots: ["morning"] },
+      ]) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change).toHaveBeenCalledTimes(3);
+    });
+
+    it("old POST /skip and /restore: same body, same reply shape", async () => {
+      signInAs("user");
+      const skip = vi
+        .spyOn(orderService, "skipDeliverySlot")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: true, message: "Tomorrow’s delivery cancelled." } as never);
+      const restore = vi
+        .spyOn(orderService, "restoreDeliverySlot")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: false, message: "No skipped delivery is available to restore." } as never);
+      const body = { routineType: "both", selectedDate: "2026-12-19" };
+
+      const skipped = await post("/api/orders/o-1/skip", body);
+      expect(skipped.status).toBe(200);
+      expect(skipped.body).toEqual({ data: { order: { id: "o-1" }, changed: true, message: "Tomorrow’s delivery cancelled." } });
+      expect(skip).toHaveBeenCalledWith({ orderId: "o-1", requesterUid: "u-1", requesterRole: "user", routineType: "both", selectedDate: "2026-12-19" });
+
+      const restored = await post("/api/orders/o-1/restore", body);
+      expect(restored.status).toBe(200);
+      expect(restored.body.data).toMatchObject({ changed: false, message: "No skipped delivery is available to restore." });
+      expect(restore).toHaveBeenCalledTimes(1);
+
+      expect((await post("/api/orders/o-1/skip", { routineType: "noon", selectedDate: "2026-12-19" })).status).toBe(400);
+    });
+
+    it("the new refusals reach the app as 4xx with the plan's code and message", async () => {
+      signInAs("user");
+      vi.spyOn(orderService, "skipDeliverySlot").mockRejectedValue(
+        new AppError("This delivery can no longer be modified.", 409, "SLOT_LOCKED"),
+      );
+      const res = await post("/api/orders/o-1/skip", { routineType: "morning", selectedDate: "2026-12-17" });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toEqual({ code: "SLOT_LOCKED", message: "This delivery can no longer be modified." });
+    });
   });
 
   it("POST /api/payments/:id/mark-paid: 403 for a user and an agent, 200 for an admin", async () => {

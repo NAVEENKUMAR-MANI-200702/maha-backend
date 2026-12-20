@@ -1,8 +1,14 @@
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import { TABLE_NAME } from "../config/dynamodb";
 import { AppError } from "../middleware/errorHandler";
-import { Order, OrderStatus, Payment } from "../models/domain";
-import { orderKeys, paymentKeys } from "../models/dynamoKeys";
+import { ChangeRecord, Order, OrderStatus, Payment } from "../models/domain";
+import {
+  CHANGE_SK_PREFIX,
+  changeKey,
+  changeKeys,
+  orderKeys,
+  paymentKeys,
+} from "../models/dynamoKeys";
 import {
   batchGetAll,
   getItem,
@@ -30,6 +36,18 @@ export class OrderBusyError extends AppError {
   constructor() {
     super("The server is busy. Please try again.", 503, "BUSY");
     this.name = "OrderBusyError";
+  }
+}
+
+/**
+ * The history record of this request already exists, and nothing else in the save failed.
+ * It means the same request was saved a moment ago (double tap): the caller answers it as
+ * a replay. Not an order clash, and not a missing payment.
+ */
+export class ChangeAlreadyRecordedError extends AppError {
+  constructor() {
+    super("This change was already saved.", 409, "CHANGE_ALREADY_SAVED");
+    this.name = "ChangeAlreadyRecordedError";
   }
 }
 
@@ -89,10 +107,13 @@ function cancellationCodes(error: unknown): string[] | null {
  * Saves a transaction that holds order items (at `orderIndexes`). A failed order
  * condition or a transaction conflict is an OrderConflictError, throttling is an
  * OrderBusyError. Any other failure (for example a missing payment) stays what it is.
+ * With `markerIndex` (the history record): when only that item's condition failed, it is
+ * a ChangeAlreadyRecordedError. If anything else failed too, the other failure wins.
  */
 export async function orderTransact(
   items: TransactItem[],
   orderIndexes: number[] = [0],
+  markerIndex?: number,
 ): Promise<void> {
   try {
     await transactWrite(items);
@@ -104,6 +125,13 @@ export async function orderTransact(
         codes.includes("TransactionConflict")
       ) {
         throw new OrderConflictError();
+      }
+      if (
+        markerIndex !== undefined &&
+        codes[markerIndex] === "ConditionalCheckFailed" &&
+        codes.every((code, index) => index === markerIndex || code === "None")
+      ) {
+        throw new ChangeAlreadyRecordedError();
       }
       if (
         codes.includes("ProvisionedThroughputExceeded") ||
@@ -142,6 +170,8 @@ export interface SaveOptions {
   /** The order as it was read. Its changed rows are saved, and removed rows deleted, in the same transaction. */
   previous?: Order;
   extraItems?: TransactItem[];
+  /** The history record of the change (see `changeItem`). Always the last item, so a clash on it can be told apart. */
+  marker?: TransactItem;
 }
 
 function saveItems(order: Order, options: SaveOptions): TransactItem[] {
@@ -151,6 +181,7 @@ function saveItems(order: Order, options: SaveOptions): TransactItem[] {
       ? deliveryRepository.buildScheduleRowWrites(options.previous, order)
       : []),
     ...(options.extraItems ?? []),
+    ...(options.marker ? [options.marker] : []),
   ];
 }
 
@@ -277,7 +308,8 @@ export const orderRepository = {
   },
 
   async saveOrder(order: Order, options: SaveOptions = {}): Promise<Order> {
-    await orderTransact(saveItems(order, options));
+    const items = saveItems(order, options);
+    await orderTransact(items, [0], options.marker ? items.length - 1 : undefined);
     return order;
   },
 
@@ -290,7 +322,7 @@ export const orderRepository = {
   ): Promise<void> {
     const [orderItem, ...rest] = saveItems(order, options);
     // The order stays item 0, so a failed order check can be told from a missing payment.
-    await orderTransact([
+    const items: TransactItem[] = [
       orderItem,
       {
         Update: {
@@ -306,6 +338,40 @@ export const orderRepository = {
         },
       },
       ...rest,
-    ]);
+    ];
+    await orderTransact(items, [0], options.marker ? items.length - 1 : undefined);
+  },
+
+  /** One record of an order's change history, or null. Read consistently: it is also the double-tap marker. */
+  async getChange(orderId: string, requestId: string): Promise<ChangeRecord | null> {
+    return getItem<ChangeRecord>(changeKey(orderId, requestId), { consistent: true });
+  },
+
+  /** The order's change history, newest first. */
+  async listChanges(orderId: string): Promise<ChangeRecord[]> {
+    const records = await queryAll<ChangeRecord>({
+      KeyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
+      ExpressionAttributeValues: {
+        ":pk": `ORDER#${orderId}`,
+        ":prefix": CHANGE_SK_PREFIX,
+      },
+      ScanIndexForward: false,
+    });
+    return records.sort((a, b) => b.at.localeCompare(a.at));
+  },
+
+  /**
+   * The transaction item that writes a history record. It only succeeds if no record with
+   * this request id exists: the same request cannot be saved twice. It has no index keys,
+   * so order lists never see it.
+   */
+  changeItem(record: ChangeRecord): TransactItem {
+    return {
+      Put: {
+        TableName: TABLE_NAME,
+        Item: { ...record, ...changeKeys(record.orderId, record.id) },
+        ConditionExpression: "attribute_not_exists(PK)",
+      },
+    };
   },
 };

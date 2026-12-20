@@ -3,7 +3,7 @@ import {
   DynamoDBClient,
   ResourceNotFoundException,
 } from "@aws-sdk/client-dynamodb";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertLocalTarget } from "../../scripts/local/localEnv";
 import { createLocalTable } from "../../scripts/local/table";
 import { env } from "../../src/config/env";
@@ -172,7 +172,15 @@ describe("safe order saving on a real DynamoDB engine", () => {
     await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
   });
 
+  beforeEach(() => {
+    // The day changes have a cut-off (plan v6, S2): the December dates used here must lie
+    // ahead of "now". Only Date is faked.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-07T04:30:00Z"));
+  });
+
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     // Test users have no notification token, so no push may ever be attempted.
     expect(fetchSpy).not.toHaveBeenCalled();

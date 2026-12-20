@@ -394,6 +394,8 @@ export const deliveryService = {
     const updatedOrders = await updateEachOrder(orders, async (order) => {
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
       if (currentStatus?.status !== "skipped") return null;
+      // A delivery that was moved to another date is not restored here (it goes to conflictIds).
+      if (currentStatus.movedTo) return null;
 
       const savedQuantity = Number(currentStatus.quantity ?? 0);
       const currentQuantity = Number(

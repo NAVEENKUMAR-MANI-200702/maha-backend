@@ -181,6 +181,59 @@ router.patch(
   orderController.updateQuantity,
 );
 
+// Day changes (plan v6, S2). The message of every refusal is the key in the app's language files.
+const dateText = isoDate;
+const slotList = z
+  .array(z.enum(["morning", "evening"]))
+  .min(1)
+  .max(2)
+  .refine((list) => new Set(list).size === list.length);
+const dayChangeSchema = z.union([
+  z.object({
+    type: z.union([z.literal("skip"), z.literal("restore"), z.literal("add")]),
+    date: dateText,
+    slots: slotList,
+  }),
+  z.object({
+    type: z.literal("move"),
+    fromDate: dateText,
+    toDate: dateText,
+    slots: slotList,
+  }),
+]);
+
+router.post(
+  "/:orderId/changes/preview",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({ body: z.object({ change: dayChangeSchema }) }),
+  orderController.previewChange,
+);
+
+router.post(
+  "/:orderId/changes",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      requestId: z.string().regex(/^[A-Za-z0-9-]{8,64}$/),
+      scheduleVersion: z.number().int().min(0),
+      totalPrice: z.number().nonnegative(),
+      change: dayChangeSchema,
+    }),
+  }),
+  orderController.applyChange,
+);
+
+router.get(
+  "/:orderId/changes",
+  authenticate,
+  requireUserProfile,
+  orderController.listChanges,
+);
+
 router.post(
   "/:orderId/cancel",
   authenticate,

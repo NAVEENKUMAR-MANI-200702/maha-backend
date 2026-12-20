@@ -148,6 +148,10 @@ let notifyUser: any;
 let getById: any;
 
 beforeEach(() => {
+  // The day changes have a cut-off (plan v6, S2): the dates below must lie ahead of "now".
+  // Only Date is faked, so the retry waits still use real timers.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-17T04:30:00Z"));
   table = installMemoryTable();
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
   table.put({ PK: `USER#${UID}`, SK: "PROFILE", uid: UID, name: "Test User", role: "user", notificationToken: "ExponentPushToken[test]" });
@@ -202,13 +206,35 @@ describe("(a) two requests read the same order", () => {
 });
 
 describe("(b) other pairs of writers", () => {
-  it("mark paid + customer skip: the paid mark and the skip both stay", async () => {
+  // Plan v6, S2 (D24): a subscription that is marked as paid cannot be skipped any more.
+  // So when the paid mark lands between the skip's read and save, the retry reads the paid
+  // order and refuses; nothing of the paid mark is lost. (Before S2 both were saved.)
+  it("customer skip + mark paid in between: the paid mark stays, the retry refuses the skip (ORDER_PAID)", async () => {
     seedOrder(subscription());
     onceAtFirstSave(async () => {
       await markPaid();
     });
 
-    await skip();
+    await expect(skip()).rejects.toMatchObject({ statusCode: 409, code: "ORDER_PAID" });
+
+    const saved = storedOrder("order-sub");
+    expect(saved.paymentDetails?.success).toBe(true);
+    expect(storedPayment("pay-sub").success).toBe(true);
+    expect(saved.deliveryStatus!["2026-12-19"].morning!.status).toBe("pending");
+    expect(saved.revision).toBe(1);
+    // Paying sets the amount to the delivered value (30); the refused skip did not touch it.
+    expect(storedPayment("pay-sub").amount).toBe(30);
+    expect(saved.paymentDetails?.amount).toBe(30);
+    expect(notifyAdmins).not.toHaveBeenCalled();
+  });
+
+  it("mark paid + customer skip in between: the skip is saved first, then the paid mark; both stay", async () => {
+    seedOrder(subscription());
+    onceAtFirstSave(async () => {
+      await skip();
+    });
+
+    await markPaid();
 
     const saved = storedOrder("order-sub");
     expect(saved.paymentDetails?.success).toBe(true);
@@ -217,6 +243,7 @@ describe("(b) other pairs of writers", () => {
     expect(saved.revision).toBe(2);
     // The order and its payment record agree.
     expect(saved.paymentDetails?.amount).toBe(storedPayment("pay-sub").amount);
+    expect(storedPayment("pay-sub").amount).toBe(30);
   });
 
   it("cancel + agent deliver: the cancelled order is billed for both deliveries", async () => {

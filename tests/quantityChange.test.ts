@@ -338,3 +338,113 @@ describe("size not in the price snapshot", () => {
     await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 400, code: "PRICE_NOT_CONFIGURED" });
   });
 });
+
+describe("cut-off, order state and history (plan v6, S2)", () => {
+  const savedItems = () => (saveWithAmount.mock.calls[0]?.[4]?.extraItems ?? []) as any[];
+
+  it("after the cut-off of the slot the change is refused (409 SLOT_LOCKED), nothing saved", async () => {
+    load(makeOrder());
+    vi.setSystemTime(new Date("2026-12-19T19:30:00Z")); // 20 Dec 01:00 IST: the morning is closed
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+    expect(saveOrder).not.toHaveBeenCalled();
+  });
+
+  it("one second before the cut-off it still works", async () => {
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    vi.setSystemTime(new Date("2026-12-19T19:29:59Z")); // 20 Dec 00:59:59 IST
+    const updated = await change("500 ml");
+    expect(updated.deliveryStatus?.[DAY]?.morning).toMatchObject({ quantityKey: "500 ml", unitPrice: 31 });
+  });
+
+  it("the cut-off is per slot: with both slots, a closed morning refuses the whole change", async () => {
+    load(
+      makeOrder({
+        routineType: "both",
+        deliveryDates: { [DAY]: { morning: 1000, evening: 1000 }, [OTHER_DAY]: { morning: 1000 } },
+        deliveryStatus: {
+          [DAY]: { morning: slot("1 litre", 62) as never, evening: slot("1 litre", 62) as never },
+          [OTHER_DAY]: { morning: slot("1 litre", 62) as never },
+        },
+      }),
+    );
+    vi.setSystemTime(new Date("2026-12-20T04:30:00Z")); // 20 Dec 10:00 IST
+    await expect(
+      orderService.updateOrderQuantity({
+        orderId: "order-1",
+        requesterUid: UID,
+        requesterRole: "user",
+        selectedSlotModify: "both",
+        selectedDateModify: DAY,
+        newQuantity: "500 ml",
+      }),
+    ).rejects.toMatchObject({ code: "SLOT_LOCKED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+  });
+
+  it("a paid order is refused (409 ORDER_PAID) and a cancelled one too (409 ORDER_CLOSED)", async () => {
+    load(makeOrder({ paymentDetails: { id: "pay-1", userId: UID, amount: 124, method: "cod", success: true } as never }));
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "ORDER_PAID" });
+    load(makeOrder({ status: "cancelled" }));
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "ORDER_CLOSED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+  });
+
+  it("a stranger still gets 403", async () => {
+    load(makeOrder());
+    await expect(
+      orderService.updateOrderQuantity({
+        orderId: "order-1",
+        requesterUid: "someone-else",
+        requesterRole: "user",
+        selectedSlotModify: "morning",
+        selectedDateModify: DAY,
+        newQuantity: "500 ml",
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it("raises scheduleVersion and saves a history record with the order, the payment and the rows", async () => {
+    load(makeOrder({ scheduleVersion: 4, pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    const updated = await change("500 ml");
+
+    expect(updated.scheduleVersion).toBe(5);
+    expect(saveWithAmount).toHaveBeenCalledTimes(1);
+    const items = savedItems();
+    expect(items).toHaveLength(1);
+    expect(items[0].Put.ConditionExpression).toBe("attribute_not_exists(PK)");
+    expect(items[0].Put.Item).toMatchObject({
+      PK: "ORDER#order-1",
+      entityType: "ORDER_CHANGE",
+      orderId: "order-1",
+      type: "quantity",
+      byUid: UID,
+      byRole: "customer",
+      fromDate: DAY,
+      planBefore: "1 litre",
+      planAfter: "500 ml",
+      totalBefore: 124,
+      totalAfter: 93,
+    });
+    expect(items[0].Put.Item.SK).toMatch(/^CHANGE#/);
+  });
+
+  it("an admin's change is recorded as admin", async () => {
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    await orderService.updateOrderQuantity({
+      orderId: "order-1",
+      requesterUid: "admin-1",
+      requesterRole: "admin",
+      selectedSlotModify: "morning",
+      selectedDateModify: DAY,
+      newQuantity: "500 ml",
+    });
+    expect(savedItems()[0].Put.Item).toMatchObject({ byUid: "admin-1", byRole: "admin" });
+  });
+
+  it("no history record when nothing changed (same size again)", async () => {
+    load(makeOrder());
+    await change("1 litre");
+    expect(savedItems()).toHaveLength(0);
+  });
+});
