@@ -237,6 +237,15 @@ export interface DeliveryStatusValue {
   note: string | null;
 }
 
+export type ScheduleFrequency = "daily" | "alternate" | "weekdays" | "custom";
+
+export interface OrderSchedule {
+  frequency: ScheduleFrequency;
+  weekdays?: number[];
+  startDate: string;
+  endDate: string;
+}
+
 export interface Order {
   id: string;
   userId: string;
@@ -275,6 +284,8 @@ export interface Order {
   paymentId: string;
   paymentDetails?: Omit<Payment, "paidAt"> & { paidAt?: string | null };
   pricingSnapshot?: OrderPricingSnapshot;
+  schedule?: OrderSchedule;
+  scheduleVersion?: number;
 }
 
 export interface DeliveryScheduleEntry {

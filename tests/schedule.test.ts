@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+import { buildSchedule, businessToday, monthEnd } from "../src/utils/schedule";
+
+// Expected results are the POC worked examples in
+// reports/features/2026-12-17-milk-subscription-schedule/analysis.md section 6.
+// Run also with TZ=UTC: the results must not change.
+const TODAY = "2026-12-17";
+const days = (month: string, list: number[]) =>
+  list.map((d) => `${month}-${String(d).padStart(2, "0")}`);
+const range = (month: string, from: number, to: number) =>
+  days(month, Array.from({ length: to - from + 1 }, (_, i) => from + i));
+
+type Case = {
+  id: string;
+  input: Parameters<typeof buildSchedule>[0];
+  today?: string;
+  dates?: string[];
+  end?: string;
+  periodDays?: number;
+  error?: string;
+  date?: string;
+};
+
+const cases: Case[] = [
+  { id: "P1", input: { startDate: "2026-12-18", frequency: "daily" }, dates: range("2026-12", 18, 31), end: "2026-12-31", periodDays: 14 },
+  { id: "P2", input: { startDate: "2027-01-01", frequency: "daily" }, dates: range("2027-01", 1, 31), periodDays: 31 },
+  { id: "P3", input: { startDate: "2027-04-01", frequency: "daily" }, dates: range("2027-04", 1, 30), periodDays: 30 },
+  { id: "P4", input: { startDate: "2027-02-15", frequency: "daily" }, today: "2027-02-01", dates: range("2027-02", 15, 28), periodDays: 14 },
+  { id: "P5", input: { startDate: "2026-12-31", frequency: "daily" }, dates: ["2026-12-31"], periodDays: 1 },
+  { id: "L1", input: { startDate: "2028-02-01", frequency: "daily" }, today: "2028-01-20", dates: range("2028-02", 1, 29), end: "2028-02-29", periodDays: 29 },
+  { id: "L2", input: { startDate: "2028-02-02", frequency: "alternate" }, today: "2028-01-20", dates: days("2028-02", [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28]), periodDays: 28 },
+  { id: "L3", input: { startDate: "2028-02-29", frequency: "daily" }, today: "2028-02-10", dates: ["2028-02-29"], periodDays: 1 },
+  { id: "L4", input: { startDate: "2027-02-29", frequency: "daily" }, error: "INVALID_DATE" },
+  { id: "A1", input: { startDate: "2026-12-18", frequency: "alternate" }, dates: days("2026-12", [18, 20, 22, 24, 26, 28, 30]), periodDays: 14 },
+  { id: "A2", input: { startDate: "2026-12-19", frequency: "alternate" }, dates: days("2026-12", [19, 21, 23, 25, 27, 29, 31]), periodDays: 13 },
+  { id: "A3", input: { startDate: "2027-01-01", frequency: "alternate" }, dates: days("2027-01", [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]) },
+  { id: "A4", input: { startDate: "2027-04-01", frequency: "alternate" }, dates: days("2027-04", [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29]) },
+  { id: "A5", input: { startDate: "2026-12-30", frequency: "alternate" }, dates: ["2026-12-30"], periodDays: 2 },
+  { id: "W1", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [1, 3, 5] }, dates: days("2026-12", [18, 21, 23, 25, 28, 30]) },
+  { id: "W2", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [2, 4, 6] }, dates: days("2026-12", [19, 22, 24, 26, 29, 31]) },
+  { id: "W3", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [1, 2, 3, 4, 5] }, dates: days("2026-12", [18, 21, 22, 23, 24, 25, 28, 29, 30, 31]) },
+  { id: "W4", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [0, 6] }, dates: days("2026-12", [19, 20, 26, 27]) },
+  { id: "W5", input: { startDate: "2026-12-28", frequency: "weekdays", weekdays: [0] }, error: "EMPTY_SCHEDULE" },
+  { id: "W6", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [] }, error: "NO_WEEKDAYS" },
+  { id: "W7", input: { startDate: "2026-12-18", frequency: "weekdays", weekdays: [7] }, error: "INVALID_WEEKDAY" },
+  { id: "C1", input: { startDate: "2026-12-18", frequency: "custom", dates: days("2026-12", [18, 19, 22, 25, 27, 30]) }, dates: days("2026-12", [18, 19, 22, 25, 27, 30]), periodDays: 14 },
+  { id: "C2", input: { startDate: "2026-12-18", frequency: "custom", dates: ["2026-12-25", "2026-12-19", "2026-12-25"] }, dates: ["2026-12-19", "2026-12-25"] },
+  { id: "C3", input: { startDate: "2026-12-18", frequency: "custom", dates: ["2026-12-20", "2027-01-02"] }, error: "DATE_OUTSIDE_PERIOD", date: "2027-01-02" },
+  { id: "C4", input: { startDate: "2026-12-18", frequency: "custom", dates: ["2026-12-17"] }, error: "DATE_OUTSIDE_PERIOD", date: "2026-12-17" },
+  { id: "E1", input: { startDate: "2026-12-18", frequency: "custom", dates: [] }, error: "EMPTY_SCHEDULE" },
+  { id: "I1", input: { startDate: "2026-12-17", frequency: "daily" }, error: "START_NOT_IN_FUTURE" },
+  { id: "I2", input: { startDate: "2026-12-01", frequency: "daily" }, error: "START_NOT_IN_FUTURE" },
+  { id: "I3", input: { startDate: "2028-01-01", frequency: "daily" }, error: "START_TOO_FAR" },
+  { id: "I4", input: { startDate: "2026-13-01", frequency: "daily" }, error: "INVALID_DATE" },
+  { id: "U1", input: { startDate: "2026-12-18", frequency: "weekly" as never }, error: "UNKNOWN_FREQUENCY" },
+];
+
+describe("buildSchedule (IST business dates)", () => {
+  it.each(cases)("$id", (c) => {
+    const result = buildSchedule(c.input, c.today ?? TODAY);
+    if (c.error) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toBe(c.error);
+        if (c.date) expect(result.date).toBe(c.date);
+      }
+      return;
+    }
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.dates).toEqual(c.dates);
+      expect(result.startDate).toBe(c.input.startDate);
+      if (c.end) expect(result.endDate).toBe(c.end);
+      if (c.periodDays) expect(result.periodDays).toBe(c.periodDays);
+    }
+  });
+
+  it("the example from the plan: alternate from 18 Dec", () => {
+    const r = buildSchedule({ startDate: "2026-12-18", frequency: "alternate" }, TODAY);
+    expect(r).toMatchObject({ ok: true, dates: ["2026-12-18", "2026-12-20", "2026-12-22", "2026-12-24", "2026-12-26", "2026-12-28", "2026-12-30"] });
+  });
+});
+
+describe("businessToday / monthEnd", () => {
+  it("uses the IST calendar date, not the process zone (T1)", () => {
+    expect(businessToday(new Date("2026-12-17T20:00:00Z"))).toBe("2026-12-18");
+    expect(businessToday(new Date("2026-12-17T18:29:00Z"))).toBe("2026-12-17");
+  });
+
+  it("monthEnd returns the last IST day of the month", () => {
+    expect(monthEnd("2026-12-18")).toBe("2026-12-31");
+    expect(monthEnd("2028-02-01")).toBe("2028-02-29");
+    expect(monthEnd("2027-02-10")).toBe("2027-02-28");
+  });
+});

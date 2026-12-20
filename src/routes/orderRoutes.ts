@@ -82,6 +82,19 @@ router.post(
   orderController.placeOneTime,
 );
 
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const scheduleSchema = z.object({
+  startDate: isoDate,
+  frequency: z.enum(["daily", "alternate", "weekdays", "custom"]),
+  weekdays: z
+    .array(z.number().int().min(0).max(6))
+    .min(1)
+    .max(7)
+    .refine((list) => new Set(list).size === list.length)
+    .optional(),
+  dates: z.array(isoDate).min(1).max(31).optional(),
+});
+
 router.post(
   "/recurring",
   authenticate,
@@ -105,6 +118,7 @@ router.post(
           quantityPrices: z.record(z.string(), z.number()),
         })
         .optional(),
+      schedule: scheduleSchema.optional(),
     }),
   }),
   orderController.placeRecurring,
