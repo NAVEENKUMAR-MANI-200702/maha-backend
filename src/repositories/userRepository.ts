@@ -1,6 +1,7 @@
 import { TABLE_NAME } from "../config/dynamodb";
 import {
   Address,
+  PhoneIndexRecord,
   PublicUser,
   sanitizeUser,
   User,
@@ -9,9 +10,11 @@ import {
 import {
   addressKey,
   addressKeys,
+  phoneIndexKey,
   stripDynamoKeys,
   userKeys,
 } from "../models/dynamoKeys";
+import { mediaService } from "../services/mediaService";
 import {
   batchWriteAll,
   getItem,
@@ -21,10 +24,27 @@ import {
   updateItem,
 } from "./baseRepository";
 
+async function toPublicUser(raw: User): Promise<PublicUser> {
+  const pub = sanitizeUser(raw);
+  if (raw.profileImageKey && mediaService.isEnabled()) {
+    const signedUrl = await mediaService.signAvatarUrl(raw.profileImageKey);
+    if (signedUrl) {
+      pub.photoURL = signedUrl;
+      pub.profileImage = signedUrl;
+    }
+  }
+  return pub;
+}
+
 export const userRepository = {
+  async getRawProfileById(uid: string): Promise<User | null> {
+    // Session creation and onboarding immediately read back password and verification writes.
+    return getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" }, true);
+  },
+
   async getProfileById(uid: string): Promise<PublicUser | null> {
-    const user = await getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" });
-    return user ? sanitizeUser(user) : null;
+    const user = await this.getRawProfileById(uid);
+    return user ? toPublicUser(user) : null;
   },
 
   async getUserWithAddresses(uid: string): Promise<PublicUser | null> {
@@ -65,7 +85,7 @@ export const userRepository = {
         ":pk": "ENTITY#USER",
       },
     });
-    return users.map(sanitizeUser);
+    return Promise.all(users.map(toPublicUser));
   },
 
   async listAdmins(): Promise<PublicUser[]> {
@@ -76,7 +96,7 @@ export const userRepository = {
         ":pk": "ROLE#admin",
       },
     });
-    return admins.map(sanitizeUser);
+    return Promise.all(admins.map(toPublicUser));
   },
 
   async createUser(user: User): Promise<PublicUser> {
@@ -101,7 +121,7 @@ export const userRepository = {
       },
       "attribute_not_exists(PK)",
     );
-    return sanitizeUser(record);
+    return toPublicUser(record);
   },
 
   async updateUserFields(
@@ -118,6 +138,7 @@ export const userRepository = {
         | "authProviders"
         | "photoURL"
         | "profileImage"
+        | "profileImageKey"
         | "address"
         | "profileCompleted"
         | "notificationToken"
@@ -180,11 +201,11 @@ export const userRepository = {
       ReturnValues: "ALL_NEW",
     });
 
-    return updated ? sanitizeUser(stripDynamoKeys<User>(updated)) : null;
+    return updated ? toPublicUser(stripDynamoKeys<User>(updated)) : null;
   },
 
   async deleteUserAndRelatedItems(uid: string): Promise<void> {
-    const profile = await this.getProfileById(uid);
+    const profile = await this.getRawProfileById(uid);
     const allUserItems = await queryAll<{ PK: string; SK: string }>(
       {
         KeyConditionExpression: "PK = :pk",
@@ -199,15 +220,25 @@ export const userRepository = {
         DeleteRequest: { Key: { PK: item.PK, SK: item.SK } },
       }));
 
-    if (profile?.phoneVerified && profile.phoneNumber) {
-      deleteRequests.push({
-        DeleteRequest: {
-          Key: { PK: `PHONE#${profile.phoneNumber}`, SK: "OWNER" },
-        },
-      });
+    if (profile?.phoneNumber) {
+      const owner = await getItem<PhoneIndexRecord>(
+        phoneIndexKey(profile.phoneNumber),
+        true,
+      );
+      if (owner ? owner.uid === uid : profile.phoneVerified) {
+        deleteRequests.push({
+          DeleteRequest: {
+            Key: phoneIndexKey(profile.phoneNumber),
+          },
+        });
+      }
     }
 
     await batchWriteAll(deleteRequests);
+
+    if (profile?.profileImageKey) {
+      await mediaService.deleteAvatarImage(profile.profileImageKey);
+    }
   },
 
   async saveAddress(

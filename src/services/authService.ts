@@ -279,12 +279,65 @@ async function createSessionBundle(user: PublicUser) {
   };
 }
 
+async function resolvePhoneOwnerState(phoneNumber: string): Promise<{
+  owner: Awaited<ReturnType<typeof authRepository.getPhoneOwner>>;
+  user: User | null;
+  isActiveVerified: boolean;
+  staleOwnerUid: string | null;
+}> {
+  const owner = await authRepository.getPhoneOwner(phoneNumber);
+  if (!owner) {
+    return {
+      owner: null,
+      user: null,
+      isActiveVerified: false,
+      staleOwnerUid: null,
+    };
+  }
+  if (!owner.verified) {
+    return {
+      owner,
+      user: null,
+      isActiveVerified: false,
+      staleOwnerUid: owner.uid ?? null,
+    };
+  }
+
+  const user = await authRepository.getInternalUserById(owner.uid);
+  const isOrphanOrZombie =
+    !user ||
+    (user.phoneVerified !== true &&
+      !user.phoneNumber &&
+      !user.passwordHash &&
+      user.profileCompleted !== true) ||
+    (user.phoneVerified === true &&
+      Boolean(user.phoneNumber) &&
+      user.phoneNumber !== phoneNumber);
+
+  if (isOrphanOrZombie) {
+    return {
+      owner,
+      user: null,
+      isActiveVerified: false,
+      staleOwnerUid: owner.uid,
+    };
+  }
+
+  return {
+    owner,
+    user,
+    isActiveVerified: true,
+    staleOwnerUid: null,
+  };
+}
+
 export const authService = {
   async checkPhoneAvailability(rawPhone: string, countryCode = "+91") {
     const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    const { owner, user, isActiveVerified } =
+      await resolvePhoneOwnerState(phoneNumber);
 
-    if (!owner) {
+    if (!owner || (!isActiveVerified && owner.verified)) {
       return {
         phoneNumber,
         maskedPhone: maskPhoneNumber(phoneNumber),
@@ -302,7 +355,6 @@ export const authService = {
       };
     }
 
-    const user = await authRepository.getInternalUserById(owner.uid);
     return {
       phoneNumber,
       maskedPhone: maskPhoneNumber(phoneNumber),
@@ -313,9 +365,10 @@ export const authService = {
 
   async signupSendOtp(rawPhone: string, countryCode = "+91", clientIp = "") {
     const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    const { owner, isActiveVerified } =
+      await resolvePhoneOwnerState(phoneNumber);
 
-    if (owner?.verified) {
+    if (isActiveVerified) {
       throw new AppError(
         "This mobile number is already registered. Please log in instead.",
         409,
@@ -326,7 +379,7 @@ export const authService = {
     return issueOtpForPhone({
       purpose: "signup",
       phoneNumber,
-      uid: owner?.uid ?? null,
+      uid: owner && !owner.verified ? owner.uid : null,
       clientIp,
     });
   },
@@ -339,6 +392,8 @@ export const authService = {
     return this.signupSendOtp(rawPhone, countryCode, clientIp);
   },
 
+  // Compatibility for installed clients that set the password after signing in.
+  // New clients use signupVerifyOtp followed by signupComplete.
   async whatsappSignupVerifyOtp(params: {
     phoneNumber: string;
     countryCode?: string;
@@ -346,6 +401,9 @@ export const authService = {
     challengeId?: string;
     clientIp?: string;
   }) {
+    if (env.ALLOW_LEGACY_WHATSAPP_SIGNUP === "false") {
+      throw new AppError("Please update Maha to finish signing up.", 426, "APP_UPDATE_REQUIRED");
+    }
     await enforceRateLimit({
       scope: "ip_otp_verify",
       identifier: params.clientIp || "unknown",
@@ -357,8 +415,9 @@ export const authService = {
       params.phoneNumber,
       params.countryCode ?? "+91",
     );
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (owner?.verified) {
+    const { isActiveVerified, staleOwnerUid } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (isActiveVerified) {
       throw new AppError(
         "This mobile number is already registered. Please log in instead.",
         409,
@@ -402,6 +461,7 @@ export const authService = {
     await authRepository.verifySignupOtpAndCreateUserTransaction({
       user: newUser,
       challengeId: challenge.challengeId ?? params.challengeId ?? null,
+      staleOwnerUid,
       maxAttempts: challenge.maxAttempts,
       nowMs,
       nowIso,
@@ -453,6 +513,7 @@ export const authService = {
     countryCode = "+91",
     otp: string,
     clientIp = "",
+    challengeId?: string,
   ) {
     await enforceRateLimit({
       scope: "ip_otp_verify",
@@ -462,8 +523,8 @@ export const authService = {
     });
 
     const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (owner?.verified) {
+    const { isActiveVerified } = await resolvePhoneOwnerState(phoneNumber);
+    if (isActiveVerified) {
       throw new AppError(
         "This mobile number is already registered. Please log in instead.",
         409,
@@ -471,9 +532,10 @@ export const authService = {
       );
     }
 
-    await verifyChallengeCode({
+    const challenge = await verifyChallengeCode({
       purpose: "signup",
       phoneNumber,
+      challengeId,
       otp,
     });
 
@@ -483,6 +545,9 @@ export const authService = {
     const expiresAt = now + OTP_PROOF_EXPIRY_MS;
 
     await authRepository.consumeOtpAndCreateProof({
+      challengeId: challenge.challengeId,
+      maxAttempts: challenge.maxAttempts,
+      nowMs: now,
       purpose: "signup",
       phoneNumber,
       uid: null,
@@ -549,10 +614,21 @@ export const authService = {
       updatedAt: nowIso,
     };
 
+    const { isActiveVerified, staleOwnerUid } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (isActiveVerified) {
+      throw new AppError(
+        "This mobile number is already registered. Please log in instead.",
+        409,
+        "PHONE_ALREADY_REGISTERED",
+      );
+    }
+
     const proofTokenHash = hashOpaqueToken(params.verificationToken);
     await authRepository.createPhoneUserTransaction({
       user: newUser,
       proofTokenHash,
+      staleOwnerUid,
       nowMs,
       nowIso,
     });
@@ -596,17 +672,9 @@ export const authService = {
         "Too many failed login attempts. Try again in a few minutes or reset your password.",
     });
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (!owner || !owner.verified) {
-      throw new AppError(
-        "No account found with this mobile number. Please sign up to create one.",
-        404,
-        "ACCOUNT_NOT_FOUND",
-      );
-    }
-
-    const userRecord = await authRepository.getInternalUserById(owner.uid);
-    if (!userRecord) {
+    const { isActiveVerified, user: userRecord } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (!isActiveVerified || !userRecord) {
       throw new AppError(
         "No account found with this mobile number. Please sign up to create one.",
         404,
@@ -657,9 +725,10 @@ export const authService = {
     clientIp = "",
   ) {
     const phoneNumber = normalizePhoneToE164(rawPhone, countryCode);
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
+    const { isActiveVerified, user } =
+      await resolvePhoneOwnerState(phoneNumber);
 
-    if (!owner || !owner.verified) {
+    if (!isActiveVerified || !user || !user.phoneVerified || user.phoneNumber !== phoneNumber) {
       throw new AppError(
         "No verified account found for this mobile number.",
         404,
@@ -670,7 +739,7 @@ export const authService = {
     return issueOtpForPhone({
       purpose: "forgot_password",
       phoneNumber,
-      uid: owner.uid,
+      uid: user.uid,
       clientIp,
     });
   },
@@ -701,6 +770,9 @@ export const authService = {
     const expiresAt = now + OTP_PROOF_EXPIRY_MS;
 
     await authRepository.consumeOtpAndCreateProof({
+      challengeId: challenge.challengeId,
+      maxAttempts: challenge.maxAttempts,
+      nowMs: now,
       purpose: "forgot_password",
       phoneNumber,
       uid: challenge.uid ?? null,
@@ -739,8 +811,14 @@ export const authService = {
     }
     assertPasswordStrength(params.password);
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (!owner || !owner.verified) {
+    const { isActiveVerified, user: ownerUser } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (
+      !isActiveVerified ||
+      !ownerUser ||
+      !ownerUser.phoneVerified ||
+      ownerUser.phoneNumber !== phoneNumber
+    ) {
       throw new AppError(
         "No verified account found for this mobile number.",
         404,
@@ -748,7 +826,7 @@ export const authService = {
       );
     }
 
-    const existingUser = await userRepository.getProfileById(owner.uid);
+    const existingUser = await userRepository.getProfileById(ownerUser.uid);
     if (!existingUser) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
@@ -762,7 +840,7 @@ export const authService = {
       : [...providers, "phone"];
 
     await authRepository.resetPasswordTransaction({
-      uid: owner.uid,
+      uid: ownerUser.uid,
       phoneNumber,
       passwordHash,
       authProviders: nextProviders,
@@ -771,7 +849,7 @@ export const authService = {
       nowIso,
     });
 
-    await authRepository.revokeAllRefreshSessions(owner.uid);
+    await authRepository.revokeAllRefreshSessions(ownerUser.uid);
 
     return { reset: true };
   },
@@ -787,14 +865,14 @@ export const authService = {
       params.countryCode ?? "+91",
     );
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (owner && owner.verified && owner.uid !== params.uid) {
-      const ownerUser = await authRepository.getInternalUserById(owner.uid);
+    const { isActiveVerified, user: ownerUser } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (isActiveVerified && ownerUser && ownerUser.uid !== params.uid) {
       throw new AppError(
         "This mobile number is already registered with another account.",
         409,
         "PHONE_ALREADY_IN_USE",
-        { linkRequiresPassword: Boolean(ownerUser?.passwordHash) },
+        { linkRequiresPassword: Boolean(ownerUser.passwordHash) },
       );
     }
 
@@ -832,8 +910,9 @@ export const authService = {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (owner && owner.verified && owner.uid !== params.uid) {
+    const { isActiveVerified, user: ownerUser, staleOwnerUid } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (isActiveVerified && ownerUser && ownerUser.uid !== params.uid) {
       throw new AppError(
         "This mobile number is already linked to another account.",
         409,
@@ -881,6 +960,7 @@ export const authService = {
         currentUser.phoneVerified && currentUser.phoneNumber
           ? currentUser.phoneNumber
           : undefined,
+      staleOwnerUid,
       authProviders: nextProviders,
       passwordHash,
       nowIso,
@@ -949,8 +1029,9 @@ export const authService = {
       params.countryCode ?? "+91",
     );
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (!owner || !owner.verified) {
+    const { isActiveVerified, user: phoneAccount } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (!isActiveVerified || !phoneAccount) {
       throw new AppError(
         "No existing verified account owns this mobile number.",
         404,
@@ -958,8 +1039,7 @@ export const authService = {
       );
     }
 
-    const phoneAccount = await authRepository.getInternalUserById(owner.uid);
-    if (!phoneAccount?.passwordHash) {
+    if (!phoneAccount.passwordHash) {
       throw new AppError(
         "Account linking requires password verification on the existing phone account.",
         400,
@@ -999,22 +1079,22 @@ export const authService = {
       params.countryCode ?? "+91",
     );
 
-    const owner = await authRepository.getPhoneOwner(phoneNumber);
-    if (!owner || !owner.verified) {
+    const { isActiveVerified, user: phoneAccount } =
+      await resolvePhoneOwnerState(phoneNumber);
+    if (!isActiveVerified || !phoneAccount) {
       throw new AppError(
         "No existing verified account owns this mobile number.",
         404,
         "ACCOUNT_NOT_FOUND",
       );
     }
-    if (owner.uid === params.currentUid) {
+    if (phoneAccount.uid === params.currentUid) {
       const me = await userRepository.getUserWithAddresses(params.currentUid);
       if (!me) throw new AppError("User not found", 404, "USER_NOT_FOUND");
       return createSessionBundle(me);
     }
 
-    const phoneAccount = await authRepository.getInternalUserById(owner.uid);
-    if (!phoneAccount?.passwordHash) {
+    if (!phoneAccount.passwordHash) {
       throw new AppError(
         "Account linking requires password verification on the existing phone account.",
         400,
@@ -1056,12 +1136,14 @@ export const authService = {
       ]),
     );
 
-    await userRepository.updateUserFields(owner.uid, {
+    await userRepository.updateUserFields(phoneAccount.uid, {
       authProviders: mergedProviders,
       ...(phoneAccount.email ? {} : { email: currentGoogleUser?.email ?? "" }),
     });
 
-    const linkedProfile = await userRepository.getUserWithAddresses(owner.uid);
+    const linkedProfile = await userRepository.getUserWithAddresses(
+      phoneAccount.uid,
+    );
     if (!linkedProfile) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }

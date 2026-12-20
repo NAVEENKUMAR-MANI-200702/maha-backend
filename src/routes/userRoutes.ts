@@ -30,15 +30,25 @@ const addressBodySchema = z.object({
   setAsDefault: z.boolean().optional(),
 });
 
+const imageDataUriSchema = z
+  .string()
+  .trim()
+  .max(1_500_000, "Profile photo must be 1 MB or smaller")
+  .refine(
+    (val) =>
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
+    "Profile photo must be a valid JPEG, PNG, or WebP image",
+  );
+
 const imageValueSchema = z
   .string()
-  .max(250_000, "Profile photo must be under 180 KB")
+  .max(1_500_000, "Profile photo must be 1 MB or smaller")
   .refine(
     (val) =>
       val === "" ||
       /^https?:\/\/.+$/i.test(val) ||
       /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
-    "Profile photo must be a valid URL or compressed JPEG/PNG image",
+    "Profile photo must be a valid URL or compressed JPEG/PNG/WebP image",
   );
 
 const profileAddressSchema = z.object({
@@ -90,6 +100,18 @@ router.patch(
     }),
   }),
   userController.updateMe,
+);
+
+router.post(
+  "/me/profile-image",
+  authenticate,
+  requireUserProfile,
+  validate({
+    body: z.object({
+      imageDataUri: imageDataUriSchema,
+    }),
+  }),
+  userController.uploadProfileImage,
 );
 
 router.put(

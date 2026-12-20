@@ -87,7 +87,9 @@ router.get(
 
 router.post(
   "/signup/verify-otp",
-  validate({ body: otpVerifySchema }),
+  validate({ body: otpVerifySchema.extend({
+    challengeId: z.string().trim().min(8).max(128).optional(),
+  }) }),
   authController.signupVerifyOtp,
 );
 

@@ -39,6 +39,11 @@ Parameters:
     Type: String
     Default: "test-fixed"
     AllowedValues: ["whatsapp", "test-fixed", "disabled"]
+  AllowLegacyWhatsAppSignup:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Disable after requiring the app version with separate password setup.
   OtpExpiryMinutes:
     Type: Number
     Default: 10
@@ -158,6 +163,29 @@ Resources:
             ReadCapacityUnits: !Ref ReadCapacityUnits
             WriteCapacityUnits: !Ref WriteCapacityUnits
 
+  MahaasMediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "mahaas-${EnvironmentName}-media-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
   MahaasHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -199,6 +227,7 @@ Resources:
           FIREBASE_CLIENT_EMAIL: !Ref FirebaseClientEmail
           FIREBASE_PRIVATE_KEY: !Ref FirebasePrivateKey
           SMS_PROVIDER: !Ref SmsProvider
+          ALLOW_LEGACY_WHATSAPP_SIGNUP: !Ref AllowLegacyWhatsAppSignup
           OTP_EXPIRY_MINUTES: !Ref OtpExpiryMinutes
           WHATSAPP_SSM_PARAM_NAME: !Ref WhatsAppSsmParamName
           META_GRAPH_API_VERSION: !Ref MetaGraphApiVersion
@@ -208,10 +237,18 @@ Resources:
           ENABLE_SMS_FALLBACK: !Ref EnableSmsFallback
           OTP_HMAC_SECRET: !Ref OtpHmacSecret
           AUTH_TOKEN_SECRET: !Ref AuthTokenSecret
+          MEDIA_S3_BUCKET: !Ref MahaasMediaBucket
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref MahaasTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub "${MahaasMediaBucket.Arn}/avatars/*"
         - !If
           - HasWhatsAppSsmParam
           - Statement:
@@ -244,3 +281,6 @@ Outputs:
   DynamoDBTableArn:
     Description: Provisioned DynamoDB table ARN
     Value: !GetAtt MahaasTable.Arn
+  MediaBucketName:
+    Description: Private S3 bucket for encrypted user profile images
+    Value: !Ref MahaasMediaBucket

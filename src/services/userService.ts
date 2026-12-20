@@ -3,12 +3,53 @@ import { AppError } from "../middleware/errorHandler";
 import {
   AuthProvider,
   PublicUser,
+  needsPhonePassword,
   User,
   UserAddressProfile,
   UserRole,
 } from "../models/domain";
 import { userRepository } from "../repositories/userRepository";
-import { tryNormalizePhoneToE164 } from "../utils/phone";
+import { mediaService } from "./mediaService";
+
+async function resolveProfileImageUpdates(
+  uid: string,
+  existingRaw: User | null,
+  incomingImage: string | undefined,
+): Promise<Partial<Pick<User, "photoURL" | "profileImage" | "profileImageKey">>> {
+  if (incomingImage === undefined) {
+    return {};
+  }
+  const trimmed = incomingImage.trim();
+  const previousKey = existingRaw?.profileImageKey ?? null;
+
+  if (trimmed === "") {
+    if (previousKey) {
+      await mediaService.deleteAvatarImage(previousKey);
+    }
+    return { photoURL: "", profileImage: "", profileImageKey: null };
+  }
+
+  if (trimmed.startsWith("data:image/")) {
+    if (mediaService.isEnabled()) {
+      const uploaded = await mediaService.uploadAvatarImage({
+        uid,
+        imageDataUri: trimmed,
+        previousKey,
+      });
+      return { photoURL: "", profileImage: "", profileImageKey: uploaded.key };
+    }
+    return { photoURL: trimmed, profileImage: trimmed, profileImageKey: null };
+  }
+
+  if (previousKey && mediaService.isSignedUrlForKey(trimmed, previousKey)) {
+    return {};
+  }
+
+  if (previousKey) {
+    await mediaService.deleteAvatarImage(previousKey);
+  }
+  return { photoURL: trimmed, profileImage: trimmed, profileImageKey: null };
+}
 
 export const userService = {
   async bootstrapOrGetMe(params: {
@@ -56,11 +97,12 @@ export const userService = {
     }
 
     const provider: AuthProvider = params.provider ?? "google";
+    if (provider === "phone" || params.uid.startsWith("phone_")) {
+      throw new AppError("User account not found", 404, "USER_NOT_FOUND");
+    }
+
     // Google/Apple phone hints are never treated as verified until OTP-confirmed.
-    const hintPhone =
-      provider === "phone"
-        ? tryNormalizePhoneToE164(params.phoneNumber) ?? ""
-        : "";
+    const hintPhone = "";
 
     const newUser: User = {
       id: params.uid,
@@ -148,13 +190,47 @@ export const userService = {
     } else if (updates.name !== undefined && updates.fullName === undefined) {
       normalizedUpdates.fullName = updates.name;
     }
-    if (updates.profileImage !== undefined && updates.photoURL === undefined) {
-      normalizedUpdates.photoURL = updates.profileImage;
-    } else if (updates.photoURL !== undefined && updates.profileImage === undefined) {
-      normalizedUpdates.profileImage = updates.photoURL;
+
+    const incomingImage =
+      updates.profileImage !== undefined ? updates.profileImage : updates.photoURL;
+    if (incomingImage !== undefined) {
+      const existingRaw = await userRepository.getRawProfileById(uid);
+      if (!existingRaw) {
+        throw new AppError("User not found", 404, "USER_NOT_FOUND");
+      }
+      const imageUpdates = await resolveProfileImageUpdates(
+        uid,
+        existingRaw,
+        incomingImage,
+      );
+      delete normalizedUpdates.photoURL;
+      delete normalizedUpdates.profileImage;
+      Object.assign(normalizedUpdates, imageUpdates);
     }
 
     const updated = await userRepository.updateUserFields(uid, normalizedUpdates);
+    if (!updated) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+    const addresses = await userRepository.getAddresses(uid);
+    return { ...updated, addresses };
+  },
+
+  async uploadMyProfileImage(
+    uid: string,
+    imageDataUri: string,
+  ): Promise<PublicUser> {
+    const existingRaw = await userRepository.getRawProfileById(uid);
+    if (!existingRaw) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const imageUpdates = await resolveProfileImageUpdates(
+      uid,
+      existingRaw,
+      imageDataUri,
+    );
+    const updated = await userRepository.updateUserFields(uid, imageUpdates);
     if (!updated) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
@@ -170,12 +246,15 @@ export const userService = {
       address: UserAddressProfile;
     },
   ): Promise<PublicUser> {
-    const existing = await userRepository.getUserWithAddresses(uid);
+    const [existing, existingRaw] = await Promise.all([
+      userRepository.getUserWithAddresses(uid),
+      userRepository.getRawProfileById(uid),
+    ]);
     if (!existing) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
 
-    if (!existing.phoneVerified) {
+    if (!existing.phoneVerified || !existing.phoneNumber) {
       throw new AppError(
         "Please verify your mobile number with OTP before completing your profile.",
         403,
@@ -183,11 +262,16 @@ export const userService = {
       );
     }
 
+    if (needsPhonePassword(existing)) {
+      throw new AppError("Create a password before completing your profile.", 403, "PASSWORD_REQUIRED");
+    }
+
     const cleanName = input.fullName.trim();
-    const nextPhoto =
-      input.profileImage !== undefined
-        ? input.profileImage.trim()
-        : existing.profileImage || existing.photoURL || "";
+    const imageUpdates = await resolveProfileImageUpdates(
+      uid,
+      existingRaw,
+      input.profileImage,
+    );
 
     const normalizedAddress: UserAddressProfile = {
       houseNumber: input.address.houseNumber.trim(),
@@ -203,8 +287,7 @@ export const userService = {
     const updated = await userRepository.updateUserFields(uid, {
       name: cleanName,
       fullName: cleanName,
-      photoURL: nextPhoto,
-      profileImage: nextPhoto,
+      ...imageUpdates,
       address: normalizedAddress,
       profileCompleted: true,
     });

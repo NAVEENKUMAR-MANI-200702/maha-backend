@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { env } from "../src/config/env";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { getWhatsAppConfig, resetWhatsAppConfigCache } from "../src/config/ssmConfig";
@@ -42,18 +43,13 @@ function createStrictDynamoStore() {
     if (!cond) return true;
     if (cond === "attribute_not_exists(PK)") return !existing;
     if (cond === "attribute_exists(PK)") return Boolean(existing);
-    if (cond === "attribute_not_exists(PK) OR verified = :falseVal") {
-      return !existing || existing.verified === values?.[":falseVal"];
-    }
-    if (
-      cond ===
-      "attribute_not_exists(PK) OR #ownerUid = :uid OR verified = :falseVal"
-    ) {
+    if (cond.startsWith("attribute_not_exists(PK) OR verified = :falseVal")) {
+      if (!existing || existing.verified === values?.[":falseVal"]) {
+        return true;
+      }
       const ownerAttr = names?.["#ownerUid"] ?? "uid";
-      return (
-        !existing ||
-        existing[ownerAttr] === values?.[":uid"] ||
-        existing.verified === values?.[":falseVal"]
+      return Object.entries(values ?? {}).some(
+        ([k, v]) => k.startsWith(":allowedUid") && existing[ownerAttr] === v,
       );
     }
     if (cond === "#c < :limit") {
@@ -411,7 +407,7 @@ describe("Meta WhatsApp Cloud API OTP Integration & AWS SSM Config", () => {
     expect(codes.size).toBeGreaterThan(1);
   });
 
-  it("sends otp_auth + copy_code via Meta Cloud API, verifies OTP -> creates user session for profile setup, and allows password-only subsequent logins", async () => {
+  it("sends otp_auth + copy_code via Meta Cloud API, verifies OTP -> requires a password before issuing a session, and allows password-only subsequent logins", async () => {
     const sendRes = await request(app)
       .post("/api/auth/whatsapp/send-otp")
       .send({ phoneNumber: "9600900258", countryCode: "+91" });
@@ -463,32 +459,42 @@ describe("Meta WhatsApp Cloud API OTP Integration & AWS SSM Config", () => {
     expect(storedChallenge!.otpHash).toBeTruthy();
     expect(JSON.stringify(storedChallenge)).not.toContain(otp);
 
-    // Verify OTP -> directly issues verified user + tokens ready for /profile-setup
-    const verifyRes = await request(app)
-      .post("/api/auth/whatsapp/verify-otp")
-      .send({
-        phoneNumber: "9600900258",
-        countryCode: "+91",
-        otp,
-        challengeId: sendRes.body.data.challengeId,
-      });
+    const challenge = {
+      phoneNumber: "9600900258", countryCode: "+91", otp,
+      challengeId: sendRes.body.data.challengeId,
+    };
+    const verify = (body = challenge) => request(app).post("/api/auth/signup/verify-otp").send(body);
+    const stale = await verify({ ...challenge, challengeId: "outdated-challenge" });
+    expect(stale.body.error.code).toBe("OTP_CHALLENGE_MISMATCH");
 
-    expect(verifyRes.status).toBe(200);
-    const { accessToken, refreshToken, user } = verifyRes.body.data;
+    const results = await Promise.all([verify(), verify()]);
+    expect(results.filter(result => result.status === 200)).toHaveLength(1);
+    const proof = results.find(result => result.status === 200)!.body.data;
+    expect(proof).toEqual({
+      phoneNumber: "+919600900258", maskedPhone: expect.any(String),
+      phoneVerified: true, expiresInSeconds: 600, verificationToken: expect.any(String),
+    });
+    expect([...store.table.keys()].some(key => /^(USER|PHONE)#/.test(key))).toBe(false);
+
+    const complete = () => request(app).post("/api/auth/signup/complete").send({
+      phoneNumber: proof.phoneNumber, verificationToken: proof.verificationToken,
+      password: "Dairy@2026!", confirmPassword: "Dairy@2026!",
+    });
+    const completed = await complete();
+    expect(completed.status).toBe(201);
+    const { accessToken, refreshToken, user } = completed.body.data;
     expect(accessToken).toBeTruthy();
     expect(refreshToken).toBeTruthy();
-    expect(user.phoneNumber).toBe("+919600900258");
-    expect(user.phoneVerified).toBe(true);
-    expect(user.profileCompleted).toBe(false);
-    expect(user.hasPassword).toBe(false);
-
-    // Set login password from profile page -> subsequent logins use password without OTP
-    const setPwRes = await request(app)
-      .post("/api/auth/password/set")
-      .set("Authorization", `Bearer ${accessToken}`)
-      .send({ password: "Dairy@2026!", confirmPassword: "Dairy@2026!" });
-    expect(setPwRes.status).toBe(200);
-    expect(setPwRes.body.data.hasPassword).toBe(true);
+    expect(user).toMatchObject({
+      phoneVerified: true, hasPassword: true, profileCompleted: false, phoneNumber: proof.phoneNumber,
+    });
+    expect((await complete()).status).toBe(409);
+    for (const route of ["one-time", "recurring"]) {
+      const order = await request(app).post("/api/orders/" + route)
+        .set("Authorization", "Bearer " + accessToken).send({});
+      expect(order.status).toBe(403);
+      expect(order.body.error.code).toBe("PROFILE_INCOMPLETE");
+    }
 
     // Already-registered user trying signup OTP gets 409 without calling Meta API
     const dupRes = await request(app)
@@ -505,6 +511,50 @@ describe("Meta WhatsApp Cloud API OTP Integration & AWS SSM Config", () => {
     expect(loginRes.status).toBe(200);
     expect(loginRes.body.data.user.uid).toBe(user.uid);
     expect(capturedPayloads).toHaveLength(1);
+  });
+
+  it("can retire the legacy endpoint without consuming the OTP or granting a session", async () => {
+    const phoneNumber = "9876501234";
+    const sent = await request(app).post("/api/auth/whatsapp/send-otp").send({ phoneNumber });
+    const challenge = { phoneNumber, challengeId: sent.body.data.challengeId, otp: extractLastOtpSent() };
+    const before = env.ALLOW_LEGACY_WHATSAPP_SIGNUP;
+    try {
+      env.ALLOW_LEGACY_WHATSAPP_SIGNUP = "false";
+      const legacy = await request(app).post("/api/auth/whatsapp/verify-otp").send(challenge);
+      expect(legacy.status).toBe(426);
+      const verified = await request(app).post("/api/auth/signup/verify-otp").send(challenge);
+      expect(verified.body.data.verificationToken).toBeTruthy();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 601_000);
+      const expired = await request(app).post("/api/auth/signup/complete").send({
+        phoneNumber, verificationToken: verified.body.data.verificationToken,
+        password: "Dairy@2026!", confirmPassword: "Dairy@2026!",
+      });
+      expect(expired.body.error.code).toBe("INVALID_OR_EXPIRED_VERIFICATION");
+      expect([...store.table.keys()].some(key => /^(USER|PHONE)#/.test(key))).toBe(false);
+    } finally {
+      env.ALLOW_LEGACY_WHATSAPP_SIGNUP = before;
+    }
+  });
+
+  it("requires password recovery before legacy phone-only customers can finish setup", async () => {
+    const phoneNumber = "9876501234";
+    const sent = await request(app).post("/api/auth/whatsapp/send-otp").send({ phoneNumber });
+    const legacy = await request(app).post("/api/auth/whatsapp/verify-otp").send({
+      phoneNumber, challengeId: sent.body.data.challengeId, otp: extractLastOtpSent(),
+    });
+    const bearer = "Bearer " + legacy.body.data.accessToken;
+    const profile = {
+      fullName: "Test Customer",
+      address: { houseNumber: "23", street: "Main", locality: "Town", city: "Coimbatore",
+        district: "Coimbatore", state: "Tamil Nadu", country: "India", postalCode: "641018" },
+    };
+    const save = () => request(app).put("/api/users/me/profile").set("Authorization", bearer).send(profile);
+    expect((await save()).body.error.code).toBe("PASSWORD_REQUIRED");
+    const recovery = await request(app).post("/api/auth/password/set").set("Authorization", bearer)
+      .send({ password: "Dairy@2026!", confirmPassword: "Dairy@2026!" });
+    expect(recovery.body.data.hasPassword).toBe(true);
+    expect((await save()).body.data.profileCompleted).toBe(true);
   });
 
   it("keeps OTP valid until 10 minutes and rejects expired OTP after 10 minutes", async () => {
@@ -763,5 +813,113 @@ describe("Meta WhatsApp Cloud API OTP Integration & AWS SSM Config", () => {
     expect(confirmRes.status).toBe(200);
     expect(confirmRes.body.data.phoneVerified).toBe(true);
     expect(confirmRes.body.data.authProviders).toEqual(["google"]);
+  });
+
+  it("cleanly deletes account and re-registers the same phone, blocks ghost bootstrap resurrection, and recovers orphaned phone indexes", async () => {
+    vi.spyOn(firebaseAdmin, "deleteFirebaseAuthUser").mockResolvedValue(
+      undefined as never,
+    );
+
+    // 1. Register first account via WhatsApp OTP + set password
+    const send1 = await request(app)
+      .post("/api/auth/whatsapp/send-otp")
+      .send({ phoneNumber: "9345579707" });
+    expect(send1.status).toBe(200);
+
+    const verify1 = await request(app)
+      .post("/api/auth/whatsapp/verify-otp")
+      .send({
+        phoneNumber: "9345579707",
+        otp: extractLastOtpSent(),
+        challengeId: send1.body.data.challengeId,
+      });
+    expect(verify1.status).toBe(200);
+    const uid1 = verify1.body.data.user.uid;
+    const tok1 = verify1.body.data.accessToken;
+
+    const pw1 = await request(app)
+      .post("/api/auth/password/set")
+      .set("Authorization", `Bearer ${tok1}`)
+      .send({ password: "Password@123", confirmPassword: "Password@123" });
+    expect(pw1.status).toBe(200);
+
+    // 2. Delete account -> clears USER# and PHONE# index
+    const delRes = await request(app)
+      .delete("/api/users/me")
+      .set("Authorization", `Bearer ${tok1}`);
+    expect(delRes.status).toBe(200);
+    expect(store.table.has("PHONE#+919345579707|OWNER")).toBe(false);
+
+    // 3. Stale token calling /bootstrap after deletion must NOT resurrect ghost unverified phone user
+    vi.spyOn(firebaseAdmin, "verifyFirebaseIdToken").mockResolvedValue({
+      uid: uid1,
+      phone_number: "",
+    } as never);
+    const zombieBootstrap = await request(app)
+      .post("/api/users/bootstrap")
+      .set("Authorization", "Bearer stale-custom-token")
+      .send({ provider: "phone" });
+    expect(zombieBootstrap.status).toBe(404);
+    expect(store.table.has(`USER#${uid1}|PROFILE`)).toBe(false);
+
+    // 4. Simulate pre-fix corrupted orphan PHONE# pointing to a zombie unverified user
+    store.table.set(`USER#${uid1}|PROFILE`, {
+      PK: `USER#${uid1}`,
+      SK: "PROFILE",
+      id: uid1,
+      uid: uid1,
+      phoneNumber: "",
+      phoneVerified: false,
+      passwordHash: null,
+      profileCompleted: false,
+      authProviders: ["phone"],
+      role: "user",
+    });
+    store.table.set("PHONE#+919345579707|OWNER", {
+      PK: "PHONE#+919345579707",
+      SK: "OWNER",
+      entityType: "PHONE_INDEX",
+      phoneNumber: "+919345579707",
+      uid: uid1,
+      verified: true,
+    });
+
+    // Phone check treats orphaned/zombie record as available instead of forcing Forgot Password
+    const checkRes = await request(app)
+      .post("/api/auth/phone/check")
+      .send({ phoneNumber: "9345579707" });
+    expect(checkRes.status).toBe(200);
+    expect(checkRes.body.data.status).toBe("available");
+    expect(checkRes.body.data.hasPassword).toBe(false);
+
+    // Forgot password must reject cleanly instead of issuing a resetToken doomed to fail
+    const forgotBlocked = await request(app)
+      .post("/api/auth/forgot-password/send-otp")
+      .send({ phoneNumber: "9345579707" });
+    expect(forgotBlocked.status).toBe(404);
+
+    // New WhatsApp signup reclaims PHONE# index cleanly and allows setting password
+    const send2 = await request(app)
+      .post("/api/auth/whatsapp/send-otp")
+      .send({ phoneNumber: "9345579707" });
+    expect(send2.status).toBe(200);
+
+    const verify2 = await request(app)
+      .post("/api/auth/whatsapp/verify-otp")
+      .send({
+        phoneNumber: "9345579707",
+        otp: extractLastOtpSent(),
+        challengeId: send2.body.data.challengeId,
+      });
+    expect(verify2.status).toBe(200);
+    expect(verify2.body.data.user.uid).not.toBe(uid1);
+    expect(verify2.body.data.user.phoneVerified).toBe(true);
+
+    const pw2 = await request(app)
+      .post("/api/auth/password/set")
+      .set("Authorization", `Bearer ${verify2.body.data.accessToken}`)
+      .send({ password: "Password@456", confirmPassword: "Password@456" });
+    expect(pw2.status).toBe(200);
+    expect(pw2.body.data.hasPassword).toBe(true);
   });
 });

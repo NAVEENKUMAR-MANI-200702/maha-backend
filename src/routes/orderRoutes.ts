@@ -3,6 +3,7 @@ import { z } from "zod";
 import { orderController } from "../controllers/orderController";
 import { authenticate } from "../middleware/auth";
 import {
+  requireCompletedCustomer,
   requireNotBlocked,
   requireRole,
   requireSelfOrAdmin,
@@ -70,6 +71,7 @@ router.post(
   authenticate,
   requireUserProfile,
   requireNotBlocked,
+  requireCompletedCustomer,
   validate({
     body: z.object({
       orderItems: z.array(orderItemSchema).min(1),
@@ -100,6 +102,7 @@ router.post(
   authenticate,
   requireUserProfile,
   requireNotBlocked,
+  requireCompletedCustomer,
   validate({
     body: z.object({
       orderItems: z.array(orderItemSchema).min(1),

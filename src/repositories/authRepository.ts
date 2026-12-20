@@ -52,6 +52,42 @@ function isConditionalFailure(error: unknown): boolean {
   );
 }
 
+function buildPhoneClaimCondition(
+  allowedOwnerUids: (string | null | undefined)[] = [],
+): {
+  ConditionExpression: string;
+  ExpressionAttributeNames?: Record<string, string>;
+  ExpressionAttributeValues: Record<string, unknown>;
+} {
+  const validUids = Array.from(
+    new Set(allowedOwnerUids.filter((id): id is string => Boolean(id))),
+  );
+  if (validUids.length === 0) {
+    return {
+      ConditionExpression: "attribute_not_exists(PK) OR verified = :falseVal",
+      ExpressionAttributeValues: {
+        ":falseVal": false,
+      },
+    };
+  }
+
+  const values: Record<string, unknown> = { ":falseVal": false };
+  const ownerChecks = validUids.map((uid, idx) => {
+    const placeholder = `:allowedUid${idx}`;
+    values[placeholder] = uid;
+    return `#ownerUid = ${placeholder}`;
+  });
+  return {
+    ConditionExpression: [
+      "attribute_not_exists(PK)",
+      "verified = :falseVal",
+      ...ownerChecks,
+    ].join(" OR "),
+    ExpressionAttributeNames: { "#ownerUid": "uid" },
+    ExpressionAttributeValues: values,
+  };
+}
+
 export const authRepository = {
   async getInternalUserById(uid: string): Promise<User | null> {
     return getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" }, true);
@@ -206,6 +242,9 @@ export const authRepository = {
   },
 
   async consumeOtpAndCreateProof(params: {
+    challengeId?: string;
+    maxAttempts: number;
+    nowMs: number;
     purpose: OtpPurpose;
     phoneNumber: string;
     uid?: string | null;
@@ -222,8 +261,15 @@ export const authRepository = {
             Key: otpChallengeKey(params.purpose, params.phoneNumber),
             UpdateExpression: "SET consumedAt = :consumedAt",
             ConditionExpression:
-              "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
+              "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal) " +
+              "AND purpose = :purpose AND phoneNumber = :phone AND expiresAt > :nowMs AND attempts < :maxAttempts " +
+              (params.challengeId ? "AND challengeId = :challengeId" : "AND attribute_not_exists(challengeId)"),
             ExpressionAttributeValues: {
+              ":purpose": params.purpose,
+              ":phone": params.phoneNumber,
+              ":nowMs": params.nowMs,
+              ":maxAttempts": params.maxAttempts,
+              ...(params.challengeId ? { ":challengeId": params.challengeId } : {}),
               ":consumedAt": params.nowIso,
               ":nullVal": null,
             },
@@ -288,9 +334,11 @@ export const authRepository = {
   async createPhoneUserTransaction(params: {
     user: User;
     proofTokenHash: string;
+    staleOwnerUid?: string | null;
     nowMs: number;
     nowIso: string;
   }): Promise<void> {
+    const phoneClaim = buildPhoneClaimCondition([params.staleOwnerUid]);
     try {
       await transactWrite([
         {
@@ -335,18 +383,14 @@ export const authRepository = {
               createdAt: params.nowIso,
               updatedAt: params.nowIso,
             } satisfies PhoneIndexRecord & Record<string, unknown>,
-            ConditionExpression:
-              "attribute_not_exists(PK) OR verified = :falseVal",
-            ExpressionAttributeValues: {
-              ":falseVal": false,
-            },
+            ...phoneClaim,
           },
         },
       ]);
     } catch (error) {
       if (isConditionalFailure(error)) {
         const owner = await this.getPhoneOwner(params.user.phoneNumber);
-        if (owner?.verified) {
+        if (owner?.verified && owner.uid !== params.staleOwnerUid) {
           throw new AppError(
             "This mobile number is already registered. Please log in instead.",
             409,
@@ -366,10 +410,12 @@ export const authRepository = {
   async verifySignupOtpAndCreateUserTransaction(params: {
     user: User;
     challengeId?: string | null;
+    staleOwnerUid?: string | null;
     maxAttempts: number;
     nowMs: number;
     nowIso: string;
   }): Promise<void> {
+    const phoneClaim = buildPhoneClaimCondition([params.staleOwnerUid]);
     const condParts = [
       "attribute_exists(PK)",
       "(attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
@@ -428,18 +474,14 @@ export const authRepository = {
               createdAt: params.nowIso,
               updatedAt: params.nowIso,
             } satisfies PhoneIndexRecord & Record<string, unknown>,
-            ConditionExpression:
-              "attribute_not_exists(PK) OR verified = :falseVal",
-            ExpressionAttributeValues: {
-              ":falseVal": false,
-            },
+            ...phoneClaim,
           },
         },
       ]);
     } catch (error) {
       if (isConditionalFailure(error)) {
         const owner = await this.getPhoneOwner(params.user.phoneNumber);
-        if (owner?.verified) {
+        if (owner?.verified && owner.uid !== params.staleOwnerUid) {
           throw new AppError(
             "This mobile number is already registered. Please log in instead.",
             409,
@@ -460,6 +502,7 @@ export const authRepository = {
     uid: string;
     phoneNumber: string;
     previousPhoneNumber?: string;
+    staleOwnerUid?: string | null;
     authProviders: AuthProvider[];
     passwordHash?: string;
     nowIso: string;
@@ -487,6 +530,10 @@ export const authRepository = {
       exprValues[":pwHash"] = params.passwordHash;
     }
 
+    const phoneClaim = buildPhoneClaimCondition([
+      params.uid,
+      params.staleOwnerUid,
+    ]);
     const transactItems: any[] = [
       {
         Update: {
@@ -508,13 +555,7 @@ export const authRepository = {
             createdAt: params.nowIso,
             updatedAt: params.nowIso,
           } satisfies PhoneIndexRecord & Record<string, unknown>,
-          ConditionExpression:
-            "attribute_not_exists(PK) OR #ownerUid = :uid OR verified = :falseVal",
-          ExpressionAttributeNames: { "#ownerUid": "uid" },
-          ExpressionAttributeValues: {
-            ":uid": params.uid,
-            ":falseVal": false,
-          },
+          ...phoneClaim,
         },
       },
     ];
@@ -595,6 +636,19 @@ export const authRepository = {
       ]);
     } catch (error) {
       if (isConditionalFailure(error)) {
+        const reasons = (
+          error as { CancellationReasons?: { Code?: string }[] }
+        )?.CancellationReasons;
+        if (
+          reasons?.[0]?.Code === "None" &&
+          reasons?.[1]?.Code === "ConditionalCheckFailed"
+        ) {
+          throw new AppError(
+            "No verified account found for this mobile number.",
+            404,
+            "ACCOUNT_NOT_FOUND",
+          );
+        }
         throw new AppError(
           "Password reset token is invalid or expired. Please request a new OTP.",
           400,

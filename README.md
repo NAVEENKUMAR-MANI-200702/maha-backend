@@ -21,6 +21,15 @@ Standalone Node.js + TypeScript + Express REST API backed by **AWS DynamoDB** (`
    npm run dev
    ```
 
+## Customer signup rollout
+
+1. Deploy the API with WhatsApp configured and `AllowLegacyWhatsAppSignup=true` in SAM (the default). The equivalent environment setting is `ALLOW_LEGACY_WHATSAPP_SIGNUP`.
+2. Release the app with a version higher than the previous build. New clients send and resend through `/api/auth/whatsapp`, then submit the latest challenge ID, number and code to `POST /api/auth/signup/verify-otp`. The result is a single-use proof valid for ten minutes. Only `POST /api/auth/signup/complete` with the proof and confirmed password starts a session.
+3. Check new signup, an interrupted signup, existing phone login and Google mobile verification on staging. Verify that incomplete customers receive `403 PROFILE_INCOMPLETE` on both order creation endpoints. Monitor failed verification, signup completion and profile saves without logging codes, passwords or tokens.
+4. After clients have migrated, use the app's `non_dismissable` minimum version setting and deploy `AllowLegacyWhatsAppSignup=false`. The old `POST /api/auth/whatsapp/verify-otp` will return `426 APP_UPDATE_REQUIRED`. Re-enable the switch if an older build must be supported again.
+
+Existing phone-only accounts without passwords can set one in an authenticated session or use WhatsApp password recovery when signed out. No account deletion or database migration is needed.
+
 ## Run locally without AWS
 
 Everything runs on this PC against Amazon DynamoDB Local (needs Java 17 or newer). The scripts in `scripts/local/` force a fake AWS key, the endpoint `http://127.0.0.1:8000` and a table starting with `maha-local`, and refuse to run otherwise. Never use plain `npm run dev` for this: it defaults to the staging table.

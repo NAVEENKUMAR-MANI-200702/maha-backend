@@ -51,6 +51,18 @@ export const userController = {
     }
   },
 
+  async uploadProfileImage(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = await userService.uploadMyProfileImage(
+        req.auth!.uid,
+        req.body.imageDataUri,
+      );
+      res.json({ data: user });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async deleteMe(req: Request, res: Response, next: NextFunction) {
     try {
       await userService.deleteAccount(req.auth!.uid);

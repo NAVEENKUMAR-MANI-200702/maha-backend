@@ -123,18 +123,13 @@ function createInMemoryDynamoStore() {
     if (!cond) return true;
     if (cond === "attribute_not_exists(PK)") return !existing;
     if (cond === "attribute_exists(PK)") return Boolean(existing);
-    if (cond === "attribute_not_exists(PK) OR verified = :falseVal") {
-      return !existing || existing.verified === values?.[":falseVal"];
-    }
-    if (
-      cond ===
-      "attribute_not_exists(PK) OR #ownerUid = :uid OR verified = :falseVal"
-    ) {
+    if (cond.startsWith("attribute_not_exists(PK) OR verified = :falseVal")) {
+      if (!existing || existing.verified === values?.[":falseVal"]) {
+        return true;
+      }
       const ownerAttr = names?.["#ownerUid"] ?? "uid";
-      return (
-        !existing ||
-        existing[ownerAttr] === values?.[":uid"] ||
-        existing.verified === values?.[":falseVal"]
+      return Object.entries(values ?? {}).some(
+        ([k, v]) => k.startsWith(":allowedUid") && existing[ownerAttr] === v,
       );
     }
     if (cond === "#c < :limit") {

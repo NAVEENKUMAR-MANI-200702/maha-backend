@@ -178,7 +178,10 @@ describe("Express API routes", () => {
       email: "u@example.com",
       notificationToken: "",
       role,
-      phoneNumber: "",
+      phoneNumber: "+919876543210",
+      phoneVerified: true,
+      profileCompleted: true,
+      hasPassword: true,
       photoURL: "",
       isBlocked,
     });

@@ -88,6 +88,7 @@ export interface User {
   hasPassword?: boolean;
   photoURL: string;
   profileImage?: string;
+  profileImageKey?: string | null;
   address?: UserAddressProfile | null;
   profileCompleted?: boolean;
   isBlocked: boolean;
@@ -98,7 +99,15 @@ export interface User {
   addresses?: Address[];
 }
 
-export type PublicUser = Omit<User, "passwordHash">;
+export type PublicUser = Omit<User, "passwordHash" | "profileImageKey">;
+
+export function needsPhonePassword(user: PublicUser): boolean {
+  return user.role === "user" && user.phoneVerified === true &&
+    (user.uid.startsWith("phone_") ||
+      (user.authProviders?.includes("phone") === true &&
+       !user.authProviders.some(provider => provider === "google" || provider === "apple"))) &&
+    user.hasPassword !== true;
+}
 
 export interface PhoneIndexRecord {
   phoneNumber: string;
@@ -169,7 +178,7 @@ export interface RefreshSessionRecord {
 }
 
 export function sanitizeUser(user: User): PublicUser {
-  const { passwordHash, ...rest } = user;
+  const { passwordHash, profileImageKey: _internalKey, ...rest } = user;
   const fullName = rest.fullName ?? rest.name ?? "";
   const profileImage = rest.profileImage ?? rest.photoURL ?? "";
   return {

@@ -103,6 +103,7 @@ export const authController = {
         req.body.countryCode,
         req.body.otp,
         getClientIp(req),
+        req.body.challengeId,
       );
       res.json({ data: result });
     } catch (error) {

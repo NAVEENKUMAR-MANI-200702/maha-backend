@@ -16,6 +16,7 @@ const envSchema = z.object({
   FIREBASE_CLIENT_EMAIL: z.string().optional(),
   FIREBASE_PRIVATE_KEY: z.string().optional(),
   SMS_PROVIDER: z.enum(["whatsapp", "test-fixed", "disabled"]).default("test-fixed"),
+  ALLOW_LEGACY_WHATSAPP_SIGNUP: z.enum(["true", "false"]).default("true"),
   OTP_EXPIRY_MINUTES: z.coerce.number().int().min(1).max(30).default(10),
   WHATSAPP_SSM_PARAM_NAME: z.string().optional(),
   META_GRAPH_API_VERSION: z.string().trim().min(1).default("v21.0"),
@@ -32,6 +33,7 @@ const envSchema = z.object({
   ENABLE_SMS_FALLBACK: z.enum(["true", "false"]).default("false"),
   OTP_HMAC_SECRET: z.string().optional(),
   AUTH_TOKEN_SECRET: z.string().optional(),
+  MEDIA_S3_BUCKET: z.string().trim().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
