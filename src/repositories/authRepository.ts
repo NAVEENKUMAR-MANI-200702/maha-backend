@@ -1,247 +1,79 @@
-import { ConditionalCheckFailedException } from "@aws-sdk/client-dynamodb";
-import { TABLE_NAME } from "../config/dynamodb";
+import { ClientSession } from "mongodb";
+import { collection, withTransaction } from "../config/mongodb";
 import { AppError } from "../middleware/errorHandler";
-import {
-  AuthProvider,
-  OtpChallengeRecord,
-  OtpDeliveryStatus,
-  OtpProofRecord,
-  OtpPurpose,
-  PhoneIndexRecord,
-  RefreshSessionRecord,
-  User,
-  WhatsappMessageStatusRecord,
-} from "../models/domain";
-import {
-  otpChallengeKey,
-  otpChallengeKeys,
-  otpProofKey,
-  otpProofKeys,
-  phoneIndexKey,
-  phoneIndexKeys,
-  rateLimitKey,
-  rateLimitKeys,
-  refreshSessionKey,
-  refreshSessionKeys,
-  userKeys,
-  whatsappMessageStatusKey,
-  whatsappMessageStatusKeys,
-} from "../models/dynamoKeys";
-import {
-  batchWriteAll,
-  getItem,
-  getRawItem,
-  putItem,
-  queryAll,
-  transactWrite,
-  updateItem,
-} from "./baseRepository";
-
-interface RateLimitRaw {
-  count: number;
-  windowStart: number;
-  resetAt: number;
-  ttl: number;
+import { AuthProvider, User, PhoneIndexRecord, OtpPurpose, OtpChallengeRecord, OtpProofRecord, OtpDeliveryStatus, RefreshSessionRecord, WhatsappMessageStatusRecord } from "../models/domain";
+import { one, clean, save, expiring, isDuplicate } from "./mongoRepository";
+async function consume(purpose: OtpPurpose,phoneNumber:string,nowIso:string,session:ClientSession,extra:Record<string,unknown>={}){
+ const result=await (await collection("otpChallenges")).updateOne({purpose,phoneNumber,consumedAt:null,...extra},{$set:{consumedAt:nowIso}},{session});
+ if(!result.matchedCount)throw new AppError("This verification code is expired or has already been used.",400,"OTP_ALREADY_USED");
 }
-
-function isConditionalFailure(error: unknown): boolean {
-  return (
-    error instanceof ConditionalCheckFailedException ||
-    (error as { name?: string })?.name === "ConditionalCheckFailedException" ||
-    (error as { name?: string })?.name === "TransactionCanceledException"
-  );
+async function consumeProof(tokenHash:string,purpose:OtpPurpose,phoneNumber:string,now:number,nowIso:string,session:ClientSession){
+ const result=await (await collection("otpProofs")).updateOne({tokenHash,purpose,phoneNumber,consumedAt:null,expiresAt:{$gt:now}},{$set:{consumedAt:nowIso}},{session});
+ if(!result.matchedCount)throw new AppError("Your verification session has expired. Please verify again.",400,"INVALID_OR_EXPIRED_VERIFICATION");
 }
-
-function buildPhoneClaimCondition(
-  allowedOwnerUids: (string | null | undefined)[] = [],
-): {
-  ConditionExpression: string;
-  ExpressionAttributeNames?: Record<string, string>;
-  ExpressionAttributeValues: Record<string, unknown>;
-} {
-  const validUids = Array.from(
-    new Set(allowedOwnerUids.filter((id): id is string => Boolean(id))),
-  );
-  if (validUids.length === 0) {
-    return {
-      ConditionExpression: "attribute_not_exists(PK) OR verified = :falseVal",
-      ExpressionAttributeValues: {
-        ":falseVal": false,
-      },
-    };
-  }
-
-  const values: Record<string, unknown> = { ":falseVal": false };
-  const ownerChecks = validUids.map((uid, idx) => {
-    const placeholder = `:allowedUid${idx}`;
-    values[placeholder] = uid;
-    return `#ownerUid = ${placeholder}`;
-  });
-  return {
-    ConditionExpression: [
-      "attribute_not_exists(PK)",
-      "verified = :falseVal",
-      ...ownerChecks,
-    ].join(" OR "),
-    ExpressionAttributeNames: { "#ownerUid": "uid" },
-    ExpressionAttributeValues: values,
-  };
+async function claim(uid:string,phoneNumber:string,staleUid:string|null|undefined,nowIso:string,session:ClientSession){
+ const owners=await collection("phoneOwners");
+ const current=await owners.findOne({phoneNumber},{session});
+ if(current && current.verified && current.uid!==uid && current.uid!==staleUid)throw new AppError("This mobile number is already registered.",409,"PHONE_ALREADY_IN_USE");
+ const value={uid,phoneNumber,verified:true,createdAt:current?.createdAt??nowIso,updatedAt:nowIso};
+ if(current)await owners.replaceOne({phoneNumber,uid:current.uid},value,{session});
+ else await owners.insertOne(value,{session});
 }
 
 export const authRepository = {
-  async getInternalUserById(uid: string): Promise<User | null> {
-    return getItem<User>({ PK: `USER#${uid}`, SK: "PROFILE" }, true);
-  },
-
-  async getPhoneOwner(phoneNumber: string): Promise<PhoneIndexRecord | null> {
-    return getItem<PhoneIndexRecord>(phoneIndexKey(phoneNumber), true);
-  },
-
-  async getOtpChallenge(
+async getInternalUserById(uid: string): Promise<User | null> {
+return one<User>("users", { uid });
+},
+async getPhoneOwner(phoneNumber: string): Promise<PhoneIndexRecord | null> {
+return one<PhoneIndexRecord>("phoneOwners", { phoneNumber });
+},
+async getOtpChallenge(
     purpose: OtpPurpose,
     phoneNumber: string,
   ): Promise<OtpChallengeRecord | null> {
-    return getItem<OtpChallengeRecord>(
-      otpChallengeKey(purpose, phoneNumber),
-      true,
-    );
-  },
-
-  async saveOtpChallenge(record: OtpChallengeRecord): Promise<void> {
-    const challengeItem = {
-      ...record,
-      ...otpChallengeKeys(record.purpose, record.phoneNumber),
-    };
-
-    if (record.channel === "whatsapp" && record.messageId && record.challengeId) {
-      const msgItem: WhatsappMessageStatusRecord & Record<string, unknown> = {
-        ...whatsappMessageStatusKeys(record.messageId),
-        messageId: record.messageId,
-        purpose: record.purpose,
-        phoneNumber: record.phoneNumber,
-        challengeId: record.challengeId,
-        status: record.deliveryStatus ?? "accepted",
-        errorCode: record.deliveryErrorCode ?? null,
-        ttl: record.ttl,
-        updatedAt: record.createdAt ?? new Date().toISOString(),
-      };
-      await transactWrite([
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: challengeItem,
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: msgItem,
-          },
-        },
-      ]);
-      return;
-    }
-
-    await putItem(challengeItem);
-  },
-
-  async incrementOtpAttempts(params: {
+return one<OtpChallengeRecord>("otpChallenges", { purpose, phoneNumber });
+},
+async saveOtpChallenge(record: OtpChallengeRecord): Promise<void> {
+await withTransaction(async session => {
+ await save("otpChallenges", { purpose: record.purpose, phoneNumber: record.phoneNumber }, expiring(record), session);
+ if(record.channel === "whatsapp" && record.messageId && record.challengeId){
+  await save("whatsappMessages", { messageId: record.messageId }, expiring({
+   messageId: record.messageId, purpose: record.purpose, phoneNumber: record.phoneNumber, challengeId: record.challengeId,
+   status: record.deliveryStatus ?? "accepted", errorCode: record.deliveryErrorCode ?? null, ttl: record.ttl,
+   updatedAt: record.createdAt ?? new Date().toISOString()
+  }), session);
+ }
+});
+},
+async incrementOtpAttempts(params: {
     purpose: OtpPurpose;
     phoneNumber: string;
     challengeId?: string | null;
     maxAttempts: number;
     nowMs: number;
   }): Promise<number> {
-    try {
-      const condParts = [
-        "attribute_exists(PK)",
-        "(attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
-        "expiresAt > :nowMs",
-        "attempts < :maxAttempts",
-      ];
-      const exprValues: Record<string, unknown> = {
-        ":one": 1,
-        ":nullVal": null,
-        ":nowMs": params.nowMs,
-        ":maxAttempts": params.maxAttempts,
-      };
-      if (params.challengeId) {
-        condParts.push("challengeId = :challengeId");
-        exprValues[":challengeId"] = params.challengeId;
-      }
-
-      const updated = await updateItem({
-        Key: otpChallengeKey(params.purpose, params.phoneNumber),
-        UpdateExpression: "SET attempts = attempts + :one",
-        ConditionExpression: condParts.join(" AND "),
-        ExpressionAttributeValues: exprValues,
-        ReturnValues: "ALL_NEW",
-      });
-      return Number(updated?.attempts ?? 0);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        throw new AppError(
-          "Maximum OTP verification attempts exceeded. Please request a new code.",
-          429,
-          "OTP_MAX_ATTEMPTS",
-          { remainingAttempts: 0 },
-        );
-      }
-      throw error;
-    }
-  },
-
-  async updateDeliveryStatusByMessageId(params: {
+const updated = await (await collection("otpChallenges")).findOneAndUpdate({
+ purpose: params.purpose, phoneNumber: params.phoneNumber, consumedAt: null, expiresAt: { $gt: params.nowMs }, attempts: { $lt: params.maxAttempts },
+ ...(params.challengeId ? { challengeId: params.challengeId } : {}),
+}, { $inc: { attempts: 1 } }, { returnDocument: "after" });
+if(!updated) throw new AppError("Maximum OTP verification attempts exceeded. Please request a new code.",429,"OTP_MAX_ATTEMPTS",{remainingAttempts:0});
+return Number(updated.attempts);
+},
+async updateDeliveryStatusByMessageId(params: {
     messageId: string;
     status: OtpDeliveryStatus;
     errorCode?: string | null;
     updatedAt: string;
   }): Promise<{ updated: boolean }> {
-    const msgRecord = await getItem<WhatsappMessageStatusRecord>(
-      whatsappMessageStatusKey(params.messageId),
-      true,
-    );
-    if (!msgRecord) {
-      return { updated: false };
-    }
-
-    await updateItem({
-      Key: whatsappMessageStatusKey(params.messageId),
-      UpdateExpression:
-        "SET #st = :status, errorCode = :errorCode, updatedAt = :updatedAt",
-      ConditionExpression: "attribute_exists(PK)",
-      ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: {
-        ":status": params.status,
-        ":errorCode": params.errorCode ?? null,
-        ":updatedAt": params.updatedAt,
-      },
-    }).catch(() => null);
-
-    try {
-      await updateItem({
-        Key: otpChallengeKey(msgRecord.purpose, msgRecord.phoneNumber),
-        UpdateExpression:
-          "SET deliveryStatus = :status, deliveryErrorCode = :errorCode, deliveryUpdatedAt = :updatedAt",
-        ConditionExpression:
-          "attribute_exists(PK) AND challengeId = :challengeId",
-        ExpressionAttributeValues: {
-          ":status": params.status,
-          ":errorCode": params.errorCode ?? null,
-          ":updatedAt": params.updatedAt,
-          ":challengeId": msgRecord.challengeId,
-        },
-      });
-    } catch (error) {
-      if (!isConditionalFailure(error)) {
-        throw error;
-      }
-    }
-
-    return { updated: true };
-  },
-
-  async consumeOtpAndCreateProof(params: {
+return withTransaction(async session => {
+ const record = await one<WhatsappMessageStatusRecord>("whatsappMessages", { messageId: params.messageId }, session);
+ if(!record) return {updated:false};
+ await (await collection("whatsappMessages")).updateOne({ messageId: params.messageId }, { $set: { status: params.status, errorCode: params.errorCode ?? null, updatedAt: params.updatedAt } }, { session });
+ await (await collection("otpChallenges")).updateOne({ purpose: record.purpose, phoneNumber: record.phoneNumber, challengeId: record.challengeId }, { $set: { deliveryStatus: params.status, deliveryErrorCode: params.errorCode ?? null, deliveryUpdatedAt: params.updatedAt } }, { session });
+ return {updated:true};
+});
+},
+async consumeOtpAndCreateProof(params: {
     challengeId?: string;
     maxAttempts: number;
     nowMs: number;
@@ -253,161 +85,37 @@ export const authRepository = {
     proofTtl: number;
     nowIso: string;
   }): Promise<void> {
-    try {
-      await transactWrite([
-        {
-          Update: {
-            TableName: TABLE_NAME,
-            Key: otpChallengeKey(params.purpose, params.phoneNumber),
-            UpdateExpression: "SET consumedAt = :consumedAt",
-            ConditionExpression:
-              "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal) " +
-              "AND purpose = :purpose AND phoneNumber = :phone AND expiresAt > :nowMs AND attempts < :maxAttempts " +
-              (params.challengeId ? "AND challengeId = :challengeId" : "AND attribute_not_exists(challengeId)"),
-            ExpressionAttributeValues: {
-              ":purpose": params.purpose,
-              ":phone": params.phoneNumber,
-              ":nowMs": params.nowMs,
-              ":maxAttempts": params.maxAttempts,
-              ...(params.challengeId ? { ":challengeId": params.challengeId } : {}),
-              ":consumedAt": params.nowIso,
-              ":nullVal": null,
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...otpProofKeys(params.proofTokenHash),
-              purpose: params.purpose,
-              phoneNumber: params.phoneNumber,
-              uid: params.uid ?? null,
-              expiresAt: params.proofExpiresAt,
-              ttl: params.proofTtl,
-              consumedAt: null,
-            } satisfies OtpProofRecord & Record<string, unknown>,
-            ConditionExpression: "attribute_not_exists(PK)",
-          },
-        },
-      ]);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        throw new AppError(
-          "This verification code has already been used. Please request a new code.",
-          400,
-          "OTP_ALREADY_USED",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async consumeOtpOnly(params: {
+await withTransaction(async session => {
+ await consume(params.purpose,params.phoneNumber,params.nowIso,session,{ expiresAt:{$gt:params.nowMs},attempts:{$lt:params.maxAttempts},challengeId:params.challengeId ?? {$exists:false} });
+ await (await collection("otpProofs")).insertOne(expiring({ tokenHash: params.proofTokenHash, purpose: params.purpose, phoneNumber: params.phoneNumber, uid:params.uid??null, expiresAt:params.proofExpiresAt,ttl:params.proofTtl,consumedAt:null }),{session});
+});
+},
+async consumeOtpOnly(params: {
     purpose: OtpPurpose;
     phoneNumber: string;
     nowIso: string;
   }): Promise<void> {
-    try {
-      await updateItem({
-        Key: otpChallengeKey(params.purpose, params.phoneNumber),
-        UpdateExpression: "SET consumedAt = :consumedAt",
-        ConditionExpression:
-          "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
-        ExpressionAttributeValues: {
-          ":consumedAt": params.nowIso,
-          ":nullVal": null,
-        },
-      });
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        throw new AppError(
-          "This verification code has already been used. Please request a new code.",
-          400,
-          "OTP_ALREADY_USED",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async createPhoneUserTransaction(params: {
+await withTransaction(session=>consume(params.purpose,params.phoneNumber,params.nowIso,session,{expiresAt:{$gt:Date.now()}}));
+},
+async createPhoneUserTransaction(params: {
     user: User;
     proofTokenHash: string;
     staleOwnerUid?: string | null;
     nowMs: number;
     nowIso: string;
   }): Promise<void> {
-    const phoneClaim = buildPhoneClaimCondition([params.staleOwnerUid]);
-    try {
-      await transactWrite([
-        {
-          Update: {
-            TableName: TABLE_NAME,
-            Key: otpProofKey(params.proofTokenHash),
-            UpdateExpression: "SET consumedAt = :consumedAt",
-            ConditionExpression:
-              "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal) AND purpose = :purpose AND phoneNumber = :phone AND expiresAt > :nowMs",
-            ExpressionAttributeValues: {
-              ":consumedAt": params.nowIso,
-              ":nullVal": null,
-              ":purpose": "signup",
-              ":phone": params.user.phoneNumber,
-              ":nowMs": params.nowMs,
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...params.user,
-              ...userKeys(
-                params.user.uid,
-                params.user.role,
-                params.user.createdAt ?? params.nowIso,
-                params.user.phoneNumber,
-              ),
-            },
-            ConditionExpression: "attribute_not_exists(PK)",
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...phoneIndexKeys(params.user.phoneNumber),
-              phoneNumber: params.user.phoneNumber,
-              uid: params.user.uid,
-              verified: true,
-              createdAt: params.nowIso,
-              updatedAt: params.nowIso,
-            } satisfies PhoneIndexRecord & Record<string, unknown>,
-            ...phoneClaim,
-          },
-        },
-      ]);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        const owner = await this.getPhoneOwner(params.user.phoneNumber);
-        if (owner?.verified && owner.uid !== params.staleOwnerUid) {
-          throw new AppError(
-            "This mobile number is already registered. Please log in instead.",
-            409,
-            "PHONE_ALREADY_REGISTERED",
-          );
-        }
-        throw new AppError(
-          "Your verification session has expired. Please verify your mobile number again.",
-          400,
-          "INVALID_OR_EXPIRED_VERIFICATION",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async verifySignupOtpAndCreateUserTransaction(params: {
+try {
+ await withTransaction(async session=>{
+  await consumeProof(params.proofTokenHash,"signup",params.user.phoneNumber,params.nowMs,params.nowIso,session);
+  await claim(params.user.uid,params.user.phoneNumber,params.staleOwnerUid,params.nowIso,session);
+  await (await collection("users")).insertOne({...params.user},{session});
+ });
+} catch(error) {
+ if(isDuplicate(error))throw new AppError("This mobile number is already registered. Please log in instead.",409,"PHONE_ALREADY_REGISTERED");
+ throw error;
+}
+},
+async verifySignupOtpAndCreateUserTransaction(params: {
     user: User;
     challengeId?: string | null;
     staleOwnerUid?: string | null;
@@ -415,90 +123,18 @@ export const authRepository = {
     nowMs: number;
     nowIso: string;
   }): Promise<void> {
-    const phoneClaim = buildPhoneClaimCondition([params.staleOwnerUid]);
-    const condParts = [
-      "attribute_exists(PK)",
-      "(attribute_not_exists(consumedAt) OR consumedAt = :nullVal)",
-      "purpose = :purpose",
-      "phoneNumber = :phone",
-      "expiresAt > :nowMs",
-      "attempts < :maxAttempts",
-    ];
-    const condValues: Record<string, unknown> = {
-      ":consumedAt": params.nowIso,
-      ":nullVal": null,
-      ":purpose": "signup",
-      ":phone": params.user.phoneNumber,
-      ":nowMs": params.nowMs,
-      ":maxAttempts": params.maxAttempts,
-    };
-    if (params.challengeId) {
-      condParts.push("challengeId = :challengeId");
-      condValues[":challengeId"] = params.challengeId;
-    }
-
-    try {
-      await transactWrite([
-        {
-          Update: {
-            TableName: TABLE_NAME,
-            Key: otpChallengeKey("signup", params.user.phoneNumber),
-            UpdateExpression: "SET consumedAt = :consumedAt",
-            ConditionExpression: condParts.join(" AND "),
-            ExpressionAttributeValues: condValues,
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...params.user,
-              ...userKeys(
-                params.user.uid,
-                params.user.role,
-                params.user.createdAt ?? params.nowIso,
-                params.user.phoneNumber,
-              ),
-            },
-            ConditionExpression: "attribute_not_exists(PK)",
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...phoneIndexKeys(params.user.phoneNumber),
-              phoneNumber: params.user.phoneNumber,
-              uid: params.user.uid,
-              verified: true,
-              createdAt: params.nowIso,
-              updatedAt: params.nowIso,
-            } satisfies PhoneIndexRecord & Record<string, unknown>,
-            ...phoneClaim,
-          },
-        },
-      ]);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        const owner = await this.getPhoneOwner(params.user.phoneNumber);
-        if (owner?.verified && owner.uid !== params.staleOwnerUid) {
-          throw new AppError(
-            "This mobile number is already registered. Please log in instead.",
-            409,
-            "PHONE_ALREADY_REGISTERED",
-          );
-        }
-        throw new AppError(
-          "This verification code is expired or has already been used. Please request a new OTP.",
-          400,
-          "OTP_ALREADY_USED",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async claimVerifiedPhoneTransaction(params: {
+try {
+ await withTransaction(async session=>{
+  await consume("signup",params.user.phoneNumber,params.nowIso,session,{expiresAt:{$gt:params.nowMs},attempts:{$lt:params.maxAttempts},...(params.challengeId?{challengeId:params.challengeId}:{})});
+  await claim(params.user.uid,params.user.phoneNumber,params.staleOwnerUid,params.nowIso,session);
+  await (await collection("users")).insertOne({...params.user},{session});
+ });
+} catch(error){
+ if(isDuplicate(error))throw new AppError("This mobile number is already registered. Please log in instead.",409,"PHONE_ALREADY_REGISTERED");
+ throw error;
+}
+},
+async claimVerifiedPhoneTransaction(params: {
     uid: string;
     phoneNumber: string;
     previousPhoneNumber?: string;
@@ -507,89 +143,14 @@ export const authRepository = {
     passwordHash?: string;
     nowIso: string;
   }): Promise<void> {
-    const updateExprParts = [
-      "phoneNumber = :phone",
-      "phoneVerified = :trueVal",
-      "phoneVerifiedAt = :nowIso",
-      "authProviders = :providers",
-      "GSI3PK = :gsi3pk",
-      "GSI3SK = :gsi3sk",
-      "updatedAt = :nowIso",
-    ];
-    const exprValues: Record<string, unknown> = {
-      ":phone": params.phoneNumber,
-      ":trueVal": true,
-      ":nowIso": params.nowIso,
-      ":providers": params.authProviders,
-      ":gsi3pk": `PHONE#${params.phoneNumber}`,
-      ":gsi3sk": `USER#${params.uid}`,
-    };
-
-    if (params.passwordHash) {
-      updateExprParts.push("passwordHash = :pwHash");
-      exprValues[":pwHash"] = params.passwordHash;
-    }
-
-    const phoneClaim = buildPhoneClaimCondition([
-      params.uid,
-      params.staleOwnerUid,
-    ]);
-    const transactItems: any[] = [
-      {
-        Update: {
-          TableName: TABLE_NAME,
-          Key: { PK: `USER#${params.uid}`, SK: "PROFILE" },
-          UpdateExpression: `SET ${updateExprParts.join(", ")}`,
-          ConditionExpression: "attribute_exists(PK)",
-          ExpressionAttributeValues: exprValues,
-        },
-      },
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...phoneIndexKeys(params.phoneNumber),
-            phoneNumber: params.phoneNumber,
-            uid: params.uid,
-            verified: true,
-            createdAt: params.nowIso,
-            updatedAt: params.nowIso,
-          } satisfies PhoneIndexRecord & Record<string, unknown>,
-          ...phoneClaim,
-        },
-      },
-    ];
-
-    if (
-      params.previousPhoneNumber &&
-      params.previousPhoneNumber !== params.phoneNumber
-    ) {
-      transactItems.push({
-        Delete: {
-          TableName: TABLE_NAME,
-          Key: phoneIndexKey(params.previousPhoneNumber),
-          ConditionExpression: "attribute_not_exists(PK) OR #ownerUid = :uid",
-          ExpressionAttributeNames: { "#ownerUid": "uid" },
-          ExpressionAttributeValues: { ":uid": params.uid },
-        },
-      });
-    }
-
-    try {
-      await transactWrite(transactItems);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        throw new AppError(
-          "This mobile number is already linked to another account.",
-          409,
-          "PHONE_ALREADY_IN_USE",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async resetPasswordTransaction(params: {
+await withTransaction(async session=>{
+ await claim(params.uid,params.phoneNumber,params.staleOwnerUid,params.nowIso,session);
+ const result=await (await collection("users")).updateOne({uid:params.uid},{$set:{phoneNumber:params.phoneNumber,phoneVerified:true,phoneVerifiedAt:params.nowIso,authProviders:params.authProviders,updatedAt:params.nowIso,...(params.passwordHash?{passwordHash:params.passwordHash}:{})}},{session});
+ if(!result.matchedCount)throw new AppError("User not found",404,"USER_NOT_FOUND");
+ if(params.previousPhoneNumber && params.previousPhoneNumber!==params.phoneNumber)await (await collection("phoneOwners")).deleteOne({phoneNumber:params.previousPhoneNumber,uid:params.uid},{session});
+});
+},
+async resetPasswordTransaction(params: {
     uid: string;
     phoneNumber: string;
     passwordHash: string;
@@ -598,193 +159,62 @@ export const authRepository = {
     nowMs: number;
     nowIso: string;
   }): Promise<void> {
-    try {
-      await transactWrite([
-        {
-          Update: {
-            TableName: TABLE_NAME,
-            Key: otpProofKey(params.proofTokenHash),
-            UpdateExpression: "SET consumedAt = :consumedAt",
-            ConditionExpression:
-              "attribute_exists(PK) AND (attribute_not_exists(consumedAt) OR consumedAt = :nullVal) AND purpose = :purpose AND phoneNumber = :phone AND expiresAt > :nowMs",
-            ExpressionAttributeValues: {
-              ":consumedAt": params.nowIso,
-              ":nullVal": null,
-              ":purpose": "forgot_password",
-              ":phone": params.phoneNumber,
-              ":nowMs": params.nowMs,
-            },
-          },
-        },
-        {
-          Update: {
-            TableName: TABLE_NAME,
-            Key: { PK: `USER#${params.uid}`, SK: "PROFILE" },
-            UpdateExpression:
-              "SET passwordHash = :pwHash, authProviders = :providers, updatedAt = :nowIso",
-            ConditionExpression:
-              "attribute_exists(PK) AND phoneNumber = :phone AND phoneVerified = :trueVal",
-            ExpressionAttributeValues: {
-              ":pwHash": params.passwordHash,
-              ":providers": params.authProviders,
-              ":nowIso": params.nowIso,
-              ":phone": params.phoneNumber,
-              ":trueVal": true,
-            },
-          },
-        },
-      ]);
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        const reasons = (
-          error as { CancellationReasons?: { Code?: string }[] }
-        )?.CancellationReasons;
-        if (
-          reasons?.[0]?.Code === "None" &&
-          reasons?.[1]?.Code === "ConditionalCheckFailed"
-        ) {
-          throw new AppError(
-            "No verified account found for this mobile number.",
-            404,
-            "ACCOUNT_NOT_FOUND",
-          );
-        }
-        throw new AppError(
-          "Password reset token is invalid or expired. Please request a new OTP.",
-          400,
-          "INVALID_OR_EXPIRED_VERIFICATION",
-        );
-      }
-      throw error;
-    }
-  },
-
-  async setUserPassword(params: {
+await withTransaction(async session=>{
+ await consumeProof(params.proofTokenHash,"forgot_password",params.phoneNumber,params.nowMs,params.nowIso,session);
+ const result=await (await collection("users")).updateOne({uid:params.uid,phoneNumber:params.phoneNumber,phoneVerified:true},{$set:{passwordHash:params.passwordHash,authProviders:params.authProviders,updatedAt:params.nowIso}},{session});
+ if(!result.matchedCount)throw new AppError("No verified account found for this mobile number.",404,"ACCOUNT_NOT_FOUND");
+});
+},
+async setUserPassword(params: {
     uid: string;
     passwordHash: string;
     authProviders: AuthProvider[];
     nowIso: string;
   }): Promise<void> {
-    await updateItem({
-      Key: { PK: `USER#${params.uid}`, SK: "PROFILE" },
-      UpdateExpression:
-        "SET passwordHash = :pwHash, authProviders = :providers, updatedAt = :nowIso",
-      ConditionExpression: "attribute_exists(PK)",
-      ExpressionAttributeValues: {
-        ":pwHash": params.passwordHash,
-        ":providers": params.authProviders,
-        ":nowIso": params.nowIso,
-      },
-    });
-  },
-
-  async saveRefreshSession(record: RefreshSessionRecord): Promise<void> {
-    await putItem({
-      ...record,
-      ...refreshSessionKeys(record.uid, record.tokenHash),
-    });
-  },
-
-  async getRefreshSession(
+const result=await (await collection("users")).updateOne({uid:params.uid,phoneVerified:true},{$set:{passwordHash:params.passwordHash,authProviders:params.authProviders,updatedAt:params.nowIso}});
+if(!result.matchedCount)throw new AppError("Verify your mobile number before setting a password.",403,"PHONE_VERIFICATION_REQUIRED");
+},
+async saveRefreshSession(record: RefreshSessionRecord): Promise<void> {
+await (await collection("refreshSessions")).insertOne(expiring(record));
+},
+async getRefreshSession(
     uid: string,
     tokenHash: string,
   ): Promise<RefreshSessionRecord | null> {
-    return getItem<RefreshSessionRecord>(
-      refreshSessionKey(uid, tokenHash),
-      true,
-    );
-  },
-
-  async revokeRefreshSession(uid: string, tokenHash: string): Promise<void> {
-    try {
-      await updateItem({
-        Key: refreshSessionKey(uid, tokenHash),
-        UpdateExpression: "SET revokedAt = :nowIso",
-        ConditionExpression: "attribute_exists(PK)",
-        ExpressionAttributeValues: { ":nowIso": new Date().toISOString() },
-      });
-    } catch {
-      // Ignore already missing session
-    }
-  },
-
-  async revokeAllRefreshSessions(uid: string): Promise<void> {
-    const items = await queryAll<{ PK: string; SK: string }>(
-      {
-        KeyConditionExpression: "PK = :pk AND begins_with(SK, :prefix)",
-        ExpressionAttributeValues: {
-          ":pk": `USER#${uid}`,
-          ":prefix": "SESSION#",
-        },
-        ProjectionExpression: "PK, SK",
-      },
-      false,
-    );
-    if (items.length > 0) {
-      await batchWriteAll(
-        items.map((item) => ({
-          DeleteRequest: { Key: { PK: item.PK, SK: item.SK } },
-        })),
-      );
-    }
-  },
-
-  async consumeRateLimit(params: {
+return one<RefreshSessionRecord>("refreshSessions",{uid,tokenHash});
+},
+async revokeRefreshSession(uid: string, tokenHash: string): Promise<void> {
+await (await collection("refreshSessions")).updateOne({uid,tokenHash},{$set:{revokedAt:new Date().toISOString()}});
+},
+async revokeAllRefreshSessions(uid: string): Promise<void> {
+await (await collection("refreshSessions")).deleteMany({uid});
+},
+async consumeRateLimit(params: {
     scope: string;
     identifier: string;
     limit: number;
     windowMs: number;
   }): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-    const key = rateLimitKey(params.scope, params.identifier);
-    const now = Date.now();
-    const existing = (await getRawItem(key, true)) as RateLimitRaw | null;
-
-    if (!existing || existing.resetAt <= now) {
-      const resetAt = now + params.windowMs;
-      await putItem({
-        ...rateLimitKeys(params.scope, params.identifier),
-        count: 1,
-        windowStart: now,
-        resetAt,
-        ttl: Math.ceil(resetAt / 1000) + 60,
-      });
-      return { allowed: true, retryAfterSeconds: 0 };
-    }
-
-    if (existing.count >= params.limit) {
-      return {
-        allowed: false,
-        retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
-      };
-    }
-
-    try {
-      await updateItem({
-        Key: key,
-        UpdateExpression: "SET #c = #c + :one",
-        ConditionExpression: "#c < :limit",
-        ExpressionAttributeNames: { "#c": "count" },
-        ExpressionAttributeValues: { ":one": 1, ":limit": params.limit },
-      });
-      return { allowed: true, retryAfterSeconds: 0 };
-    } catch (error) {
-      if (isConditionalFailure(error)) {
-        return {
-          allowed: false,
-          retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
-        };
-      }
-      throw error;
-    }
-  },
-
-  async clearRateLimit(scope: string, identifier: string): Promise<void> {
-    try {
-      await batchWriteAll([
-        { DeleteRequest: { Key: rateLimitKey(scope, identifier) } },
-      ]);
-    } catch {
-      // Non-critical cleanup
-    }
-  },
+const key={scope:params.scope,identifier:params.identifier};
+ const limits=await collection("rateLimits");
+ for(let attempt=0;attempt<6;attempt++){
+  const now=Date.now();
+  const current=await limits.findOne(key);
+  if(!current || current.resetAt<=now){
+   const value={...key,count:1,windowStart:now,resetAt:now+params.windowMs,ttl:Math.ceil((now+params.windowMs)/1000)+60};
+   try{
+    if(!current)await limits.insertOne(expiring(value));
+    else if(!(await limits.replaceOne({...key,resetAt:current.resetAt},expiring(value))).matchedCount)continue;
+    return {allowed:true,retryAfterSeconds:0};
+   }catch(error){if(isDuplicate(error))continue;throw error;}
+  }
+  const result=await limits.updateOne({...key,resetAt:current.resetAt,count:{$lt:params.limit}},{$inc:{count:1}});
+  if(result.matchedCount)return {allowed:true,retryAfterSeconds:0};
+  return {allowed:false,retryAfterSeconds:Math.max(1,Math.ceil((current.resetAt-now)/1000))};
+ }
+ return {allowed:false,retryAfterSeconds:1};
+},
+async clearRateLimit(scope: string, identifier: string): Promise<void> {
+await (await collection("rateLimits")).deleteOne({scope,identifier});
+}
 };
