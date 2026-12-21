@@ -2,7 +2,17 @@
 
 ## Status and branch consolidation
 
-Implementation is in progress on `feat/mongodb-migration`. Both repositories were branched from `feat/whatsappotp-N` and merged with `feat/phonelogin-N`. Original branches remain intact. Frontend conflicts retained the API timeout and Remote Config fallback. No cloud data has been migrated and no production deployment or infrastructure deletion is authorized by this work.
+Implementation is in progress on `feat/mongodb-migration`. Both repositories were branched from `feat/whatsappotp-N` and merged with `feat/phonelogin-N`. Original branches remain intact. Frontend conflicts retained the API timeout and Remote Config fallback. The API repositories now use native MongoDB operations. Legacy DynamoDB helpers live under `scripts/dynamodb/legacy` and their SDKs are development dependencies. No data import, production deployment or infrastructure deletion has been executed.
+
+Validation completed so far
+
+- Consolidated frontend baseline passed 580 tests in 51 suites. Frontend type checking passed.
+- Original backend baseline passed 161 tests. Updated backend suite passed 168 tests in 13 suites, with native MongoDB collection unit mocks and a test-only bridge for historical fixtures. No tests were disabled to obtain this result.
+- Backend type checking and TypeScript build passed. There is no existing backend lint command.
+- The read-only staging dry run scanned four records, accepted four and skipped zero expired records. This verifies those source record shapes only.
+- `test:mongo` was attempted and failed in setup because `MONGODB_URI` is not configured. Its eight transaction integration scenarios therefore did not run. Real MongoDB behavior, full copy/resume verification, Atlas connectivity and deployment are not yet certified.
+
+The owner selected an existing Atlas staging target and will configure `MONGODB_URI` in the ignored backend `.env`. Use a dedicated database name such as `maha_dairy_staging`. Integration tests create and drop a separate `maha_migration_test_*` database, so test credentials need privileges on that isolated database namespace. Runtime credentials should remain scoped to the application database.
 
 ## Original architecture
 
@@ -44,6 +54,20 @@ Configure backend-only `MONGODB_URI`, `MONGODB_DB_NAME` and optional `MONGODB_MA
 No MongoDB URI, local mongod or Docker runtime was present during the initial audit. Live integration and cutover verification require a configured target. Driver installation and offline type checks alone do not demonstrate a successful database migration.
 
 ## Data migration utility requirements
+
+Implemented commands from the backend directory
+
+```powershell
+npm run mongodb:setup
+npm run test:mongo
+npm run migrate:mongodb -- --source-table maha-stagingDb --target-db maha_dairy_staging
+npm run migrate:mongodb -- --source-table maha-stagingDb --target-db maha_dairy_staging --apply --source-writes-frozen
+npm run migrate:mongodb -- --source-table maha-stagingDb --target-db maha_dairy_staging --verify --source-writes-frozen
+```
+
+The source table and destination database must be explicit. The migration tool defaults to dry run, uses batches of 100 (configurable 1–1000), retries transient failures, verifies every written document, rejects unknown identities or unsafe numeric conversion, and stores checkpoints in the ignored `.aws-sam/mongodb-migration` directory. `--verify` performs a new source scan and compares destination collection counts, fields and primary relationships without upserting. Imports require initialized unique indexes. A production apply additionally requires a separately approved `--approved-production-migration` argument. Never add this flag without approval.
+
+Known utility limits requiring staging validation include source TTL deletion during a scan, pre-existing orphan records from historical account deletion, and BSON numeric values outside the API's safe number range. Verification deliberately reports these rather than altering financial values or omitting records. Both source writes and automatic TTL expiry must be accounted for in a consistent backup or cutover window.
 
 Keep DynamoDB SDK access in a standalone migration workspace, outside the application's production dependencies. Use paginated low-level scans with numeric values preserved before conversion. Transform every known entity into the target collection, stripping synthetic keys after extracting relationships. Report unknown entities and invalid records. Do not coerce money through lossy numeric conversions. Binary values and sets require explicit canonical representations.
 
