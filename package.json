@@ -1,7 +1,7 @@
 {
   "name": "maha-backend",
   "version": "1.0.0",
-  "description": "Standalone Node.js + TypeScript REST API backed by AWS DynamoDB for Mahaas (Mobile App & Website)",
+  "description": "Node.js and TypeScript REST API backed by MongoDB for Mahaas mobile app and website",
   "main": "dist/src/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",

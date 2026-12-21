@@ -1,6 +1,6 @@
 # Maha backend
 
-Express and TypeScript API using MongoDB. This branch is a migration candidate. No production cutover has been performed.
+Express and TypeScript API using MongoDB. The configured Atlas staging database is ready for fresh application data. No existing DynamoDB records will be transferred. No production deployment has been performed.
 
 ## Development
 
@@ -12,7 +12,11 @@ Express and TypeScript API using MongoDB. This branch is a migration candidate. 
 
 The official driver reuses one MongoClient with a small pool per process or warm Lambda instance. Google/Firebase authentication, WhatsApp OTP delivery and S3 profile images retain their existing APIs. Set explicit AUTH_TOKEN_SECRET and OTP_HMAC_SECRET when preserving existing sessions across cutover. Unconfigured local secrets are ephemeral.
 
-## Data migration and deployment
+## Backend verification and deployment
+
+Atlas connectivity and all eight real MongoDB integration tests passed. The staging collection validators and indexes have been initialized. The backend runtime does not use DynamoDB. Start the API with `npm run dev` to use the configured Atlas database.
+
+The current task uses an empty MongoDB database. Do not run the optional import commands below for this setup.
 
 Read [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md) for collection identities, indexes, cutover, verification and rollback.
 
