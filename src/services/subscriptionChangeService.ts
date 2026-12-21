@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
 import { Address, ChangeRecord, DeliverySlot, Order, UserRole } from "../models/domain";
 import {
@@ -16,6 +17,7 @@ import {
   applyAddressChange,
   applyCancelAddress,
   applyDayChange,
+  addressText,
   applyPlanChange,
   assertOrderAccess,
   assertOrderOpen,
@@ -95,82 +97,191 @@ function summaryOfRecord(record: ChangeRecord, order: Order): ChangeSummary {
   };
 }
 
-const slotText = (refs: { date: string; slot: DeliverySlot }[]) =>
-  refs.map((ref) => `${ref.date} ${ref.slot}`).join(", ");
+// Messages after a saved change (plan v6, slice S6, D13). One push to the customer (not stored in
+// the app) and one message to the admins (push + in-app) per saved change, sent after the save and
+// never inside the retry block. The agent gets none. A failed message never undoes the change.
 
-async function notifyAfterChange(order: Order, change: DayChange, summary: ChangeSummary) {
+export interface ChangeMessage {
+  title: string;
+  body: string;
+  type: string;
+  /** Results of an address request are stored in the customer's list: the customer waits for them. */
+  persistInApp: boolean;
+  addressId?: string;
+  /** "Mahaas changed your subscription." comes first. */
+  byAdmin?: boolean;
+}
+
+const money = (amount: number) =>
+  `₹${Number(amount).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+const dayLabel = (date: string) => dayjs(date).format("D MMM");
+
+/** "24 Dec morning, 25 Dec morning and evening" */
+function refsText(refs: { date: string; slot: DeliverySlot }[]): string {
+  const byDate = new Map<string, DeliverySlot[]>();
+  for (const ref of refs) byDate.set(ref.date, [...(byDate.get(ref.date) ?? []), ref.slot]);
+  return [...byDate.entries()]
+    .map(([date, slots]) => `${dayLabel(date)} ${slots.join(" and ")}`)
+    .join(", ");
+}
+
+const FREQUENCY_LABEL: Record<string, string> = {
+  daily: "Every day",
+  alternate: "Alternate days",
+  weekdays: "Selected days",
+  custom: "Custom dates",
+};
+
+const routineLabel = (order: Order) =>
+  order.routineType === "both" ? "morning and evening" : (order.routineType ?? "morning");
+
+const updated = (body: string, type: string): ChangeMessage => ({
+  title: "Delivery updated",
+  body,
+  type,
+  persistInApp: false,
+});
+
+/** The customer's text for a saved change; `order` is the order as saved, `summary` the change's summary. */
+function messageFor(order: Order, change: DayChange, summary: ChangeSummary): ChangeMessage {
+  const total = `New total ${money(summary.totalAfter)}.`;
+  switch (change.type) {
+    case "skip":
+      return updated(`Skipped: ${refsText(summary.removed)}. ${total}`, "delivery_skipped");
+    case "restore":
+      return updated(`Restored: ${refsText(summary.added)}. ${total}`, "delivery_restored");
+    case "add":
+      return updated(`Added: ${refsText(summary.added)}. ${total}`, "subscription_changed");
+    case "move":
+      return updated(
+        `Moved: ${refsText(summary.removed)} to ${dayLabel(change.toDate)}. ${total}`,
+        "subscription_changed",
+      );
+    case "plan":
+      return {
+        title: "Delivery plan updated",
+        body: `${FREQUENCY_LABEL[order.schedule?.frequency ?? "daily"]}, ${routineLabel(order)}, from ${dayLabel(change.fromDate)}. ${total}`,
+        type: "subscription_changed",
+        persistInApp: false,
+      };
+    case "cancelAddress":
+      return updated(
+        "The request for a new address was cancelled. We deliver to your current address.",
+        "subscription_changed",
+      );
+    case "address":
+      if (summary.needsApproval) {
+        return {
+          title: "Address change requested",
+          body: "We deliver to your current address until the new one is approved.",
+          type: "subscription_changed",
+          persistInApp: false,
+        };
+      }
+      return addressAppliedMessage(order, summary, false);
+  }
+}
+
+function addressAppliedMessage(order: Order, summary: ChangeSummary, stored: boolean): ChangeMessage {
+  const from = summary.firstDate
+    ? `From ${dayLabel(summary.firstDate)}${summary.firstSlot ? ` ${summary.firstSlot}` : ""} we deliver to`
+    : "We deliver to";
+  const price = summary.priceAfter !== undefined ? ` ${money(summary.priceAfter)} per delivery.` : "";
+  return {
+    title: "Delivery address changed",
+    body: `${from} ${addressText(order.address)}.${price}`,
+    type: stored ? "address_approval" : "subscription_changed",
+    persistInApp: stored,
+    ...(stored ? { addressId: order.address.id } : {}),
+  };
+}
+
+/** The customer's text when an admin decided on a waiting address request (stored in the app list). */
+export function settledAddressMessage(
+  outcome: SettleOutcome,
+  order: Order,
+  summary: ChangeSummary,
+  addressId: string,
+): ChangeMessage {
+  if (outcome === "applied") return addressAppliedMessage(order, summary, true);
+  if (outcome === "declined") {
+    return {
+      title: "New address not approved",
+      body: "Your deliveries continue to your current address.",
+      type: "address_declined",
+      persistInApp: true,
+      addressId,
+    };
+  }
+  return {
+    title: "Address approved",
+    body: "There were no deliveries left to change in this subscription.",
+    type: "address_approval",
+    persistInApp: true,
+    addressId,
+  };
+}
+
+/** One push to the customer and one message to the admins. Each is tried on its own; none can fail the caller. */
+export async function sendChangeMessages(params: {
+  order: Order;
+  message: ChangeMessage;
+  /** The admin who made or decided the change; named in the admin message. */
+  adminName?: string;
+}): Promise<void> {
+  const { order, message } = params;
+  let customerName = "User";
   try {
     const customer = await userRepository.getProfileById(order.userId);
-    const userName = customer?.name ?? "User";
-    const productNames = order.orderItems
-      .map((item) => item.productName ?? item.productId)
-      .join(", ");
+    customerName = customer?.name ?? customerName;
+    await notificationService.notifyUser({
+      userId: order.userId,
+      userToken: customer?.notificationToken,
+      title: message.title,
+      body: message.byAdmin ? `Mahaas changed your subscription. ${message.body}` : message.body,
+      type: message.type,
+      orderId: order.id,
+      ...(message.addressId ? { addressId: message.addressId, orderIds: [order.id] } : {}),
+      persistInApp: message.persistInApp,
+      retry: true,
+    });
+  } catch (error) {
+    console.warn("Change saved, but the customer message failed:", error);
+  }
+  try {
+    await notificationService.notifyAdmins({
+      title: `${customerName} - Subscription changed`,
+      body: params.adminName
+        ? `${message.body.replace(/\.$/, "")}, by ${params.adminName}.`
+        : message.body,
+      type: message.type,
+      orderId: order.id,
+      retry: true,
+    });
+  } catch (error) {
+    console.warn("Change saved, but the admin message failed:", error);
+  }
+}
 
-    if (change.type === "skip") {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Delivery Skipped`,
-        body: `${userName} skipped ${productNames} ${slotText(summary.removed)}.`,
-        type: "delivery_skipped",
-        orderId: order.id,
-      });
-    } else if (change.type === "restore") {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Delivery Restored`,
-        body: `${userName} restored ${productNames} ${slotText(summary.added)}.`,
-        type: "delivery_restored",
-        orderId: order.id,
-      });
-      const routineDisplay =
-        change.slots.length > 1 ? "morning & evening" : change.slots[0];
-      await notificationService.notifyUser({
-        userId: order.userId,
-        userToken: customer?.notificationToken,
-        title: "Delivery Restored ✅",
-        body: `Your ${routineDisplay} delivery for ${change.date} has been restored.`,
-        type: "delivery_restored",
-        orderId: order.id,
-        persistInApp: false,
-      });
-    } else if (change.type === "plan") {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Delivery Plan Changed`,
-        body: `${userName} changed the delivery plan of ${productNames} from ${change.fromDate}.`,
-        type: "subscription_changed",
-        orderId: order.id,
-      });
-    } else if (change.type === "address") {
-      await notificationService.notifyAdmins({
-        title: summary.needsApproval
-          ? `${userName} - Address Change Requested`
-          : `${userName} - Delivery Address Changed`,
-        body: summary.needsApproval
-          ? `${userName} asked to deliver ${productNames} to a new address. It needs approval; deliveries continue to the current address until then.`
-          : `${userName} changed the delivery address of ${productNames}.`,
-        type: "subscription_changed",
-        orderId: order.id,
-      });
-    } else if (change.type === "cancelAddress") {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Address Change Cancelled`,
-        body: `${userName} cancelled the request for a new delivery address for ${productNames}.`,
-        type: "subscription_changed",
-        orderId: order.id,
-      });
-    } else if (change.type === "add") {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Delivery Added`,
-        body: `${userName} added ${productNames} ${slotText(summary.added)}.`,
-        type: "subscription_changed",
-        orderId: order.id,
-      });
-    } else {
-      await notificationService.notifyAdmins({
-        title: `${userName} - Delivery Moved`,
-        body: `${userName} moved ${productNames} ${slotText(summary.removed)} to ${change.toDate}.`,
-        type: "subscription_changed",
-        orderId: order.id,
-      });
-    }
+async function adminNameOf(uid: string, role: UserRole, known?: string): Promise<string | undefined> {
+  if (role !== "admin") return undefined;
+  if (known) return known;
+  return (await userRepository.getProfileById(uid))?.name ?? "an admin";
+}
+
+async function notifyAfterChange(
+  order: Order,
+  change: DayChange,
+  summary: ChangeSummary,
+  requester: { uid: string; role: UserRole; name?: string },
+) {
+  try {
+    const byAdmin = requester.role === "admin" && requester.uid !== order.userId;
+    await sendChangeMessages({
+      order,
+      message: { ...messageFor(order, change, summary), byAdmin },
+      adminName: byAdmin ? await adminNameOf(requester.uid, requester.role, requester.name) : undefined,
+    });
   } catch (error) {
     console.warn("Change saved, but notifications failed:", error);
   }
@@ -441,29 +552,47 @@ export const subscriptionChangeService = {
 
     if (outcome.kind === "saved") {
       let result = outcome.result;
+      let message: ChangeMessage | undefined;
+      const requester = { uid: params.requesterUid, role: params.requesterRole, name: profile?.name };
       if (outcome.requestedAddressId) {
         const fresh = await userRepository.getAddressById(
           outcome.order.userId,
           outcome.requestedAddressId,
         );
         if (fresh?.isApproved === "approved" || fresh?.isApproved === "declined") {
-          const settled = await subscriptionChangeService.settlePendingAddress({
+          const settled = await subscriptionChangeService.settlePendingAddressDetailed({
             orderId: params.orderId,
             address: fresh,
             decision: fresh.isApproved,
-            reviewer: { uid: params.requesterUid, role: params.requesterRole, name: profile?.name },
+            reviewer: requester,
           });
           if (settled !== "none") {
             const current = await orderRepository.getById(params.orderId);
+            // The request is closed: the reply and the messages show what the settling did
+            // (applied, declined or not needed), not the numbers of the request.
             result = {
               ...result,
               order: current ?? result.order,
-              summary: { ...result.summary, needsApproval: false },
+              summary: { ...settled.summary, needsApproval: false },
             };
+            message = settledAddressMessage(
+              settled.outcome,
+              current ?? settled.order,
+              settled.summary,
+              fresh.id,
+            );
           }
         }
       }
-      await notifyAfterChange(outcome.order, params.change, result.summary);
+      if (message) {
+        await sendChangeMessages({
+          order: result.order,
+          message,
+          adminName: await adminNameOf(requester.uid, requester.role, requester.name),
+        });
+      } else {
+        await notifyAfterChange(result.order, params.change, result.summary, requester);
+      }
       return result;
     }
     return outcome.result;
@@ -481,6 +610,17 @@ export const subscriptionChangeService = {
     decision: "approved" | "declined";
     reviewer?: { uid?: string; role?: UserRole; name?: string };
   }): Promise<SettleOutcome | "none"> {
+    const settled = await subscriptionChangeService.settlePendingAddressDetailed(params);
+    return settled === "none" ? "none" : settled.outcome;
+  },
+
+  /** As `settlePendingAddress`, with the settled order and summary (for the customer's message). */
+  async settlePendingAddressDetailed(params: {
+    orderId: string;
+    address: Address;
+    decision: "approved" | "declined";
+    reviewer?: { uid?: string; role?: UserRole; name?: string };
+  }): Promise<{ outcome: SettleOutcome; order: Order; summary: ChangeSummary } | "none"> {
     return withOrderRetry(async () => {
       const order = await orderRepository.getById(params.orderId);
       if (!order) return "none" as const;
@@ -500,8 +640,43 @@ export const subscriptionChangeService = {
         ...fields,
       });
       await saveWithRecord(order, settled.order, record);
-      return settled.outcome;
+      return { outcome: settled.outcome, order: settled.order, summary: settled.summary };
     });
+  },
+
+  /**
+   * The messages for a quantity change (made in `orderService.updateOrderQuantity`): the same
+   * pair as for every other change. `order` is the order as saved, `changedSlots` are
+   * "YYYY-MM-DD slot" texts. Never throws.
+   */
+  async notifyQuantityChanged(params: {
+    order: Order;
+    changedSlots: string[];
+    quantityKey: string;
+    requester: { uid: string; role: UserRole };
+  }): Promise<void> {
+    try {
+      const refs = params.changedSlots.map((entry) => {
+        const [date, slot] = entry.split(" ");
+        return { date, slot: slot as DeliverySlot };
+      });
+      const byAdmin = params.requester.role === "admin" && params.requester.uid !== params.order.userId;
+      await sendChangeMessages({
+        order: params.order,
+        message: {
+          ...updated(
+            `Quantity changed: ${refsText(refs)} to ${params.quantityKey}. New total ${money(params.order.totalPrice)}.`,
+            "delivery_quantity_updated",
+          ),
+          byAdmin,
+        },
+        adminName: byAdmin
+          ? await adminNameOf(params.requester.uid, params.requester.role)
+          : undefined,
+      });
+    } catch (error) {
+      console.warn("Quantity saved, but notifications failed:", error);
+    }
   },
 
   /** The order's change history, newest first. Names of admins are for admins only. */

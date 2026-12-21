@@ -3,43 +3,63 @@ import { NotificationItem } from "../models/domain";
 import { notificationRepository } from "../repositories/notificationRepository";
 import { userRepository } from "../repositories/userRepository";
 
+/** Retry settings of the messages after a subscription change (plan v6 S6). Tests replace `sleep`. */
+export const pushRuntime = {
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+  /** Waits before the second and the third try. */
+  retryDelaysMs: [300, 900],
+  /** Limit of one try. */
+  timeoutMs: 5000,
+};
+
+const retryable = (status: number) => status === 429 || status >= 500;
+
+/**
+ * Sends one push. With `retry` it tries up to two more times (after 300 and 900 ms), only on a
+ * network error, 429 or 5xx, each try limited to 5 seconds. Without it: one try, as before.
+ */
 export async function sendExpoNotification(
   expoPushToken: string | undefined | null,
   data: { title?: string; body?: string },
+  options: { retry?: boolean } = {},
 ): Promise<boolean> {
   if (!expoPushToken) return false;
 
-  try {
-    const message = {
-      to: expoPushToken,
-      sound: "default",
-      priority: "high",
-      channelId: "default",
-      title: data.title ?? "From Mahaas",
-      body: data.body ?? "Checkout the new deals!",
-      data: { customData: "optional" },
-    };
+  const message = {
+    to: expoPushToken,
+    sound: "default",
+    priority: "high",
+    channelId: "default",
+    title: data.title ?? "From Mahaas",
+    body: data.body ?? "Checkout the new deals!",
+    data: { customData: "optional" },
+  };
 
-    const response = await fetch("https://exp.host/--/api/v2/push/send", {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Accept-encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(message),
-    });
+  const tries = options.retry ? 1 + pushRuntime.retryDelaysMs.length : 1;
+  for (let attempt = 0; attempt < tries; attempt++) {
+    if (attempt > 0) await pushRuntime.sleep(pushRuntime.retryDelaysMs[attempt - 1]);
+    const lastTry = attempt === tries - 1;
+    try {
+      const response = await fetch("https://exp.host/--/api/v2/push/send", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Accept-encoding": "gzip, deflate",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(message),
+        ...(options.retry ? { signal: AbortSignal.timeout(pushRuntime.timeoutMs) } : {}),
+      });
 
-    if (!response.ok) {
+      if (response.ok) return true;
       console.warn(`Expo push failed with HTTP ${response.status}`);
-      return false;
+      if (lastTry || !retryable(response.status)) return false;
+    } catch (error) {
+      console.warn("Expo push error:", error);
+      if (lastTry) return false;
     }
-
-    return true;
-  } catch (error) {
-    console.warn("Expo push error:", error);
-    return false;
   }
+  return false;
 }
 
 export const notificationService = {
@@ -66,6 +86,8 @@ export const notificationService = {
     addressId?: string;
     orderIds?: string[];
     persistInApp?: boolean;
+    /** Try the push again after a network error, 429 or 5xx (plan v6 S6). */
+    retry?: boolean;
   }): Promise<{ pushSent: boolean }> {
     if (params.persistInApp !== false) {
       const notification: NotificationItem = {
@@ -83,10 +105,11 @@ export const notificationService = {
       await notificationRepository.create(notification);
     }
 
-    const pushSent = await sendExpoNotification(params.userToken, {
-      title: params.title,
-      body: params.body,
-    });
+    const pushSent = await sendExpoNotification(
+      params.userToken,
+      { title: params.title, body: params.body },
+      { retry: params.retry },
+    );
 
     return { pushSent };
   },
@@ -96,6 +119,8 @@ export const notificationService = {
     body: string;
     type: string;
     orderId?: string;
+    /** Try each push again after a network error, 429 or 5xx (plan v6 S6). */
+    retry?: boolean;
   }): Promise<void> {
     const admins = await userRepository.listAdmins();
     if (admins.length === 0) return;
@@ -120,10 +145,11 @@ export const notificationService = {
 
     await Promise.allSettled(
       enabledTokens.map((token) =>
-        sendExpoNotification(token, {
-          title: params.title,
-          body: params.body,
-        }),
+        sendExpoNotification(
+          token,
+          { title: params.title, body: params.body },
+          { retry: params.retry },
+        ),
       ),
     );
   },

@@ -198,22 +198,23 @@ describe("a saved change", () => {
     expect(row("2026-12-22", "evening")).toMatchObject({ slotStatus: "pending" });
   });
 
-  it("tells the admins once for skip, restore (and the customer), add and move", async () => {
+  it("tells the admins and the customer once for skip, restore, add and move (texts: changeNotifications.test.ts)", async () => {
     await run(skipChange());
     expect(notifyAdmins).toHaveBeenCalledTimes(1);
-    expect(notifyAdmins.mock.calls[0][0]).toMatchObject({ title: "Test User - Delivery Skipped", type: "delivery_skipped", orderId: "order-sub" });
-    expect(notifyAdmins.mock.calls[0][0].body).toBe("Test User skipped Milk 2026-12-19 morning.");
+    expect(notifyAdmins.mock.calls[0][0]).toMatchObject({ title: "Test User - Subscription changed", type: "delivery_skipped", orderId: "order-sub" });
+    expect(notifyAdmins.mock.calls[0][0].body).toBe("Skipped: 19 Dec morning. New total ₹478.");
+    expect(notifyUser).toHaveBeenCalledTimes(1);
 
     await run({ type: "restore", date: "2026-12-19", slots: ["morning"] });
     expect(notifyAdmins).toHaveBeenCalledTimes(2);
-    expect(notifyAdmins.mock.calls[1][0]).toMatchObject({ title: "Test User - Delivery Restored", type: "delivery_restored" });
-    expect(notifyUser).toHaveBeenCalledTimes(1);
-    expect(notifyUser.mock.calls[0][0]).toMatchObject({ title: "Delivery Restored ✅", persistInApp: false });
+    expect(notifyAdmins.mock.calls[1][0]).toMatchObject({ title: "Test User - Subscription changed", type: "delivery_restored" });
+    expect(notifyUser).toHaveBeenCalledTimes(2);
+    expect(notifyUser.mock.calls[1][0]).toMatchObject({ title: "Delivery updated", persistInApp: false });
 
     await run({ type: "add", date: "2026-12-20", slots: ["evening"] });
     expect(notifyAdmins).toHaveBeenCalledTimes(3);
     expect(notifyAdmins.mock.calls[2][0]).toMatchObject({ type: "subscription_changed", orderId: "order-sub" });
-    expect(notifyAdmins.mock.calls[2][0].body).toContain("2026-12-20 evening");
+    expect(notifyAdmins.mock.calls[2][0].body).toContain("20 Dec evening");
 
     await run(skipChange("2026-12-25"));
     await run({ type: "move", fromDate: "2026-12-26", toDate: "2026-12-25", slots: ["morning"] });
@@ -383,7 +384,7 @@ describe("who and which order (R3, D24)", () => {
     await run(skipChange(), { ...admin });
     expect(history()[0]).toMatchObject({ byUid: ADMIN, byRole: "admin", byName: "Admin Anu" });
     // The customer's name is still the one in the admin message.
-    expect(notifyAdmins.mock.calls[0][0].title).toBe("Test User - Delivery Skipped");
+    expect(notifyAdmins.mock.calls[0][0].title).toBe("Test User - Subscription changed");
   });
 
   it("an order marked as paid is refused (ORDER_PAID)", async () => {
@@ -531,14 +532,17 @@ describe("old /skip and /restore (same reply, same messages)", () => {
     await expect(restoreOld()).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
   });
 
-  it("admin notifications for skip and restore are the same texts as before", async () => {
+  it("the old /skip and /restore send the new messages once each (S6 replaced the old texts)", async () => {
     await skipOld();
     await restoreOld();
     expect(notifyAdmins.mock.calls.map((call: any[]) => [call[0].title, call[0].body, call[0].type])).toEqual([
-      ["Test User - Delivery Skipped", "Test User skipped Milk 2026-12-19 morning.", "delivery_skipped"],
-      ["Test User - Delivery Restored", "Test User restored Milk 2026-12-19 morning.", "delivery_restored"],
+      ["Test User - Subscription changed", "Skipped: 19 Dec morning. New total ₹478.", "delivery_skipped"],
+      ["Test User - Subscription changed", "Restored: 19 Dec morning. New total ₹508.", "delivery_restored"],
     ]);
-    expect(notifyUser.mock.calls[0][0]).toMatchObject({ title: "Delivery Restored ✅", body: "Your morning delivery for 2026-12-19 has been restored.", type: "delivery_restored" });
+    expect(notifyUser.mock.calls.map((call: any[]) => [call[0].title, call[0].body, call[0].type])).toEqual([
+      ["Delivery updated", "Skipped: 19 Dec morning. New total ₹478.", "delivery_skipped"],
+      ["Delivery updated", "Restored: 19 Dec morning. New total ₹508.", "delivery_restored"],
+    ]);
   });
 
   it("an old clash still retries (S1 behaviour)", async () => {
