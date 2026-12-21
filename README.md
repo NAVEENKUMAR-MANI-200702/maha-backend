@@ -22,6 +22,12 @@ To test the mobile app, run `npm start` from the `Mahaa` frontend directory and 
 
 The current task uses an empty MongoDB database. Do not run the optional import commands below for this setup.
 
+## Staging product catalog
+
+The staging `products` collection contains the app's eight fallback sample products. Normal Cow Milk, A1 Cow Milk, A2 Cow Milk and Buffalo Milk use `isRecurringOrder: true` for subscriptions. Ghee, paneer, curd and buttermilk use `isRecurringOrder: false` for daily one-time purchases. Prices and quantity-based distance pricing were copied from the existing sample catalog and must be reviewed before live sales. Product images retain the app's default placeholders.
+
+Run `npm run seed:products` to preview the catalog, or `npm run seed:products -- --apply` to insert missing entries in staging. Existing product IDs and later edits are preserved. No backend deployment or APK rebuild is required for catalog updates.
+
 Read [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md) for collection identities, indexes, cutover, verification and rollback.
 
 - npm run migrate:mongodb -- --source-table maha-stagingDb --target-db maha_dairy_staging
