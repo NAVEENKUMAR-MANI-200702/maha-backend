@@ -1,3 +1,4 @@
+import { MongoError, MongoServerError } from "mongodb";
 import { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
 import { env } from "../config/env";
@@ -47,7 +48,14 @@ export function errorHandler(
     });
   }
 
-  console.error("Unhandled backend error:", err);
+  if (err instanceof MongoError) {
+    const duplicate = err instanceof MongoServerError && err.code === 11000;
+    return res.status(duplicate ? 409 : 503).json({ error: {
+      code: duplicate ? "DUPLICATE_RECORD" : "DATABASE_UNAVAILABLE",
+      message: duplicate ? "This record already exists." : "Database is temporarily unavailable. Please try again.",
+    } });
+  }
+  console.error("Unhandled backend error:", { name: err instanceof Error ? err.name : "unknown" });
   const message =
     env.NODE_ENV === "production"
       ? "An unexpected server error occurred"

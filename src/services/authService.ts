@@ -933,7 +933,7 @@ export const authService = {
       passwordHash = await hashPassword(params.password);
     }
 
-    await verifyChallengeCode({
+    const challenge = await verifyChallengeCode({
       purpose: "verify_phone",
       phoneNumber,
       otp: params.otp,
@@ -942,6 +942,7 @@ export const authService = {
 
     const nowIso = new Date().toISOString();
     await authRepository.consumeOtpOnly({
+      challengeId: challenge.challengeId,
       purpose: "verify_phone",
       phoneNumber,
       nowIso,
@@ -1114,13 +1115,14 @@ export const authService = {
       );
     }
 
-    await verifyChallengeCode({
+    const challenge = await verifyChallengeCode({
       purpose: "verify_phone",
       phoneNumber,
       otp: params.otp,
       expectedUid: params.currentUid,
     });
     await authRepository.consumeOtpOnly({
+      challengeId: challenge.challengeId,
       purpose: "verify_phone",
       phoneNumber,
       nowIso: new Date().toISOString(),

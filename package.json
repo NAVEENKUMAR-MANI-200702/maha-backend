@@ -10,21 +10,17 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "dev:local": "tsx scripts/local/server.ts",
-    "local:setup": "tsx scripts/local/setup.ts",
-    "local:users": "tsx scripts/local/users.ts",
-    "local:show": "tsx scripts/local/show.ts",
     "test:local": "vitest run --config vitest.local.config.ts",
     "migrate:dry-run": "tsx scripts/migrate-firebase-to-dynamo.ts --dry-run",
     "migrate": "tsx scripts/migrate-firebase-to-dynamo.ts",
-    "local:coverage": "tsx scripts/local/coverage.ts",
-    "mongodb:setup": "tsx scripts/mongodb/setup.ts"
+    "mongodb:setup": "tsx scripts/mongodb/setup.ts",
+    "migrate:mongodb": "tsx scripts/mongodb/migrate.ts",
+    "test:mongo": "vitest run --config vitest.mongo.config.ts",
+    "dev:local": "tsx src/server.ts"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "^3.750.0",
     "@aws-sdk/client-s3": "^3.1194.0",
     "@aws-sdk/client-ssm": "^3.1193.0",
-    "@aws-sdk/lib-dynamodb": "^3.750.0",
     "@aws-sdk/s3-request-presigner": "^3.1194.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.5",
@@ -46,6 +42,8 @@
     "supertest": "^7.0.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2",
-    "vitest": "^3.0.8"
+    "vitest": "^3.0.8",
+    "@aws-sdk/client-dynamodb": "^3.750.0",
+    "@aws-sdk/lib-dynamodb": "^3.750.0"
   }
 }

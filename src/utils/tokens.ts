@@ -10,10 +10,7 @@ let ephemeralDevSecret: string | null = null;
 function getFallbackDevSecret(): string {
   if (!ephemeralDevSecret) {
     // Non-production convenience fallback when env secrets are omitted locally/in tests
-    ephemeralDevSecret = crypto
-      .createHash("sha256")
-      .update(`${env.DYNAMODB_TABLE_NAME}:${env.AWS_REGION}:${env.FIREBASE_PROJECT_ID ?? "dev"}`)
-      .digest("hex");
+    ephemeralDevSecret = crypto.randomBytes(32).toString("hex");
   }
   return ephemeralDevSecret;
 }

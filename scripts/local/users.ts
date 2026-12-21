@@ -6,7 +6,7 @@ const ROLES = ["user", "admin", "delivery-agent"] as const;
 
 async function main() {
   const { env } = await import("../../src/config/env");
-  assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
+  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
   const { userRepository } = await import("../../src/repositories/userRepository");
 
   const [email, role] = process.argv.slice(2);

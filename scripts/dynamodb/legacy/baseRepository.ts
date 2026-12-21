@@ -11,8 +11,8 @@ import {
   UpdateCommand,
   UpdateCommandInput,
 } from "@aws-sdk/lib-dynamodb";
-import { docClient, TABLE_NAME } from "../config/dynamodb";
-import { stripDynamoKeys } from "../models/dynamoKeys";
+import { docClient, TABLE_NAME } from "./dynamodb";
+import { stripDynamoKeys } from "./dynamoKeys";
 
 export type DynamoKey = { PK: string; SK: string };
 

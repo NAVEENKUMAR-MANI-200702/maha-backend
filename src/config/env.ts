@@ -13,8 +13,6 @@ const envSchema = z.object({
   MONGODB_URI: z.string().trim().min(1).optional(),
   MONGODB_DB_NAME: z.string().regex(/^[A-Za-z0-9_-]+$/).default("maha_dairy_development"),
   MONGODB_MAX_POOL_SIZE: z.coerce.number().int().min(1).max(50).default(5),
-  DYNAMODB_TABLE_NAME: z.string().min(1).default("maha-stagingDb"),
-  DYNAMODB_ENDPOINT: z.string().optional(),
   FIREBASE_PROJECT_ID: z.string().optional(),
   FIREBASE_CLIENT_EMAIL: z.string().optional(),
   FIREBASE_PRIVATE_KEY: z.string().optional(),

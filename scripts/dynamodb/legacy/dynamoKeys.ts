@@ -5,7 +5,7 @@ import {
   OtpPurpose,
   SlotDeliveryStatus,
   UserRole,
-} from "./domain";
+} from "../../../src/models/domain";
 
 export const ENTITY_TYPES = {
   USER: "USER",
