@@ -12,14 +12,26 @@ import {
 } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
 import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
+import { ChangeSummary, SettleOutcome } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
-import { subscriptionChangeService } from "./subscriptionChangeService";
+import {
+  sendChangeMessages,
+  settledAddressMessage,
+  subscriptionChangeService,
+} from "./subscriptionChangeService";
 
 const samePoint = (a: Address, b: Address) =>
   Number(a.latitude) === Number(b.latitude) &&
   Number(a.longitude) === Number(b.longitude);
+
+interface SettledRequest {
+  orderId: string;
+  outcome: SettleOutcome;
+  order: Order;
+  summary: ChangeSummary;
+}
 
 /**
  * Settles every running order whose waiting request is for this address. Each order has its
@@ -31,21 +43,23 @@ async function settleWaitingRequests(
   address: Address,
   decision: AddressApprovalStatus,
   reviewedBy?: { uid: string; name?: string },
-): Promise<{ settled: string[]; applied: string[] }> {
+): Promise<{ settled: string[]; results: SettledRequest[] }> {
   const settled: string[] = [];
-  const applied: string[] = [];
-  if (decision !== "approved" && decision !== "declined") return { settled, applied };
+  const results: SettledRequest[] = [];
+  if (decision !== "approved" && decision !== "declined") return { settled, results };
   const waiting = await ordersWithRequestFor(userId, address.id);
   for (const order of waiting) {
     try {
-      const outcome = await subscriptionChangeService.settlePendingAddress({
+      const outcome = await subscriptionChangeService.settlePendingAddressDetailed({
         orderId: order.id,
         address,
         decision,
         reviewer: { uid: reviewedBy?.uid, role: "admin", name: reviewedBy?.name },
       });
-      if (outcome !== "none") settled.push(order.id);
-      if (outcome === "applied") applied.push(order.id);
+      if (outcome !== "none") {
+        settled.push(order.id);
+        results.push({ ...outcome, orderId: order.id });
+      }
     } catch (error) {
       console.warn(
         `Address ${decision}, but the waiting request of order ${order.id} was not settled:`,
@@ -53,60 +67,67 @@ async function settleWaitingRequests(
       );
     }
   }
-  return { settled, applied };
+  return { settled, results };
 }
 
+/**
+ * The customer's messages after an admin decided on an address. The plain message is for the
+ * address itself and for new orders that were waiting for it. A running order with a waiting
+ * request gets its own message (plan v6 S6): applied, declined or nothing left to change. These
+ * are stored in the customer's list because the customer waits for them.
+ */
 async function notifyAddressDecision(
   userId: string,
   address: Address,
   decision: AddressApprovalStatus,
   processedOrderIds: string[],
-  addressChangeOrderIds: string[],
+  requestResults: SettledRequest[],
   activationDates: number[],
-  appliedOrderIds: string[] = addressChangeOrderIds,
+  adminName?: string,
 ) {
   const isApproved = decision === "approved";
   const isDeclined = decision === "declined";
   const firstActivationDate = activationDates.length ? Math.min(...activationDates) : null;
-  const requestsInvolved = addressChangeOrderIds.length > 0;
   const cancelled = isDeclined && processedOrderIds.length > 0;
 
-  const title = isApproved
-    ? "Address Approved ✅"
-    : cancelled
-      ? "Order cancelled: delivery unavailable"
-      : isDeclined
-        ? requestsInvolved
-          ? "New address not approved"
-          : "Address not approved"
-        : "Address approval updated";
-  const body = isApproved
-    ? firstActivationDate
-      ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
-      : appliedOrderIds.length > 0
-        ? "Your address is approved. Your deliveries now go to the new address."
+  if (processedOrderIds.length > 0 || requestResults.length === 0) {
+    const title = isApproved
+      ? "Address Approved ✅"
+      : cancelled
+        ? "Order cancelled: delivery unavailable"
+        : isDeclined
+          ? "Address not approved"
+          : "Address approval updated";
+    const body = isApproved
+      ? firstActivationDate
+        ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
         : "Your address has been approved."
-    : cancelled
-      ? ADDRESS_DECLINED_MESSAGE
       : isDeclined
-        ? requestsInvolved
-          ? "Your deliveries continue to your current address."
-          : ADDRESS_DECLINED_MESSAGE
+        ? ADDRESS_DECLINED_MESSAGE
         : "Your address is waiting for approval.";
 
-  try {
-    const customer = await userRepository.getProfileById(userId);
-    await notificationService.notifyUser({
-      userId,
-      userToken: customer?.notificationToken,
-      title,
-      body,
-      type: isDeclined ? "address_declined" : "address_approval",
-      addressId: address.id,
-      orderIds: [...processedOrderIds, ...addressChangeOrderIds],
+    try {
+      const customer = await userRepository.getProfileById(userId);
+      await notificationService.notifyUser({
+        userId,
+        userToken: customer?.notificationToken,
+        title,
+        body,
+        type: isDeclined ? "address_declined" : "address_approval",
+        addressId: address.id,
+        orderIds: processedOrderIds,
+      });
+    } catch (error) {
+      console.warn("Address approval notification failed:", error);
+    }
+  }
+
+  for (const result of requestResults) {
+    await sendChangeMessages({
+      order: result.order,
+      message: settledAddressMessage(result.outcome, result.order, result.summary, address.id),
+      adminName,
     });
-  } catch (error) {
-    console.warn("Address approval notification failed:", error);
   }
 }
 
@@ -269,14 +290,14 @@ export const addressService = {
       // The server may have stopped after the address was saved and before the running
       // orders were settled: the same decision again finishes them. Anything else is refused.
       if (isApproved === address.isApproved && (isAddressApproved || isAddressDeclined)) {
-        const { settled: finished, applied } = await settleWaitingRequests(
+        const { settled: finished, results } = await settleWaitingRequests(
           userId,
           address,
           isApproved,
           params.reviewedBy,
         );
         if (finished.length > 0) {
-          await notifyAddressDecision(userId, address, isApproved, [], finished, [], applied);
+          await notifyAddressDecision(userId, address, isApproved, [], results, [], params.reviewedBy?.name);
           return { address, processedOrderIds: [], activationDates: [], addressChangeOrderIds: finished };
         }
       }
@@ -393,7 +414,7 @@ export const addressService = {
     );
 
     // Running orders that wait for this address (D22): each is settled in its own save.
-    const { settled: addressChangeOrderIds, applied: appliedOrderIds } = await settleWaitingRequests(
+    const { settled: addressChangeOrderIds, results: requestResults } = await settleWaitingRequests(
       userId,
       updatedAddress,
       isApproved,
@@ -405,9 +426,9 @@ export const addressService = {
       updatedAddress,
       isApproved,
       processedOrderIds,
-      addressChangeOrderIds,
+      requestResults,
       activationDates,
-      appliedOrderIds,
+      params.reviewedBy?.name,
     );
 
     return {

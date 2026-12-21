@@ -831,8 +831,8 @@ describe("address change on a running subscription", () => {
       vi.setSystemTime(new Date("2027-01-31T10:00:00Z"));
       await approve("addr-b-new");
       const bodies = notifyUser.mock.calls.map((call: any[]) => call[0].body);
-      expect(bodies).toContain("Your address has been approved.");
-      expect(bodies).not.toContain("Your address is approved. Your deliveries now go to the new address.");
+      expect(bodies).toContain("There were no deliveries left to change in this subscription.");
+      expect(bodies).not.toContain("Your address has been approved.");
     });
 
     it("a request that is applied still says the deliveries go to the new address", async () => {
@@ -841,7 +841,7 @@ describe("address change on a running subscription", () => {
       vi.setSystemTime(JAN_12_09_00);
       await approve("addr-b-new");
       const bodies = notifyUser.mock.calls.map((call: any[]) => call[0].body);
-      expect(bodies).toContain("Your address is approved. Your deliveries now go to the new address.");
+      expect(bodies.some((body: string) => /^From 13 Jan morning we deliver to .+\. ₹\d+ per delivery\.$/.test(body))).toBe(true);
     });
 
     it("a subscription marked as paid is not repriced: the request is removed, prices and payment stay (D24)", async () => {
@@ -1014,12 +1014,96 @@ describe("address change on a running subscription", () => {
       };
       const result = await run(toAddress("addr-b-new"));
       expect(result.summary.needsApproval).toBe(false);
+      // The request is closed: the reply shows the unchanged total, not the new address's total.
+      expect(result.summary).toMatchObject({ totalBefore: 1891, totalAfter: 1891 });
+      // The messages say the same: declined, not "changed the delivery address".
+      expect(notifyUser).toHaveBeenCalledTimes(1);
+      expect(notifyUser.mock.calls[0][0]).toMatchObject({ title: "New address not approved", type: "address_declined", persistInApp: true });
+      expect(notifyAdmins).toHaveBeenCalledTimes(1);
+      expect(notifyAdmins.mock.calls[0][0].body).toBe("Your deliveries continue to your current address.");
       expect(result.order).not.toHaveProperty("pendingAddressChange");
       const saved = savedOrder();
       expect(saved).not.toHaveProperty("pendingAddressChange");
       expect(saved.address.id).toBe("addr-a");
       expect(saved.totalPrice).toBe(1891);
       expect(typesInHistory()).toEqual(["address_declined", "address_requested"]);
+    });
+  });
+
+  describe("messages of the address change (plan v6 S6)", () => {
+    const messages = () => notifyUser.mock.calls.map((call: any[]) => call[0]);
+
+    it("applied at once: 'Delivery address changed' with the first delivery and the price, not stored in the app", async () => {
+      seed(january());
+      await run(toAddress("addr-b"));
+      expect(notifyUser).toHaveBeenCalledTimes(1);
+      expect(messages()[0]).toMatchObject({ title: "Delivery address changed", persistInApp: false, retry: true });
+      expect(messages()[0].body).toMatch(/^From 11 Jan morning we deliver to .+\. ₹63 per delivery\.$/);
+      expect(notifyAdmins).toHaveBeenCalledTimes(1);
+      expect(notifyAdmins.mock.calls[0][0]).toMatchObject({ title: "Test User - Subscription changed", body: messages()[0].body });
+    });
+
+    it("waiting for approval: 'Address change requested'; the old address stays", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0]).toMatchObject({
+        title: "Address change requested",
+        body: "We deliver to your current address until the new one is approved.",
+        persistInApp: false,
+      });
+    });
+
+    it("approved and applied: one stored message with the date, the address and the price; one admin message naming the admin", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      notifyUser.mockClear();
+      notifyAdmins.mockClear();
+      vi.setSystemTime(JAN_12_09_00);
+      await approve("addr-b-new");
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0]).toMatchObject({ title: "Delivery address changed", type: "address_approval", persistInApp: true, addressId: "addr-b-new", orderIds: [ORDER_ID], retry: true });
+      expect(messages()[0].body).toMatch(/^From 13 Jan morning we deliver to 7B.*\. ₹63 per delivery\.$/);
+      expect(notifyAdmins).toHaveBeenCalledTimes(1);
+      expect(notifyAdmins.mock.calls[0][0].title).toBe("Test User - Subscription changed");
+      expect(notifyAdmins.mock.calls[0][0].body).toMatch(/, by Admin Anu\.$/);
+    });
+
+    it("declined: 'New address not approved', stored, type address_declined, one message", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      notifyUser.mockClear();
+      notifyAdmins.mockClear();
+      await approve("addr-b-new", "declined");
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0]).toMatchObject({
+        title: "New address not approved",
+        body: "Your deliveries continue to your current address.",
+        type: "address_declined",
+        persistInApp: true,
+      });
+      expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    });
+
+    it("no deliveries left to change: 'Address approved' with the reason", async () => {
+      seed(january());
+      await run(toAddress("addr-b-new"));
+      notifyUser.mockClear();
+      vi.setSystemTime(new Date("2027-01-31T10:00:00Z"));
+      await approve("addr-b-new");
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0]).toMatchObject({
+        title: "Address approved",
+        body: "There were no deliveries left to change in this subscription.",
+        persistInApp: true,
+      });
+    });
+
+    it("a new order that is approved keeps the old message (no running order involved)", async () => {
+      seed(january({ status: "pending", delivered: [], address: addr("addr-a-new", { isApproved: "pending", houseNumber: "99" }) }));
+      await approve("addr-a-new", "approved", [ORDER_ID]);
+      expect(messages()).toHaveLength(1);
+      expect(messages()[0].title).toBe("Address Approved ✅");
     });
   });
 
