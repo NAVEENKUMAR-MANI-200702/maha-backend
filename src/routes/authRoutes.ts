@@ -191,6 +191,7 @@ router.post(
   requireUserProfile,
   validate({
     body: otpVerifySchema.extend({
+      challengeId: z.string().trim().min(8).max(128),
       password: z.string().min(1).max(128),
     }),
   }),

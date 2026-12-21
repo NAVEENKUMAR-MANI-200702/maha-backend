@@ -17,6 +17,13 @@ async function toPublicUser(raw: User): Promise<PublicUser> {
     return pub;
 }
 export const userRepository = {
+    async resolveAccountUid(uid: string): Promise<string> {
+        const identity = await one<User>("users", { uid });
+        if (!identity?.linkedToUid) return uid;
+        const target = await one<User>("users", { uid: identity.linkedToUid });
+        if (!target || target.linkedToUid) throw new Error("Linked customer record is unavailable");
+        return target.uid;
+    },
     async getRawProfileById(uid: string): Promise<User | null> {
         return one<User>("users", { uid });
     },
@@ -35,7 +42,7 @@ export const userRepository = {
         return one<Address>("addresses", { userId: uid, id: addressId });
     },
     async listAllUsers(): Promise<PublicUser[]> {
-        return Promise.all((await many<User>("users", {}, { createdAt: 1, uid: 1 })).map(toPublicUser));
+        return Promise.all((await many<User>("users", { linkedToUid: { $exists: false } }, { createdAt: 1, uid: 1 })).map(toPublicUser));
     },
     async listAdmins(): Promise<PublicUser[]> {
         return Promise.all((await many<User>("users", { role: "admin" }, { uid: 1 })).map(toPublicUser));
@@ -53,7 +60,7 @@ export const userRepository = {
     async deleteUserAndRelatedItems(uid: string): Promise<void> {
         const profile = await this.getRawProfileById(uid);
         await withTransaction(async (session) => {
-            await (await collection("users")).deleteOne({ uid }, { session });
+            await (await collection("users")).deleteMany({ $or: [{ uid }, { linkedToUid: uid }] }, { session });
             for (const name of ["addresses", "notifications"])
                 await (await collection(name)).deleteMany({ userId: uid }, { session });
             await (await collection("refreshSessions")).deleteMany({ uid }, { session });

@@ -1,6 +1,6 @@
 export type UserRole = "user" | "admin" | "delivery-agent";
 export type AuthProvider = "google" | "apple" | "phone";
-export type OtpPurpose = "signup" | "verify_phone" | "forgot_password";
+export type OtpPurpose = "signup" | "verify_phone" | "forgot_password" | "link_phone";
 export type AddressType = "Home" | "Work" | "Other";
 export type AddressApprovalStatus = "pending" | "approved" | "declined";
 export type RoutineType = "morning" | "evening" | "both";
@@ -73,6 +73,8 @@ export interface UserAddressProfile {
 }
 
 export interface User {
+  /** Internal mapping for a Google identity linked to a canonical customer. */
+  linkedToUid?: string;
   id: string;
   uid: string;
   name: string;
@@ -99,7 +101,7 @@ export interface User {
   addresses?: Address[];
 }
 
-export type PublicUser = Omit<User, "passwordHash" | "profileImageKey">;
+export type PublicUser = Omit<User, "passwordHash" | "profileImageKey" | "linkedToUid">;
 
 export function needsPhonePassword(user: PublicUser): boolean {
   return user.role === "user" && user.phoneVerified === true &&
@@ -126,6 +128,7 @@ export type OtpDeliveryStatus =
   | "failed";
 
 export interface OtpChallengeRecord {
+  targetUid?: string;
   challengeId?: string;
   purpose: OtpPurpose;
   phoneNumber: string;
@@ -178,7 +181,7 @@ export interface RefreshSessionRecord {
 }
 
 export function sanitizeUser(user: User): PublicUser {
-  const { passwordHash, profileImageKey: _internalKey, ...rest } = user;
+  const { passwordHash, profileImageKey: _internalKey, linkedToUid: _linkedUid, ...rest } = user;
   const fullName = rest.fullName ?? rest.name ?? "";
   const profileImage = rest.profileImage ?? rest.photoURL ?? "";
   return {

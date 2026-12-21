@@ -10,6 +10,9 @@ import { AppError } from "./errorHandler";
 
 export interface AuthContext {
   uid: string;
+  firebaseUid?: string;
+  authProvider?: string;
+  emailVerified?: boolean;
   email: string;
   name: string;
   phoneNumber: string;
@@ -55,9 +58,10 @@ export async function authenticate(
         );
       }
 
-      const user = await userRepository.getProfileById(payload.sub);
+      const canonicalUid = await userRepository.resolveAccountUid(payload.sub);
+      const user = await userRepository.getProfileById(canonicalUid);
       req.auth = {
-        uid: payload.sub,
+        uid: canonicalUid,
         email: user?.email ?? "",
         name: user?.fullName || user?.name || "",
         phoneNumber: user?.phoneNumber ?? "",
@@ -78,10 +82,14 @@ export async function authenticate(
       );
     }
 
-    const user = await userRepository.getProfileById(decoded.uid);
+    const canonicalUid = await userRepository.resolveAccountUid(decoded.uid);
+    const user = await userRepository.getProfileById(canonicalUid);
 
     req.auth = {
-      uid: decoded.uid,
+      uid: canonicalUid,
+      firebaseUid: decoded.uid,
+      authProvider: decoded.firebase?.sign_in_provider,
+      emailVerified: decoded.email_verified === true,
       email: decoded.email ?? "",
       name: decoded.name ?? "",
       phoneNumber: decoded.phone_number ?? "",

@@ -139,6 +139,7 @@ export function mockMongoFromLegacyFixtures(table: Map<string, any>) {
             const next = { ...row.doc, ...update.$set };
             for (const [k, v] of Object.entries(update.$inc ?? {}))
                 next[k] = Number(next[k] ?? 0) + Number(v);
+            for (const [k, v] of Object.entries(update.$addToSet ?? {})) next[k] = [...new Set([...(next[k] ?? []), v])];
             put(name, next);
         }
         return { matchedCount: found.length, modifiedCount: found.length };

@@ -9,6 +9,7 @@ import {
   User,
 } from "../models/domain";
 import { authRepository } from "../repositories/authRepository";
+import { accountLinkRepository } from "../repositories/accountLinkRepository";
 import { userRepository } from "../repositories/userRepository";
 import { assertPasswordStrength, hashPassword, verifyPassword } from "../utils/password";
 import { maskPhoneNumber, normalizePhoneToE164 } from "../utils/phone";
@@ -53,6 +54,7 @@ async function issueOtpForPhone(params: {
   purpose: OtpPurpose;
   phoneNumber: string;
   uid?: string | null;
+  targetUid?: string;
   clientIp: string;
 }) {
   await enforceRateLimit({
@@ -115,6 +117,7 @@ async function issueOtpForPhone(params: {
     purpose: params.purpose,
     phoneNumber: params.phoneNumber,
     uid: params.uid ?? null,
+    targetUid: params.targetUid,
     salt,
     otpHash,
     expiresAt,
@@ -329,6 +332,30 @@ async function resolvePhoneOwnerState(phoneNumber: string): Promise<{
     isActiveVerified: true,
     staleOwnerUid: null,
   };
+}
+
+async function verifyLinkPassword(params: {
+  currentUid: string; googleUid: string; phoneNumber: string; password: string; clientIp?: string;
+}): Promise<User> {
+  if (params.currentUid !== params.googleUid) {
+    throw new AppError("This Google account is already linked.", 409, "ACCOUNT_ALREADY_LINKED");
+  }
+  const source = await userRepository.getRawProfileById(params.googleUid);
+  if (!source || source.role !== "user" || source.isBlocked || source.linkedToUid ||
+      !source.authProviders?.includes("google") || source.profileCompleted || source.phoneVerified || source.passwordHash || source.address) {
+    throw new AppError("These accounts cannot be linked automatically. Sign in to the existing account.", 409, "ACCOUNT_LINK_CONFLICT");
+  }
+  await enforceRateLimit({ scope: "link_password", identifier: params.googleUid + ":" + params.phoneNumber, limit: 10, windowMs: 15 * 60 * 1000 });
+  await enforceRateLimit({ scope: "ip_link_password", identifier: params.clientIp || "unknown", limit: 30, windowMs: 15 * 60 * 1000 });
+  const { isActiveVerified, user: target } = await resolvePhoneOwnerState(params.phoneNumber);
+  if (!isActiveVerified || !target || target.uid === source.uid || target.role !== "user" || target.isBlocked || target.linkedToUid || !target.phoneVerified) {
+    throw new AppError("No available verified customer account owns this mobile number.", 409, "ACCOUNT_LINK_CONFLICT");
+  }
+  if (!target.passwordHash) throw new AppError("Set a password on the existing phone account before linking.", 400, "PASSWORD_NOT_SET");
+  if (!await verifyPassword(params.password, target.passwordHash)) {
+    throw new AppError("Incorrect password for the existing phone account.", 401, "INVALID_CREDENTIALS");
+  }
+  return target;
 }
 
 export const authService = {
@@ -1019,137 +1046,39 @@ export const authService = {
   },
 
   async sendLinkPhoneOtp(params: {
-    currentUid: string;
-    phoneNumber: string;
-    countryCode?: string;
-    password: string;
-    clientIp?: string;
+    currentUid: string; googleUid: string; phoneNumber: string;
+    countryCode?: string; password: string; clientIp?: string;
   }) {
-    const phoneNumber = normalizePhoneToE164(
-      params.phoneNumber,
-      params.countryCode ?? "+91",
-    );
-
-    const { isActiveVerified, user: phoneAccount } =
-      await resolvePhoneOwnerState(phoneNumber);
-    if (!isActiveVerified || !phoneAccount) {
-      throw new AppError(
-        "No existing verified account owns this mobile number.",
-        404,
-        "ACCOUNT_NOT_FOUND",
-      );
-    }
-
-    if (!phoneAccount.passwordHash) {
-      throw new AppError(
-        "Account linking requires password verification on the existing phone account.",
-        400,
-        "PASSWORD_NOT_SET",
-      );
-    }
-
-    const validPassword = await verifyPassword(
-      params.password,
-      phoneAccount.passwordHash,
-    );
-    if (!validPassword) {
-      throw new AppError(
-        "Incorrect password for the existing phone account.",
-        401,
-        "INVALID_CREDENTIALS",
-      );
-    }
-
+    const phoneNumber = normalizePhoneToE164(params.phoneNumber, params.countryCode ?? "+91");
+    const phoneAccount = await verifyLinkPassword({ ...params, phoneNumber });
     return issueOtpForPhone({
-      purpose: "verify_phone",
-      phoneNumber,
-      uid: params.currentUid,
-      clientIp: params.clientIp ?? "",
+      purpose: "link_phone", phoneNumber, uid: params.googleUid,
+      targetUid: phoneAccount.uid, clientIp: params.clientIp ?? "",
     });
   },
 
   async linkExistingPhoneAccount(params: {
-    currentUid: string;
-    phoneNumber: string;
-    countryCode?: string;
-    otp: string;
-    password: string;
+    currentUid: string; googleUid: string; googleEmail: string;
+    phoneNumber: string; countryCode?: string; otp: string; password: string;
+    challengeId: string; clientIp?: string;
   }) {
-    const phoneNumber = normalizePhoneToE164(
-      params.phoneNumber,
-      params.countryCode ?? "+91",
-    );
-
-    const { isActiveVerified, user: phoneAccount } =
-      await resolvePhoneOwnerState(phoneNumber);
-    if (!isActiveVerified || !phoneAccount) {
-      throw new AppError(
-        "No existing verified account owns this mobile number.",
-        404,
-        "ACCOUNT_NOT_FOUND",
-      );
-    }
-    if (phoneAccount.uid === params.currentUid) {
-      const me = await userRepository.getUserWithAddresses(params.currentUid);
-      if (!me) throw new AppError("User not found", 404, "USER_NOT_FOUND");
-      return createSessionBundle(me);
-    }
-
-    if (!phoneAccount.passwordHash) {
-      throw new AppError(
-        "Account linking requires password verification on the existing phone account.",
-        400,
-        "PASSWORD_NOT_SET",
-      );
-    }
-
-    const validPassword = await verifyPassword(
-      params.password,
-      phoneAccount.passwordHash,
-    );
-    if (!validPassword) {
-      throw new AppError(
-        "Incorrect password for the existing phone account.",
-        401,
-        "INVALID_CREDENTIALS",
-      );
-    }
-
+    const phoneNumber = normalizePhoneToE164(params.phoneNumber, params.countryCode ?? "+91");
+    const phoneAccount = await verifyLinkPassword({ ...params, phoneNumber });
     const challenge = await verifyChallengeCode({
-      purpose: "verify_phone",
-      phoneNumber,
-      otp: params.otp,
-      expectedUid: params.currentUid,
+      purpose: "link_phone", phoneNumber, otp: params.otp,
+      expectedUid: params.googleUid, challengeId: params.challengeId,
     });
-    await authRepository.consumeOtpOnly({
-      challengeId: challenge.challengeId,
-      purpose: "verify_phone",
-      phoneNumber,
-      nowIso: new Date().toISOString(),
-    });
-
-    const currentGoogleUser = await userRepository.getProfileById(
-      params.currentUid,
-    );
-    const mergedProviders = Array.from(
-      new Set<AuthProvider>([
-        ...(phoneAccount.authProviders ?? ["phone"]),
-        ...(currentGoogleUser?.authProviders ?? ["google"]),
-      ]),
-    );
-
-    await userRepository.updateUserFields(phoneAccount.uid, {
-      authProviders: mergedProviders,
-      ...(phoneAccount.email ? {} : { email: currentGoogleUser?.email ?? "" }),
-    });
-
-    const linkedProfile = await userRepository.getUserWithAddresses(
-      phoneAccount.uid,
-    );
-    if (!linkedProfile) {
-      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    if (challenge.uid !== params.googleUid || challenge.targetUid !== phoneAccount.uid || challenge.challengeId !== params.challengeId) {
+      throw new AppError("This code belongs to a different linking session. Request another OTP.", 403, "OTP_SESSION_MISMATCH");
     }
-
+    await accountLinkRepository.link({
+      googleUid: params.googleUid, targetUid: phoneAccount.uid, phoneNumber,
+      passwordHash: phoneAccount.passwordHash!, googleEmail: params.googleEmail,
+      challengeId: params.challengeId, nowMs: Date.now(),
+    });
+    await authRepository.clearRateLimit("link_password", params.googleUid + ":" + phoneNumber);
+    const linkedProfile = await userRepository.getUserWithAddresses(phoneAccount.uid);
+    if (!linkedProfile) throw new AppError("User not found", 404, "USER_NOT_FOUND");
     return createSessionBundle(linkedProfile);
   },
 

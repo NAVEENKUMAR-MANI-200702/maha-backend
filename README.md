@@ -14,13 +14,15 @@ The official driver reuses one MongoClient with a small pool per process or warm
 
 ## Backend verification and deployment
 
-Atlas connectivity and all eight real MongoDB integration tests passed. The staging collection validators and indexes have been initialized. The backend runtime does not use DynamoDB. Start the API with `npm run dev` to use the configured Atlas database.
+Atlas connectivity and all 26 real MongoDB integration tests passed, including permanent account linking and history preservation. The staging collection validators and indexes have been initialized. The backend runtime does not use DynamoDB. Start the API with `npm run dev` to use the configured Atlas database.
 
 The `mahaas-staging` AWS stack now runs the MongoDB backend against `MahaStaging`. The existing API URL is `https://xd22a1c1ej.execute-api.ap-south-1.amazonaws.com`. Deployed health, MongoDB readiness and product listing checks returned HTTP 200. Firebase project configuration matches the Android app and WhatsApp remains enabled. No data was imported and no production deployment was performed.
 
 To test the mobile app, run `npm start` from the `Mahaa` frontend directory and open the project in its compatible development build on a phone or emulator. The frontend `.env` already points to the staging URL. Backend changes require backend deployment only. Frontend JavaScript and TypeScript changes load through Metro. Rebuild the development client when native dependencies or native configuration change. Expo Go does not contain this project's native Firebase modules.
 
 The current task uses an empty MongoDB database. Do not run the optional import commands below for this setup.
+
+Permanent Google and phone account linking is deployed to staging. See [ACCOUNT_LINKING.md](docs/ACCOUNT_LINKING.md) for the password/WhatsApp OTP requirements, customer-history safeguards and mobile test steps. Backend unit tests (168), app tests (583) and both TypeScript checks passed. No production deployment or real WhatsApp test message was sent.
 
 ## Staging product catalog
 

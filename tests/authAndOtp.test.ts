@@ -844,6 +844,8 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
     // 2. Separate Google user g-2 signs in -> requests phone verify on +919444433333 -> 409 conflict
     vi.spyOn(firebaseAdmin, "verifyFirebaseIdToken").mockResolvedValue({
       uid: "g-2",
+      email_verified: true,
+      firebase: { sign_in_provider: "google.com" },
       email: "linked@example.com",
       name: "Linked User",
     } as never);
@@ -862,10 +864,7 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
     expect(conflict.status).toBe(409);
     expect(conflict.body.error.details.linkRequiresPassword).toBe(true);
 
-    // Explicitly issue OTP under forgot/verify or simulated link OTP? Note: send-otp blocked auto-claim,
-    // so link proof can verify via forgot-password/verify_phone OTP or forgot flow; let's test direct forgot/link:
-    // Actually when linkRequiresPassword is true, sending verify OTP directly won't happen unless explicit link-otp
-    // or forgot-password OTP! Wait: let's add POST /api/auth/link/send-otp or verify link/phone cleanly!
+    // Linking uses a separate challenge issued only after password verification.
     const badLink = await invokeApp(app, {
       method: "POST",
       url: "/api/auth/link/phone",
@@ -874,9 +873,24 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
         phoneNumber: "9444433333",
         otp: "123456",
         password: "Wrong@Password1",
+        challengeId: "unknown-challenge",
       },
     });
     expect(badLink.status).toBe(401);
+
+    const backendSessionAttempt = await invokeApp(app, {
+      method: "POST", url: "/api/auth/link/send-otp",
+      headers: { Authorization: "Bearer " + signupRes.body.data.accessToken },
+      body: { phoneNumber: "9444433333", password: "Link@Password1" },
+    });
+    expect(backendSessionAttempt.status).toBe(403);
+    expect(backendSessionAttempt.body.error.code).toBe("GOOGLE_IDENTITY_REQUIRED");
+    vi.mocked(firebaseAdmin.verifyFirebaseIdToken).mockResolvedValueOnce({ uid: "g-2", email: "linked@example.com", email_verified: false, firebase: { sign_in_provider: "google.com" } } as never);
+    const unverifiedGoogleAttempt = await invokeApp(app, {
+      method: "POST", url: "/api/auth/link/send-otp", headers: { Authorization: "Bearer google-tok-2" },
+      body: { phoneNumber: "9444433333", password: "Link@Password1" },
+    });
+    expect(unverifiedGoogleAttempt.status).toBe(403);
 
     // Request link OTP after verifying existing password -> then confirm link
     const linkSend = await invokeApp(app, {
@@ -898,10 +912,15 @@ describe("Phone & OTP Authentication, Password Security & Profile Completion", (
         phoneNumber: "9444433333",
         otp: capturedOtps.at(-1)!.otp,
         password: "Link@Password1",
+        challengeId: linkSend.body.data.challengeId,
       },
     });
     expect(linkedRes.status).toBe(200);
     expect(linkedRes.body.data.user.uid).toBe(phoneUid);
+    const futureGoogleLogin = await invokeApp(app, { method: "POST", url: "/api/users/bootstrap", headers: { Authorization: "Bearer google-tok-2" }, body: { provider: "google" } });
+    expect(futureGoogleLogin.status).toBe(200);
+    expect(futureGoogleLogin.body.data.uid).toBe(phoneUid);
+    expect(futureGoogleLogin.body.data).not.toHaveProperty("linkedToUid");
     expect(linkedRes.body.data.user.authProviders).toEqual(
       expect.arrayContaining(["phone", "google"]),
     );

@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response } from "express";
+import { AppError } from "../middleware/errorHandler";
 import { authService } from "../services/authService";
 
 function getClientIp(req: Request): string {
@@ -7,6 +8,13 @@ function getClientIp(req: Request): string {
     return forwarded.split(",")[0].trim();
   }
   return req.ip || "unknown";
+}
+
+function googleIdentity(req: Request) {
+  if (req.auth?.authProvider !== "google.com" || !req.auth.firebaseUid || !req.auth.emailVerified) {
+    throw new AppError("Sign in with Google again before linking this account.", 403, "GOOGLE_IDENTITY_REQUIRED");
+  }
+  return req.auth.firebaseUid;
 }
 
 export const authController = {
@@ -219,6 +227,7 @@ export const authController = {
   async sendLinkPhoneOtp(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await authService.sendLinkPhoneOtp({
+        googleUid: googleIdentity(req),
         currentUid: req.auth!.uid,
         phoneNumber: req.body.phoneNumber,
         countryCode: req.body.countryCode,
@@ -234,6 +243,10 @@ export const authController = {
   async linkPhoneAccount(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await authService.linkExistingPhoneAccount({
+        googleUid: googleIdentity(req),
+        googleEmail: req.auth!.email,
+        challengeId: req.body.challengeId,
+        clientIp: getClientIp(req),
         currentUid: req.auth!.uid,
         phoneNumber: req.body.phoneNumber,
         countryCode: req.body.countryCode,

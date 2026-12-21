@@ -8,7 +8,7 @@ import { orderRepository } from "../../src/repositories/orderRepository";
 import { page } from "../../src/repositories/mongoRepository";
 import { User } from "../../src/models/domain";
 // Never clean the configured staging database. Only a newly named test database is writable.
-const testName = "maha_migration_test_" + process.pid + "_" + Date.now();
+const testName = "maha_repo_test_" + process.pid + "_" + Date.now();
 const user: User = { uid: "u1", id: "u1", name: "Test", email: "", notificationToken: "", role: "user", phoneNumber: "+919876543210", phoneVerified: true, passwordHash: "preserved-hash", authProviders: ["phone"], photoURL: "", isBlocked: false };
 beforeAll(async () => {
     if (!env.MONGODB_URI)
