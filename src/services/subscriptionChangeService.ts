@@ -230,37 +230,51 @@ export async function sendChangeMessages(params: {
   adminName?: string;
 }): Promise<void> {
   const { order, message } = params;
-  let customerName = "User";
+  // The profile is read once; both sends then run at the same time, so the reply waits for the
+  // slower one and not for the sum of both (still awaited: Lambda may freeze work after the reply).
+  let customer: Awaited<ReturnType<typeof userRepository.getProfileById>> | undefined;
+  let profileError: unknown;
   try {
-    const customer = await userRepository.getProfileById(order.userId);
-    customerName = customer?.name ?? customerName;
-    await notificationService.notifyUser({
-      userId: order.userId,
-      userToken: customer?.notificationToken,
-      title: message.title,
-      body: message.byAdmin ? `Mahaas changed your subscription. ${message.body}` : message.body,
-      type: message.type,
-      orderId: order.id,
-      ...(message.addressId ? { addressId: message.addressId, orderIds: [order.id] } : {}),
-      persistInApp: message.persistInApp,
-      retry: true,
-    });
+    customer = await userRepository.getProfileById(order.userId);
   } catch (error) {
-    console.warn("Change saved, but the customer message failed:", error);
+    profileError = error;
   }
-  try {
-    await notificationService.notifyAdmins({
-      title: `${customerName} - Subscription changed`,
-      body: params.adminName
-        ? `${message.body.replace(/\.$/, "")}, by ${params.adminName}.`
-        : message.body,
-      type: message.type,
-      orderId: order.id,
-      retry: true,
-    });
-  } catch (error) {
-    console.warn("Change saved, but the admin message failed:", error);
-  }
+  const customerName = customer?.name ?? "User";
+  await Promise.allSettled([
+    (async () => {
+      try {
+        if (profileError) throw profileError;
+        await notificationService.notifyUser({
+          userId: order.userId,
+          userToken: customer?.notificationToken,
+          title: message.title,
+          body: message.byAdmin ? `Mahaas changed your subscription. ${message.body}` : message.body,
+          type: message.type,
+          orderId: order.id,
+          ...(message.addressId ? { addressId: message.addressId, orderIds: [order.id] } : {}),
+          persistInApp: message.persistInApp,
+          retry: true,
+        });
+      } catch (error) {
+        console.warn("Change saved, but the customer message failed:", error);
+      }
+    })(),
+    (async () => {
+      try {
+        await notificationService.notifyAdmins({
+          title: `${customerName} - Subscription changed`,
+          body: params.adminName
+            ? `${message.body.replace(/\.$/, "")}, by ${params.adminName}.`
+            : message.body,
+          type: message.type,
+          orderId: order.id,
+          retry: true,
+        });
+      } catch (error) {
+        console.warn("Change saved, but the admin message failed:", error);
+      }
+    })(),
+  ]);
 }
 
 async function adminNameOf(uid: string, role: UserRole, known?: string): Promise<string | undefined> {

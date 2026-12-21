@@ -90,6 +90,10 @@ async function notifyAddressDecision(
   const firstActivationDate = activationDates.length ? Math.min(...activationDates) : null;
   const cancelled = isDeclined && processedOrderIds.length > 0;
 
+  // The plain message and every order's pair of messages run at the same time (each handles its
+  // own errors), so the reply waits for the slowest one and not for the sum.
+  const sends: Promise<unknown>[] = [];
+
   if (processedOrderIds.length > 0 || requestResults.length === 0) {
     const title = isApproved
       ? "Address Approved ✅"
@@ -106,29 +110,36 @@ async function notifyAddressDecision(
         ? ADDRESS_DECLINED_MESSAGE
         : "Your address is waiting for approval.";
 
-    try {
-      const customer = await userRepository.getProfileById(userId);
-      await notificationService.notifyUser({
-        userId,
-        userToken: customer?.notificationToken,
-        title,
-        body,
-        type: isDeclined ? "address_declined" : "address_approval",
-        addressId: address.id,
-        orderIds: processedOrderIds,
-      });
-    } catch (error) {
-      console.warn("Address approval notification failed:", error);
-    }
+    sends.push(
+      (async () => {
+        try {
+          const customer = await userRepository.getProfileById(userId);
+          await notificationService.notifyUser({
+            userId,
+            userToken: customer?.notificationToken,
+            title,
+            body,
+            type: isDeclined ? "address_declined" : "address_approval",
+            addressId: address.id,
+            orderIds: processedOrderIds,
+          });
+        } catch (error) {
+          console.warn("Address approval notification failed:", error);
+        }
+      })(),
+    );
   }
 
   for (const result of requestResults) {
-    await sendChangeMessages({
-      order: result.order,
-      message: settledAddressMessage(result.outcome, result.order, result.summary, address.id),
-      adminName,
-    });
+    sends.push(
+      sendChangeMessages({
+        order: result.order,
+        message: settledAddressMessage(result.outcome, result.order, result.summary, address.id),
+        adminName,
+      }),
+    );
   }
+  await Promise.allSettled(sends);
 }
 
 const addressInUse = () =>
