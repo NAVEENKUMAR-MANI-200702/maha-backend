@@ -1,9 +1,10 @@
+import { mockMongoFromLegacyFixtures } from "./helpers/mongoStore";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { authRepository } from "../src/repositories/authRepository";
-import * as baseRepo from "../src/repositories/baseRepository";
+import * as baseRepo from "../scripts/dynamodb/legacy/baseRepository";
 import {
   smsProviderRegistry,
   TestFixedOtpSmsProvider,
@@ -203,6 +204,7 @@ function createInMemoryDynamoStore() {
   }
 
   function wireMocks() {
+    mockMongoFromLegacyFixtures(table);
     vi.spyOn(baseRepo, "getItem").mockImplementation(async <T>(key: baseRepo.DynamoKey) => {
       const found = table.get(keyStr(key));
       return found ? strip<T>(found) : null;

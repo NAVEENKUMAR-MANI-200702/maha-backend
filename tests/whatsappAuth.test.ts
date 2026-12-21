@@ -1,3 +1,4 @@
+import { mockMongoFromLegacyFixtures } from "./helpers/mongoStore";
 import crypto from "node:crypto";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import request from "supertest";
@@ -6,7 +7,7 @@ import { env } from "../src/config/env";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { getWhatsAppConfig, resetWhatsAppConfigCache } from "../src/config/ssmConfig";
-import * as baseRepo from "../src/repositories/baseRepository";
+import * as baseRepo from "../scripts/dynamodb/legacy/baseRepository";
 import { generateOtpCode } from "../src/utils/tokens";
 
 function createStrictDynamoStore() {
@@ -140,6 +141,7 @@ function createStrictDynamoStore() {
   }
 
   function wireMocks() {
+    mockMongoFromLegacyFixtures(table);
     vi.spyOn(baseRepo, "getItem").mockImplementation(async <T>(key: baseRepo.DynamoKey) => {
       const found = table.get(keyStr(key));
       return found ? strip<T>(found) : null;

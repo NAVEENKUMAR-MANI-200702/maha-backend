@@ -14,12 +14,12 @@ import { userService } from "../../src/services/userService";
 
 const client = new DynamoDBClient({
   region: env.AWS_REGION,
-  endpoint: env.DYNAMODB_ENDPOINT,
+  endpoint: process.env.DYNAMODB_ENDPOINT,
 });
 
 async function dropTable() {
   try {
-    await client.send(new DeleteTableCommand({ TableName: env.DYNAMODB_TABLE_NAME }));
+    await client.send(new DeleteTableCommand({ TableName: (process.env.DYNAMODB_TABLE_NAME ?? "") }));
   } catch (error) {
     if (!(error instanceof ResourceNotFoundException)) throw error;
   }
@@ -50,9 +50,9 @@ const address: Address = {
 
 describe("slice 1 on a real DynamoDB engine", () => {
   beforeAll(async () => {
-    expect(env.DYNAMODB_TABLE_NAME).toBe("maha-localTestDb");
+    expect((process.env.DYNAMODB_TABLE_NAME ?? "")).toBe("maha-localTestDb");
     await dropTable();
-    await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+    await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
   });
 
   afterAll(dropTable);

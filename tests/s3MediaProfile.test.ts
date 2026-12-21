@@ -1,8 +1,9 @@
+import { mockMongoFromLegacyFixtures } from "./helpers/mongoStore";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
-import * as baseRepo from "../src/repositories/baseRepository";
+import * as baseRepo from "../scripts/dynamodb/legacy/baseRepository";
 import { mediaService } from "../src/services/mediaService";
 import { User } from "../src/models/domain";
 import { signAccessToken } from "../src/utils/tokens";
@@ -48,6 +49,18 @@ describe("S3 Profile Image Storage & Presigned Hydration", () => {
       createdAt: "2026-12-20T00:00:00.000Z",
     };
 
+    const table = new Map<string, any>();
+    table.set("USER#phone_s3user|PROFILE", storedUser);
+    const originalSet = table.set.bind(table), originalDelete = table.delete.bind(table);
+    table.set = (key, value) => {
+      if(key === "USER#phone_s3user|PROFILE") storedUser = value;
+      return originalSet(key, value);
+    };
+    table.delete = key => {
+      if(key === "USER#phone_s3user|PROFILE") storedUser = null;
+      return originalDelete(key);
+    };
+    mockMongoFromLegacyFixtures(table);
     vi.spyOn(firebaseAdmin, "deleteFirebaseAuthUser").mockResolvedValue(
       undefined as never,
     );

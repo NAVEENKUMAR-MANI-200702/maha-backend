@@ -1,5 +1,6 @@
+import { mockMongoFromLegacyFixtures } from "./helpers/mongoStore";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { docClient } from "../src/config/dynamodb";
+import { docClient } from "../scripts/dynamodb/legacy/dynamodb";
 import { Order, Payment } from "../src/models/domain";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
@@ -30,6 +31,7 @@ function put(item: Item) {
 
 beforeEach(() => {
   table = new Map();
+  mockMongoFromLegacyFixtures(table);
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({}) })));
   vi.spyOn(docClient, "send").mockImplementation((async (command: any) => {
     const name = command.constructor.name as string;

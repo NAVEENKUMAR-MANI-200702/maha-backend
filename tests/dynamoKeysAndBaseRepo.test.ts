@@ -1,17 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { docClient, TABLE_NAME } from "../src/config/dynamodb";
+import { docClient, TABLE_NAME } from "../scripts/dynamodb/legacy/dynamodb";
 import {
   orderKeys,
   scheduleKeys,
   stripDynamoKeys,
   userKeys,
-} from "../src/models/dynamoKeys";
+} from "../scripts/dynamodb/legacy/dynamoKeys";
 import {
   batchWriteAll,
   BatchWriteRequest,
   decodeCursor,
   encodeCursor,
-} from "../src/repositories/baseRepository";
+} from "../scripts/dynamodb/legacy/baseRepository";
 
 describe("dynamoKeys", () => {
   it("builds deterministic keys and strips internal attributes", () => {
