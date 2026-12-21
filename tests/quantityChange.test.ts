@@ -449,3 +449,50 @@ describe("cut-off, order state and history (plan v6, S2)", () => {
     expect(unchanged.scheduleVersion).toBe(4);
   });
 });
+
+describe("messages after a saved size change (plan v6 S6, D29)", () => {
+  it("one customer push 'Delivery updated' (not stored) and one admin message; the old message is gone", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+
+    const updated = await change("500 ml");
+
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    expect(notifyUser.mock.calls[0][0]).toMatchObject({
+      title: "Delivery updated",
+      type: "delivery_quantity_updated",
+      persistInApp: false,
+      retry: true,
+    });
+    expect(notifyUser.mock.calls[0][0].body).toMatch(/^Quantity changed: .* to 500 ml\. New total ₹[\d,.]+\.$/);
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    expect(notifyAdmins.mock.calls[0][0]).toMatchObject({ title: "Test - Subscription changed", type: "delivery_quantity_updated", retry: true });
+    expect(notifyAdmins.mock.calls[0][0].body).toBe(notifyUser.mock.calls[0][0].body);
+    expect(updated.totalPrice).toBeGreaterThan(0);
+  });
+
+  it("an admin changing it: 'Mahaas changed your subscription.' first, admin name in the admin message", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    await orderService.updateOrderQuantity({
+      orderId: "order-1", requesterUid: "admin-9", requesterRole: "admin",
+      selectedSlotModify: "morning", selectedDateModify: DAY, newQuantity: "500 ml",
+    });
+    expect(notifyUser.mock.calls[0][0].body).toMatch(/^Mahaas changed your subscription\. Quantity changed/);
+    expect(notifyAdmins.mock.calls[0][0].body).toMatch(/, by Test\.$/);
+  });
+
+  it("a failed change sends nothing", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({
+      pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } },
+      deliveryStatus: { [DAY]: { morning: slot("1 litre", 62, "delivered") as never } },
+    }));
+    await expect(change("500 ml")).rejects.toMatchObject({ code: "NO_EDITABLE_SLOTS" });
+    expect(notifyUser).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+  });
+});

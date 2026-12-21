@@ -1050,21 +1050,12 @@ export const orderService = {
     });
 
     if (changedSlots.length > 0) {
-      try {
-        const customer = await userRepository.getProfileById(order.userId);
-        const userName = customer?.name ?? "User";
-        const productNames = order.orderItems
-          .map((orderItem) => orderItem.productName ?? orderItem.productId)
-          .join(", ");
-        await notificationService.notifyAdmins({
-          title: `${userName} Delivery Quantity Updated`,
-          body: `A delivery quantity was changed for ${productNames} ${changedSlots.join(", ")} to ${params.newQuantity}.`,
-          type: "delivery_quantity_updated",
-          orderId: order.id,
-        });
-      } catch (error) {
-        console.warn("Quantity saved, but notification failed:", error);
-      }
+      await subscriptionChangeService.notifyQuantityChanged({
+        order: updatedOrder,
+        changedSlots,
+        quantityKey: String(params.newQuantity),
+        requester: { uid: params.requesterUid, role: params.requesterRole },
+      });
     }
 
     return updatedOrder;
