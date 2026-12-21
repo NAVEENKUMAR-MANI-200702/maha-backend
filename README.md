@@ -24,7 +24,7 @@ The current task uses an empty MongoDB database. Do not run the optional import 
 
 ## Staging product catalog
 
-The staging `products` collection contains the app's eight fallback sample products. Normal Cow Milk, A1 Cow Milk, A2 Cow Milk and Buffalo Milk use `isRecurringOrder: true` for subscriptions. Ghee, paneer, curd and buttermilk use `isRecurringOrder: false` for daily one-time purchases. Prices and quantity-based distance pricing were copied from the existing sample catalog and must be reviewed before live sales. Product images retain the app's default placeholders.
+The staging `products` collection contains the app's eight fallback sample products. Normal Cow Milk, A1 Cow Milk, A2 Cow Milk and Buffalo Milk use `isRecurringOrder: true` for subscriptions. Ghee, paneer, curd and buttermilk use `isRecurringOrder: false` for daily one-time purchases. Prices and quantity-based distance pricing were copied from the existing sample catalog and must be reviewed before live sales. Milk products use the temporary image URL supplied by the owner. Other products retain the app's default placeholders.
 
 Run `npm run seed:products` to preview the catalog, or `npm run seed:products -- --apply` to insert missing entries in staging. Existing product IDs and later edits are preserved. No backend deployment or APK rebuild is required for catalog updates.
 

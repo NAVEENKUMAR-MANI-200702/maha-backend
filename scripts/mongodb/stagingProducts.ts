@@ -16,7 +16,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
   {
     id: "sample-normal-cow-milk",
     name: "Normal Cow Milk",
-    mainImage: "",
+    mainImage: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTsL6HpgSMcQdo0FoGRL9xetqpZgJJMo20VADSS5D6WjePJ9LcSfQ3jTRydRpHFOFhDuMXVuAx385aaGoRm-4WSiuWU5E6GwSYQh8R-T5s&s=10",
     additionalImages: [],
     description:
       "Fresh, farm-sourced cow milk delivered every morning or evening at your doorstep.",
@@ -33,7 +33,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
   {
     id: "sample-a1-cow-milk",
     name: "A1 Cow Milk",
-    mainImage: "",
+    mainImage: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTsL6HpgSMcQdo0FoGRL9xetqpZgJJMo20VADSS5D6WjePJ9LcSfQ3jTRydRpHFOFhDuMXVuAx385aaGoRm-4WSiuWU5E6GwSYQh8R-T5s&s=10",
     additionalImages: [],
     description:
       "Pure and creamy A1 cow milk, hygienically chilled and delivered daily for your family.",
@@ -50,7 +50,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
   {
     id: "sample-a2-cow-milk",
     name: "A2 Cow Milk",
-    mainImage: "",
+    mainImage: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTsL6HpgSMcQdo0FoGRL9xetqpZgJJMo20VADSS5D6WjePJ9LcSfQ3jTRydRpHFOFhDuMXVuAx385aaGoRm-4WSiuWU5E6GwSYQh8R-T5s&s=10",
     additionalImages: [],
     description:
       "Natural A2 protein milk from desi cows, gentle on digestion and rich in nutrients.",
@@ -67,7 +67,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
   {
     id: "sample-buffalo-milk",
     name: "Buffalo Milk",
-    mainImage: "",
+    mainImage: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTsL6HpgSMcQdo0FoGRL9xetqpZgJJMo20VADSS5D6WjePJ9LcSfQ3jTRydRpHFOFhDuMXVuAx385aaGoRm-4WSiuWU5E6GwSYQh8R-T5s&s=10",
     additionalImages: [],
     description:
       "Thick, rich buffalo milk ideal for tea, coffee, homemade curd, and traditional sweets.",
