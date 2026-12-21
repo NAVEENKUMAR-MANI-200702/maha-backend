@@ -4,6 +4,8 @@
 
 The owner clarified that existing DynamoDB data must not be migrated. The backend uses MongoDB for new application data only. Atlas connectivity and the eight real MongoDB integration tests passed, and the configured Atlas staging database has been initialized with validators and indexes. No data import was run. Previous notes below describing an absent MongoDB URI are historical. No production deployment or infrastructure deletion is authorized or executed.
 
+The owner subsequently authorized staging deployment. The existing `mahaas-staging` stack was updated successfully to use MongoDB database `MahaStaging`. Live `/health`, `/ready` and `/api/products` checks returned HTTP 200. The existing API address and Firebase project were preserved. The deployed Lambda environment has no DynamoDB table setting and its inline IAM policy has no DynamoDB actions. The legacy DynamoDB table remains in its owning stack. Production was not deployed and no records were imported. The temporary file used to pass masked deployment parameters was removed.
+
 ## Status and branch consolidation
 
 Implementation is in progress on `feat/mongodb-migration`. Both repositories were branched from `feat/whatsappotp-N` and merged with `feat/phonelogin-N`. Original branches remain intact. Frontend conflicts retained the API timeout and Remote Config fallback. The API repositories now use native MongoDB operations. Legacy DynamoDB helpers live under `scripts/dynamodb/legacy` and their SDKs are development dependencies. No data import, production deployment or infrastructure deletion has been executed.

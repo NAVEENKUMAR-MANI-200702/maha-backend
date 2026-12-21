@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Mahaas DynamoDB Single-Table & Serverless Express API (ap-south-1)
+Description: Mahaas MongoDB API with retained legacy DynamoDB resources (ap-south-1)
 
 Parameters:
   EnvironmentName:
@@ -35,6 +35,13 @@ Parameters:
   CorsOrigin:
     Type: String
     Default: "*"
+  MongoDbUri:
+    Type: String
+    NoEcho: true
+    Description: Backend-only MongoDB Atlas connection string
+  MongoDbName:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_-]+'
   SmsProvider:
     Type: String
     Default: "test-fixed"
@@ -217,11 +224,13 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-api"
       CodeUri: ../
       Handler: dist/src/lambda.handler
-      Description: Mahaas Node.js Express API backed by DynamoDB
+      Description: Mahaas Node.js Express API backed by MongoDB Atlas
       Environment:
         Variables:
           NODE_ENV: !Ref EnvironmentName
-          DYNAMODB_TABLE_NAME: !Ref MahaasTable
+          MONGODB_URI: !Ref MongoDbUri
+          MONGODB_DB_NAME: !Ref MongoDbName
+          MONGODB_MAX_POOL_SIZE: '5'
           CORS_ORIGIN: !Ref CorsOrigin
           FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
           FIREBASE_CLIENT_EMAIL: !Ref FirebaseClientEmail
@@ -240,8 +249,6 @@ Resources:
           MEDIA_S3_BUCKET: !Ref MahaasMediaBucket
           AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref MahaasTable
         - Statement:
             - Effect: Allow
               Action:

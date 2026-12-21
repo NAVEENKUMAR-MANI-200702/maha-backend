@@ -16,6 +16,10 @@ The official driver reuses one MongoClient with a small pool per process or warm
 
 Atlas connectivity and all eight real MongoDB integration tests passed. The staging collection validators and indexes have been initialized. The backend runtime does not use DynamoDB. Start the API with `npm run dev` to use the configured Atlas database.
 
+The `mahaas-staging` AWS stack now runs the MongoDB backend against `MahaStaging`. The existing API URL is `https://xd22a1c1ej.execute-api.ap-south-1.amazonaws.com`. Deployed health, MongoDB readiness and product listing checks returned HTTP 200. Firebase project configuration matches the Android app and WhatsApp remains enabled. No data was imported and no production deployment was performed.
+
+To test the mobile app, run `npm start` from the `Mahaa` frontend directory and open the project in its compatible development build on a phone or emulator. The frontend `.env` already points to the staging URL. Backend changes require backend deployment only. Frontend JavaScript and TypeScript changes load through Metro. Rebuild the development client when native dependencies or native configuration change. Expo Go does not contain this project's native Firebase modules.
+
 The current task uses an empty MongoDB database. Do not run the optional import commands below for this setup.
 
 Read [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md) for collection identities, indexes, cutover, verification and rollback.
@@ -26,6 +30,6 @@ Read [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md) for collection identities, ind
 
 The first command is a read-only dry run. Source AWS credentials are used only by the standalone tool. Imports are idempotent and checkpointed. Migration does not delete DynamoDB data. Use an empty isolated target for verification. Restrict source writes for consistency.
 
-infra/mongodb-template.yaml is a candidate API stack using an existing S3 media bucket and WhatsApp parameter. It has no DynamoDB runtime permission. Do not deploy the legacy infra/template.yaml as a MongoDB cutover. Keep its table, media bucket and backups in their existing stack until separately approved decommissioning.
+`infra/template.yaml` updates the existing stack with masked MongoDB parameters while retaining its legacy table, media bucket and API address. The API role no longer has DynamoDB permissions. `infra/mongodb-template.yaml` is an alternative candidate for a separate API stack using an existing S3 media bucket and WhatsApp parameter. Keep the legacy table and backups until separately approved decommissioning. Build deployment packages with only `dist/src`, locked production dependencies and package metadata. Exclude local environment files, credentials, tests and migration tools.
 
 Historical DynamoDB tools and infrastructure instructions are preserved in [docs/DYNAMODB_LEGACY.md](docs/DYNAMODB_LEGACY.md). The old local database scripts and tests have not been certified for the MongoDB runtime and must not be used as a MongoDB setup procedure.
