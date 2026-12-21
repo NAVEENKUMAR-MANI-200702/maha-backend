@@ -17,7 +17,8 @@
     "test:local": "vitest run --config vitest.local.config.ts",
     "migrate:dry-run": "tsx scripts/migrate-firebase-to-dynamo.ts --dry-run",
     "migrate": "tsx scripts/migrate-firebase-to-dynamo.ts",
-    "local:coverage": "tsx scripts/local/coverage.ts"
+    "local:coverage": "tsx scripts/local/coverage.ts",
+    "mongodb:setup": "tsx scripts/mongodb/setup.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.750.0",
@@ -32,6 +33,7 @@
     "express": "^4.21.2",
     "firebase-admin": "^13.2.0",
     "helmet": "^8.0.0",
+    "mongodb": "^6.21.0",
     "serverless-http": "^3.2.0",
     "zod": "^3.24.2"
   },
