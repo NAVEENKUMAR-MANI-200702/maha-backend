@@ -1,13 +1,8 @@
-import {
-  DeleteTableCommand,
-  DynamoDBClient,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
 import dayjs from "dayjs";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { assertLocalTarget } from "../../scripts/local/localEnv";
-import { createLocalTable } from "../../scripts/local/table";
-import { env } from "../../src/config/env";
+import { closeDatabase, getDatabase } from "../../src/config/mongodb";
+import { initializeMongoSchema } from "../../src/models/mongoSchema";
 import { Address, Order, Product } from "../../src/models/domain";
 import { configRepository } from "../../src/repositories/configRepository";
 import { deliveryRepository } from "../../src/repositories/deliveryRepository";
@@ -22,23 +17,10 @@ import { paymentService } from "../../src/services/paymentService";
 import { userService } from "../../src/services/userService";
 import { ADDRESS_DECLINED_MESSAGE } from "../../src/utils/pricing";
 
-// slice1.local.ts drops maha-localTestDb when it finishes and vitest runs the files in
-// parallel, so this file uses its own table. Runs before src/ is imported.
-vi.hoisted(() => {
-  process.env.DYNAMODB_TABLE_NAME = "maha-localSlice2TestDb";
-});
-
-const client = new DynamoDBClient({
-  region: env.AWS_REGION,
-  endpoint: process.env.DYNAMODB_ENDPOINT,
-});
-
-async function dropTable() {
-  try {
-    await client.send(new DeleteTableCommand({ TableName: (process.env.DYNAMODB_TABLE_NAME ?? "") }));
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-  }
+async function dropDatabase() {
+  const db = await getDatabase();
+  await db.dropDatabase();
+  await closeDatabase();
 }
 
 // ---- helpers -------------------------------------------------------------
@@ -175,14 +157,14 @@ const failure = (promise: Promise<unknown>) =>
 
 // ---- tests ---------------------------------------------------------------
 
-describe("slice 2 on a real DynamoDB engine", () => {
+describe("slice 2 on a real MongoDB engine", () => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
-    assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
-    expect((process.env.DYNAMODB_TABLE_NAME ?? "")).toBe("maha-localSlice2TestDb");
-    await dropTable();
-    await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+    assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
+    expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
+    await dropDatabase();
+    await initializeMongoSchema();
 
     await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -222,7 +204,7 @@ describe("slice 2 on a real DynamoDB engine", () => {
 
   afterAll(async () => {
     fetchSpy.mockRestore();
-    await dropTable();
+    await dropDatabase();
   });
 
   // ---- addresses ----

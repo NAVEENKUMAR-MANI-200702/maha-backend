@@ -1,12 +1,7 @@
-import {
-  DeleteTableCommand,
-  DynamoDBClient,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { assertLocalTarget } from "../../scripts/local/localEnv";
-import { createLocalTable } from "../../scripts/local/table";
-import { env } from "../../src/config/env";
+import { closeDatabase, getDatabase } from "../../src/config/mongodb";
+import { initializeMongoSchema } from "../../src/models/mongoSchema";
 import { Product } from "../../src/models/domain";
 import { configRepository } from "../../src/repositories/configRepository";
 import { deliveryRepository } from "../../src/repositories/deliveryRepository";
@@ -20,19 +15,10 @@ import { userService } from "../../src/services/userService";
 import { buildSchedule, businessToday } from "../../src/utils/schedule";
 import dayjs from "dayjs";
 
-// Own table (vitest runs the local files in parallel). Runs before src/ is imported.
-vi.hoisted(() => {
-  process.env.DYNAMODB_TABLE_NAME = "maha-localScheduleTestDb";
-});
-
-const client = new DynamoDBClient({ region: env.AWS_REGION, endpoint: process.env.DYNAMODB_ENDPOINT });
-
-async function dropTable() {
-  try {
-    await client.send(new DeleteTableCommand({ TableName: (process.env.DYNAMODB_TABLE_NAME ?? "") }));
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-  }
+async function dropDatabase() {
+  const db = await getDatabase();
+  await db.dropDatabase();
+  await closeDatabase();
 }
 
 const addressInput = {
@@ -51,14 +37,14 @@ const addressInput = {
   addressType: "Home" as const,
 };
 
-describe("create-with-frequency on a real DynamoDB engine", () => {
+describe("create-with-frequency on a real MongoDB engine", () => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
-    assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
-    expect((process.env.DYNAMODB_TABLE_NAME ?? "")).toBe("maha-localScheduleTestDb");
-    await dropTable();
-    await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+    assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
+    expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
+    await dropDatabase();
+    await initializeMongoSchema();
     await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
     const createdAt = "2026-01-01T00:00:00.000Z";
     const milk: Product = {
@@ -84,7 +70,7 @@ describe("create-with-frequency on a real DynamoDB engine", () => {
 
   afterAll(async () => {
     fetchSpy.mockRestore();
-    await dropTable();
+    await dropDatabase();
   });
 
   it("S1: selected weekdays create the maps, rows and payment from the same dates; approve; deliver one", async () => {
