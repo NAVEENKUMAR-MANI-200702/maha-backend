@@ -109,15 +109,16 @@ describe("slice 1 on a real MongoDB engine", () => {
     });
   });
 
-  it("updating an unknown product is rejected (known: surfaces as 500, not 404)", async () => {
-    // Recorded, not fixed: DynamoDB's conditional-check error is thrown before the
-    // service's "not found" check, so the API answers 500 instead of 404.
+  it("updating an unknown product is rejected (404, not 500)", async () => {
+    // On DynamoDB this surfaced as a 500 (conditional-check error). On MongoDB the
+    // service's "not found" check answers properly with 404 PRODUCT_NOT_FOUND.
     const error: any = await productService
       .updateProduct("does-not-exist", { price: 1 })
       .then(() => null, (e) => e);
     expect(error).not.toBeNull();
-    expect(error.name).toBe("ConditionalCheckFailedException");
-    expect(error.statusCode).toBeUndefined();
+    expect(error.name).toBe("AppError");
+    expect(error.statusCode).toBe(404);
+    expect(error.code).toBe("PRODUCT_NOT_FOUND");
     expect(await productRepository.getById("does-not-exist")).toBeNull();
   });
 
