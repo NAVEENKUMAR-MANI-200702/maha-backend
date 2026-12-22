@@ -3,8 +3,7 @@ import { applyLocalEnv, assertLocalTarget } from "./localEnv";
 applyLocalEnv();
 
 async function main() {
-  const { env } = await import("../../src/config/env");
-  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, process.env.DYNAMODB_TABLE_NAME ?? "");
+  assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
   await import("../../src/server");
 }
 
