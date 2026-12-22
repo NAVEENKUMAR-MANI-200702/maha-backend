@@ -11,8 +11,8 @@ import {
   UpdateCommand,
   UpdateCommandInput,
 } from "@aws-sdk/lib-dynamodb";
-import { docClient, TABLE_NAME } from "../config/dynamodb";
-import { stripDynamoKeys } from "../models/dynamoKeys";
+import { docClient, TABLE_NAME } from "./dynamodb";
+import { stripDynamoKeys } from "./dynamoKeys";
 
 export type DynamoKey = { PK: string; SK: string };
 
@@ -51,11 +51,15 @@ export function decodeCursor(
   }
 }
 
-export async function getItem<T>(key: DynamoKey): Promise<T | null> {
+export async function getItem<T>(
+  key: DynamoKey,
+  consistentRead = false,
+): Promise<T | null> {
   const result = await docClient.send(
     new GetCommand({
       TableName: TABLE_NAME,
       Key: key,
+      ...(consistentRead ? { ConsistentRead: true } : {}),
     }),
   );
   return result.Item ? stripDynamoKeys<T>(result.Item) : null;
@@ -63,11 +67,13 @@ export async function getItem<T>(key: DynamoKey): Promise<T | null> {
 
 export async function getRawItem(
   key: DynamoKey,
+  consistentRead = false,
 ): Promise<Record<string, unknown> | null> {
   const result = await docClient.send(
     new GetCommand({
       TableName: TABLE_NAME,
       Key: key,
+      ...(consistentRead ? { ConsistentRead: true } : {}),
     }),
   );
   return (result.Item as Record<string, unknown> | undefined) ?? null;

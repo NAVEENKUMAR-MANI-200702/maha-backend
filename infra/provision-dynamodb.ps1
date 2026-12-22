@@ -58,6 +58,13 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "Waiting for table '$TableName' to become ACTIVE..."
 aws dynamodb wait table-exists --table-name $TableName --region $Region @EndpointArgs
 
+Write-Host "Enabling TTL on attribute 'ttl' for OTP & rate-limit expiration..."
+aws dynamodb update-time-to-live `
+    --table-name $TableName `
+    --region $Region `
+    @EndpointArgs `
+    --time-to-live-specification "Enabled=true,AttributeName=ttl"
+
 if ($EndpointUrl -eq "") {
     Write-Host "Enabling Point-in-Time Recovery (PITR) on '$TableName'..."
     aws dynamodb update-continuous-backups `

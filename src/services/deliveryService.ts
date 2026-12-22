@@ -1,13 +1,12 @@
 import dayjs from "dayjs";
-import { TABLE_NAME } from "../config/dynamodb";
 import {
   DeliveryOutcome,
   DeliverySlot,
   DeliveryStatusValue,
   Order,
 } from "../models/domain";
-import { isEligibleScheduleRecord, orderKeys, scheduleKeys } from "../models/dynamoKeys";
-import { transactWrite } from "../repositories/baseRepository";
+import { isEligibleScheduleRecord } from "../utils/scheduleEligibility";
+import { saveDeliveryChange } from "../repositories/deliveryMutationRepository";
 import { deliveryRepository } from "../repositories/deliveryRepository";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
@@ -307,57 +306,11 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      const transactItems: any[] = [
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: params.outcome,
-              quantity: nextSlotStatus.quantity ?? quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(
-                params.date,
-                params.slot,
-                nextOrder.id,
-                params.outcome,
-              ),
-            },
-          },
-        },
-      ];
-
-      if (scheduledTotal !== null && order.paymentId) {
-        transactItems.push({
-          Update: {
-            TableName: TABLE_NAME,
-            Key: { PK: `PAYMENT#${order.paymentId}`, SK: "METADATA" },
-            UpdateExpression: "SET amount = :amount",
-            ExpressionAttributeValues: { ":amount": scheduledTotal },
-          },
-        });
-      }
-
-      await transactWrite(transactItems);
+      await saveDeliveryChange(nextOrder, {
+        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
+        slotStatus:params.outcome,quantity:nextSlotStatus.quantity ?? quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
+        orderStatus:nextOrder.status,updatedAt:nowIso,
+      }, scheduledTotal !== null && order.paymentId ? { id: order.paymentId, amount: scheduledTotal } : undefined);
       updatedOrders.push(nextOrder);
       updatedIds.push(nextOrder.id);
     }
@@ -483,57 +436,11 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      const transactItems: any[] = [
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: restoredStatus,
-              quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(
-                params.date,
-                params.slot,
-                nextOrder.id,
-                restoredStatus,
-              ),
-            },
-          },
-        },
-      ];
-
-      if (scheduledTotal !== null && order.paymentId) {
-        transactItems.push({
-          Update: {
-            TableName: TABLE_NAME,
-            Key: { PK: `PAYMENT#${order.paymentId}`, SK: "METADATA" },
-            UpdateExpression: "SET amount = :amount",
-            ExpressionAttributeValues: { ":amount": scheduledTotal },
-          },
-        });
-      }
-
-      await transactWrite(transactItems);
+      await saveDeliveryChange(nextOrder, {
+        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
+        slotStatus:restoredStatus,quantity:quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
+        orderStatus:nextOrder.status,updatedAt:nowIso,
+      }, scheduledTotal !== null && order.paymentId ? { id: order.paymentId, amount: scheduledTotal } : undefined);
       updatedOrders.push(nextOrder);
       updatedIds.push(nextOrder.id);
     }
@@ -633,39 +540,11 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      await transactWrite([
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              ...nextOrder,
-              ...orderKeys(
-                nextOrder.id,
-                nextOrder.userId,
-                nextOrder.status,
-                nextOrder.orderDate,
-              ),
-            },
-          },
-        },
-        {
-          Put: {
-            TableName: TABLE_NAME,
-            Item: {
-              orderId: nextOrder.id,
-              userId: nextOrder.userId,
-              date: params.date,
-              slot: params.slot,
-              slotStatus: "pending",
-              quantity,
-              addressIsApproved: nextOrder.address?.isApproved ?? "approved",
-              orderStatus: nextOrder.status,
-              updatedAt: nowIso,
-              ...scheduleKeys(params.date, params.slot, nextOrder.id, "pending"),
-            },
-          },
-        },
-      ]);
+      await saveDeliveryChange(nextOrder, {
+        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
+        slotStatus:"pending",quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
+        orderStatus:nextOrder.status,updatedAt:nowIso,
+      });
 
       updatedOrders.push(nextOrder);
       updatedIds.push(nextOrder.id);

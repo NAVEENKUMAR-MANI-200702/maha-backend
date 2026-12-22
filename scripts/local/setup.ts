@@ -6,7 +6,7 @@ async function main() {
   // src/ is loaded only after applyLocalEnv() has run.
   const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
   const { env } = await import("../../src/config/env");
-  assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
+  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
 
   const { createLocalTable } = await import("./table");
   type Product = import("../../src/models/domain").Product;
@@ -15,9 +15,9 @@ async function main() {
 
   const client = new DynamoDBClient({
     region: env.AWS_REGION,
-    endpoint: env.DYNAMODB_ENDPOINT,
+    endpoint: process.env.DYNAMODB_ENDPOINT,
   });
-  await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+  await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
 
   const createdAt = "2026-01-01T00:00:00.000Z";
   const base = {
@@ -113,7 +113,7 @@ async function main() {
   });
   console.log(`Hub location is ${hub.latitude}, ${hub.longitude}, highest price from ${hub.highestPriceKm} km.`);
   console.log(
-    `Local table ${env.DYNAMODB_TABLE_NAME} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
+    `Local table ${(process.env.DYNAMODB_TABLE_NAME ?? "")} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
   );
 }
 

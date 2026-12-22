@@ -89,6 +89,7 @@ describe("Express API routes", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(userRepository, "resolveAccountUid").mockImplementation(async uid => uid);
   });
 
   it("GET /health returns 200 OK", async () => {
@@ -178,7 +179,10 @@ describe("Express API routes", () => {
       email: "u@example.com",
       notificationToken: "",
       role,
-      phoneNumber: "",
+      phoneNumber: "+919876543210",
+      phoneVerified: true,
+      profileCompleted: true,
+      hasPassword: true,
       photoURL: "",
       isBlocked,
     });
@@ -707,6 +711,7 @@ describe("Coverage config routes", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(userRepository, "resolveAccountUid").mockImplementation(async uid => uid);
   });
 
   it("GET /api/config/coverage is public and returns null when unset", async () => {
@@ -871,6 +876,7 @@ describe("Address coverage check", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(userRepository, "resolveAccountUid").mockImplementation(async uid => uid);
   });
 
   it("coverage unset: creating an address without a point still works", async () => {
@@ -1025,7 +1031,10 @@ describe("Center location config routes", () => {
       email: `${role}@example.com`,
       notificationToken: "",
       role,
-      phoneNumber: "",
+      phoneNumber: "+919876543210",
+      phoneVerified: true,
+      profileCompleted: true,
+      hasPassword: true,
       photoURL: "",
       isBlocked: false,
     });
@@ -1036,6 +1045,7 @@ describe("Center location config routes", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(userRepository, "resolveAccountUid").mockImplementation(async uid => uid);
   });
 
   it("GET is public and returns the new center fields when set", async () => {

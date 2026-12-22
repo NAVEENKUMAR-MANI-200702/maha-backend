@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from "express";
-import { UserRole } from "../models/domain";
+import { needsPhonePassword, UserRole } from "../models/domain";
 import { AppError } from "./errorHandler";
 
 export function requireUserProfile(
@@ -12,6 +12,16 @@ export function requireUserProfile(
   }
   if (!req.auth.user) {
     return next(new AppError("User profile not found", 404, "USER_NOT_FOUND"));
+  }
+  return next();
+}
+
+export function requireCompletedCustomer(req: Request, _res: Response, next: NextFunction) {
+  const user = req.auth?.user;
+  if (!user || (user.role === "user" && (
+    !user.phoneNumber || !user.phoneVerified || !user.profileCompleted || needsPhonePassword(user)
+  ))) {
+    return next(new AppError("Complete your profile before ordering.", 403, "PROFILE_INCOMPLETE"));
   }
   return next();
 }

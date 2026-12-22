@@ -17,11 +17,11 @@ import {
   productKeys,
   scheduleKeys,
   userKeys,
-} from "../src/models/dynamoKeys";
+} from "./dynamodb/legacy/dynamoKeys";
 import {
   batchWriteAll,
   BatchWriteRequest,
-} from "../src/repositories/baseRepository";
+} from "./dynamodb/legacy/baseRepository";
 import { buildScheduleEntriesForOrder } from "../src/repositories/deliveryRepository";
 
 function isFirestoreTimestampLike(

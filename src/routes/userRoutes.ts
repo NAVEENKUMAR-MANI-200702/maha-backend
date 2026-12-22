@@ -30,6 +30,41 @@ const addressBodySchema = z.object({
   setAsDefault: z.boolean().optional(),
 });
 
+const imageDataUriSchema = z
+  .string()
+  .trim()
+  .max(1_500_000, "Profile photo must be 1 MB or smaller")
+  .refine(
+    (val) =>
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
+    "Profile photo must be a valid JPEG, PNG, or WebP image",
+  );
+
+const imageValueSchema = z
+  .string()
+  .max(1_500_000, "Profile photo must be 1 MB or smaller")
+  .refine(
+    (val) =>
+      val === "" ||
+      /^https?:\/\/.+$/i.test(val) ||
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
+    "Profile photo must be a valid URL or compressed JPEG/PNG/WebP image",
+  );
+
+const profileAddressSchema = z.object({
+  houseNumber: z.string().trim().min(1, "House or building number is required").max(120),
+  street: z.string().trim().min(1, "Street is required").max(160),
+  locality: z.string().trim().min(1, "Locality is required").max(160),
+  city: z.string().trim().min(1, "City is required").max(100),
+  district: z.string().trim().min(1, "District is required").max(100),
+  state: z.string().trim().min(1, "State is required").max(100),
+  postalCode: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9\s-]{4,10}$/, "Enter a valid PIN / postal code"),
+  country: z.string().trim().min(2).max(80).default("India"),
+});
+
 router.post(
   "/bootstrap",
   authenticate,
@@ -41,6 +76,7 @@ router.post(
       photoURL: z.string().optional(),
       notificationToken: z.string().optional(),
       Version: z.string().optional(),
+      provider: z.enum(["google", "apple", "phone"]).optional(),
     }),
   }),
   userController.bootstrap,
@@ -54,14 +90,42 @@ router.patch(
   requireUserProfile,
   validate({
     body: z.object({
-      name: z.string().optional(),
-      phoneNumber: z.string().optional(),
+      name: z.string().trim().min(1).max(120).optional(),
+      fullName: z.string().trim().min(1).max(120).optional(),
+      photoURL: imageValueSchema.optional(),
+      profileImage: imageValueSchema.optional(),
       notificationToken: z.string().optional(),
       notificationsEnabled: z.boolean().optional(),
       Version: z.string().optional(),
     }),
   }),
   userController.updateMe,
+);
+
+router.post(
+  "/me/profile-image",
+  authenticate,
+  requireUserProfile,
+  validate({
+    body: z.object({
+      imageDataUri: imageDataUriSchema,
+    }),
+  }),
+  userController.uploadProfileImage,
+);
+
+router.put(
+  "/me/profile",
+  authenticate,
+  requireUserProfile,
+  validate({
+    body: z.object({
+      fullName: z.string().trim().min(2, "Full name is required").max(120),
+      profileImage: imageValueSchema.optional(),
+      address: profileAddressSchema,
+    }),
+  }),
+  userController.completeProfile,
 );
 
 router.delete("/me", authenticate, requireUserProfile, userController.deleteMe);

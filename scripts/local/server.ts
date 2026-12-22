@@ -4,7 +4,7 @@ applyLocalEnv();
 
 async function main() {
   const { env } = await import("../../src/config/env");
-  assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
+  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, process.env.DYNAMODB_TABLE_NAME ?? "");
   await import("../../src/server");
 }
 

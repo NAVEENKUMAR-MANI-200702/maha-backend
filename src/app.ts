@@ -1,3 +1,4 @@
+import { getDatabase } from "./config/mongodb";
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
@@ -17,16 +18,32 @@ export function createApp() {
           : env.CORS_ORIGIN.split(",").map((origin) => origin.trim()),
     }),
   );
-  app.use(express.json({ limit: "2mb" }));
+  app.use(
+    express.json({
+      limit: "2mb",
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
 
   app.get("/health", (_req, res) => {
     res.json({
       status: "ok",
       service: "mahaas-backend",
       region: env.AWS_REGION,
-      table: env.DYNAMODB_TABLE_NAME,
+      database: "mongodb",
       timestamp: new Date().toISOString(),
     });
+  });
+
+  app.get("/ready", async (_req, res) => {
+    try {
+      await (await getDatabase()).command({ ping: 1 });
+      res.json({ status: "ok", database: "mongodb" });
+    } catch {
+      res.status(503).json({ error: { code: "DATABASE_UNAVAILABLE", message: "Database is unavailable" } });
+    }
   });
 
   app.use("/api", apiRoutes);

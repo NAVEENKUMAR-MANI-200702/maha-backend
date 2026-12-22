@@ -14,7 +14,7 @@ function dateOnly(value: number | null | undefined): string {
 
 async function main() {
   const { env } = await import("../../src/config/env");
-  assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
+  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
   const { userRepository } = await import("../../src/repositories/userRepository");
   const { orderRepository } = await import("../../src/repositories/orderRepository");
   const { paymentRepository } = await import("../../src/repositories/paymentRepository");

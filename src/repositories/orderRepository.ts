@@ -1,137 +1,24 @@
-import { TABLE_NAME } from "../config/dynamodb";
 import { Order, OrderStatus, Payment } from "../models/domain";
-import { orderKeys, paymentKeys } from "../models/dynamoKeys";
-import {
-  batchGetAll,
-  getItem,
-  putItem,
-  queryAll,
-  queryPage,
-  transactWrite,
-} from "./baseRepository";
-
+import { collection, withTransaction } from "../config/mongodb";
+import { one, many, page, save, required } from "./mongoRepository";
 export const orderRepository = {
-  async getById(orderId: string): Promise<Order | null> {
-    return getItem<Order>({ PK: `ORDER#${orderId}`, SK: "METADATA" });
-  },
-
-  async getByIds(orderIds: string[]): Promise<Order[]> {
-    return batchGetAll<Order>(
-      orderIds.map((id) => ({ PK: `ORDER#${id}`, SK: "METADATA" })),
-    );
-  },
-
-  async listByUserPaginated(
-    userId: string,
-    limit = 20,
-    cursor?: string | null,
-  ) {
-    return queryPage<Order>({
-      IndexName: "GSI1",
-      KeyConditionExpression: "GSI1PK = :pk",
-      ExpressionAttributeValues: {
-        ":pk": `USER_ORDERS#${userId}`,
-      },
-      ScanIndexForward: false,
-      Limit: limit,
-      cursor,
-    });
-  },
-
-  async listAllByUser(userId: string): Promise<Order[]> {
-    return queryAll<Order>({
-      IndexName: "GSI1",
-      KeyConditionExpression: "GSI1PK = :pk",
-      ExpressionAttributeValues: {
-        ":pk": `USER_ORDERS#${userId}`,
-      },
-      ScanIndexForward: false,
-    });
-  },
-
-  async listByStatus(status: OrderStatus): Promise<Order[]> {
-    return queryAll<Order>({
-      IndexName: "GSI2",
-      KeyConditionExpression: "GSI2PK = :pk",
-      ExpressionAttributeValues: {
-        ":pk": `ORDER_STATUS#${status}`,
-      },
-      ScanIndexForward: false,
-    });
-  },
-
-  async listAll(): Promise<Order[]> {
-    return queryAll<Order>({
-      IndexName: "GSI3",
-      KeyConditionExpression: "GSI3PK = :pk",
-      ExpressionAttributeValues: {
-        ":pk": "ENTITY#ORDER",
-      },
-      ScanIndexForward: false,
-    });
-  },
-
-  async saveOrderAndPayment(order: Order, payment: Payment): Promise<void> {
-    const paymentCreatedAt = payment.createdAt ?? order.orderDate;
-    await transactWrite([
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...order,
-            ...orderKeys(order.id, order.userId, order.status, order.orderDate),
-          },
-        },
-      },
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...payment,
-            ...paymentKeys(payment.id, payment.userId, paymentCreatedAt),
-          },
-        },
-      },
-    ]);
-  },
-
-  async saveOrder(order: Order): Promise<Order> {
-    await putItem({
-      ...order,
-      ...orderKeys(order.id, order.userId, order.status, order.orderDate),
-    });
-    return order;
-  },
-
-  async saveOrderWithPaymentAmount(
-    order: Order,
-    paymentId: string,
-    amount: number,
-    cancelledAt?: string,
-  ): Promise<void> {
-    await transactWrite([
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...order,
-            ...orderKeys(order.id, order.userId, order.status, order.orderDate),
-          },
-        },
-      },
-      {
-        Update: {
-          TableName: TABLE_NAME,
-          Key: { PK: `PAYMENT#${paymentId}`, SK: "METADATA" },
-          UpdateExpression: cancelledAt
-            ? "SET amount = :amount, cancelledAt = :cancelledAt"
-            : "SET amount = :amount",
-          ExpressionAttributeValues: cancelledAt
-            ? { ":amount": amount, ":cancelledAt": cancelledAt }
-            : { ":amount": amount },
-          ConditionExpression: "attribute_exists(PK)",
-        },
-      },
-    ]);
-  },
+    getById: (id: string) => one<Order>("orders", { id }),
+    getByIds: (ids: string[]) => many<Order>("orders", { id: { $in: [...new Set(ids)] } }, { id: 1 }),
+    listByUserPaginated: (userId: string, limit = 20, cursor?: string | null) => page<Order>("orders", { userId }, ["orderDate", "id"], limit, -1, "orders:" + userId, cursor),
+    listAllByUser: (userId: string) => many<Order>("orders", { userId }, { orderDate: -1, id: -1 }),
+    listByStatus: (status: OrderStatus) => many<Order>("orders", { status }, { orderDate: -1, id: -1 }),
+    listAll: () => many<Order>("orders", {}, { orderDate: -1, id: -1 }),
+    async saveOrderAndPayment(order: Order, payment: Payment) {
+        await withTransaction(async (session) => {
+            await save("orders", { id: order.id }, { ...order }, session);
+            await save("payments", { id: payment.id }, { ...payment, createdAt: payment.createdAt ?? order.orderDate }, session);
+        });
+    },
+    async saveOrder(order: Order) { await save("orders", { id: order.id }, { ...order }); return order; },
+    async saveOrderWithPaymentAmount(order: Order, paymentId: string, amount: number, cancelledAt?: string) {
+        await withTransaction(async (session) => {
+            await save("orders", { id: order.id }, { ...order }, session);
+            required(await (await collection("payments")).updateOne({ id: paymentId }, { $set: { amount, ...(cancelledAt ? { cancelledAt } : {}) } }, { session }));
+        });
+    },
 };

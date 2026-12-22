@@ -25,11 +25,11 @@ vi.hoisted(() => {
   process.env.DYNAMODB_TABLE_NAME = "maha-localScheduleTestDb";
 });
 
-const client = new DynamoDBClient({ region: env.AWS_REGION, endpoint: env.DYNAMODB_ENDPOINT });
+const client = new DynamoDBClient({ region: env.AWS_REGION, endpoint: process.env.DYNAMODB_ENDPOINT });
 
 async function dropTable() {
   try {
-    await client.send(new DeleteTableCommand({ TableName: env.DYNAMODB_TABLE_NAME }));
+    await client.send(new DeleteTableCommand({ TableName: (process.env.DYNAMODB_TABLE_NAME ?? "") }));
   } catch (error) {
     if (!(error instanceof ResourceNotFoundException)) throw error;
   }
@@ -55,10 +55,10 @@ describe("create-with-frequency on a real DynamoDB engine", () => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
-    assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
-    expect(env.DYNAMODB_TABLE_NAME).toBe("maha-localScheduleTestDb");
+    assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+    expect((process.env.DYNAMODB_TABLE_NAME ?? "")).toBe("maha-localScheduleTestDb");
     await dropTable();
-    await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+    await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
     await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
     const createdAt = "2026-01-01T00:00:00.000Z";
     const milk: Product = {

@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import dayjs from "dayjs";
-import { TABLE_NAME } from "../config/dynamodb";
 import { AppError } from "../middleware/errorHandler";
 import { Address, AddressApprovalStatus, Order } from "../models/domain";
-import { addressKeys, orderKeys } from "../models/dynamoKeys";
-import { transactWrite } from "../repositories/baseRepository";
+import { reviewAddressTransaction } from "../repositories/addressMutationRepository";
 import { deliveryRepository } from "../repositories/deliveryRepository";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
@@ -74,9 +72,12 @@ export const addressService = {
     };
 
     if (addressInput.phoneNumber) {
-      await userRepository.updateUserFields(uid, {
-        phoneNumber: addressInput.phoneNumber,
-      });
+      const profile = await userRepository.getProfileById(uid);
+      if (profile && !profile.phoneVerified) {
+        await userRepository.updateUserFields(uid, {
+          phoneNumber: addressInput.phoneNumber,
+        });
+      }
     }
 
     await userRepository.saveAddress(
@@ -206,19 +207,6 @@ export const addressService = {
       updatedAt: reviewedAt,
     };
 
-    const transactItems: any[] = [
-      {
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...updatedAddress,
-            ...addressKeys(userId, addressId),
-          },
-          ConditionExpression: "attribute_exists(PK) AND (attribute_not_exists(isApproved) OR isApproved = :pending)",
-          ExpressionAttributeValues: { ":pending": "pending" },
-        },
-      },
-    ];
 
     for (const order of eligibleOrders) {
       const requestedStartDate = order.requestedStartDate ?? null;
@@ -266,21 +254,9 @@ export const addressService = {
       }
 
       updatedOrders.push(nextOrder);
-      transactItems.push({
-        Put: {
-          TableName: TABLE_NAME,
-          Item: {
-            ...nextOrder,
-            ...orderKeys(nextOrder.id, nextOrder.userId, nextOrder.status, nextOrder.orderDate),
-          },
-          ConditionExpression: "attribute_exists(PK) AND #status = :pending",
-          ExpressionAttributeNames: { "#status": "status" },
-          ExpressionAttributeValues: { ":pending": "pending" },
-        },
-      });
     }
 
-    await transactWrite(transactItems);
+    await reviewAddressTransaction(userId, updatedAddress, updatedOrders);
 
     // Sync schedule adjacency records for affected recurring orders
     await Promise.all(

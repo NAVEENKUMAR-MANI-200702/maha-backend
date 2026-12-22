@@ -13,7 +13,20 @@ export const userController = {
         photoURL: req.body.photoURL ?? req.auth!.photoURL,
         version: req.body.Version,
         notificationToken: req.body.notificationToken,
+        provider: req.body.provider,
       });
+      res.json({ data: user });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async completeProfile(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = await userService.completeOrUpdateProfile(
+        req.auth!.uid,
+        req.body,
+      );
       res.json({ data: user });
     } catch (error) {
       next(error);
@@ -32,6 +45,18 @@ export const userController = {
   async updateMe(req: Request, res: Response, next: NextFunction) {
     try {
       const user = await userService.updateMe(req.auth!.uid, req.body);
+      res.json({ data: user });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async uploadProfileImage(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = await userService.uploadMyProfileImage(
+        req.auth!.uid,
+        req.body.imageDataUri,
+      );
       res.json({ data: user });
     } catch (error) {
       next(error);

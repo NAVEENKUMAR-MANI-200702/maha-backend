@@ -1,82 +1,17 @@
 import { Product } from "../models/domain";
-import { productKeys, stripDynamoKeys } from "../models/dynamoKeys";
-import {
-  batchGetAll,
-  deleteItem,
-  getItem,
-  putItem,
-  queryAll,
-  updateItem,
-} from "./baseRepository";
-
+import { collection } from "../config/mongodb";
+import { one, many, clean } from "./mongoRepository";
 export const productRepository = {
-  async listAll(): Promise<Product[]> {
-    return queryAll<Product>({
-      IndexName: "GSI1",
-      KeyConditionExpression: "GSI1PK = :pk",
-      ExpressionAttributeValues: {
-        ":pk": "ENTITY#PRODUCT",
-      },
-    });
-  },
-
-  async getById(productId: string): Promise<Product | null> {
-    return getItem<Product>({ PK: `PRODUCT#${productId}`, SK: "METADATA" });
-  },
-
-  async getByIds(productIds: string[]): Promise<Product[]> {
-    const keys = productIds.map((id) => ({
-      PK: `PRODUCT#${id}`,
-      SK: "METADATA",
-    }));
-    return batchGetAll<Product>(keys);
-  },
-
-  async create(product: Product): Promise<Product> {
-    await putItem({
-      ...product,
-      ...productKeys(product.id, product.createdAt),
-    });
-    return product;
-  },
-
-  async update(
-    productId: string,
-    updates: Partial<Product>,
-  ): Promise<Product | null> {
-    const expressionParts: string[] = [];
-    const names: Record<string, string> = {};
-    const values: Record<string, unknown> = {};
-
-    const cleanUpdates = Object.entries(updates).filter(
-      ([key, value]) => key !== "id" && key !== "createdAt" && value !== undefined,
-    );
-
-    cleanUpdates.forEach(([key, value], index) => {
-      const attrName = `#f${index}`;
-      const attrVal = `:v${index}`;
-      names[attrName] = key;
-      values[attrVal] = value;
-      expressionParts.push(`${attrName} = ${attrVal}`);
-    });
-
-    if (expressionParts.length === 0) {
-      return this.getById(productId);
-    }
-
-    const updated = await updateItem({
-      Key: { PK: `PRODUCT#${productId}`, SK: "METADATA" },
-      UpdateExpression: `SET ${expressionParts.join(", ")}`,
-      ExpressionAttributeNames: names,
-      ExpressionAttributeValues: values,
-      ConditionExpression: "attribute_exists(PK)",
-      ReturnValues: "ALL_NEW",
-    });
-
-    return updated ? stripDynamoKeys<Product>(updated) : null;
-  },
-
-  async delete(productId: string): Promise<void> {
-    await deleteItem({ PK: `PRODUCT#${productId}`, SK: "METADATA" });
-  },
+    listAll: () => many<Product>("products", {}, { createdAt: 1, id: 1 }),
+    getById: (id: string) => one<Product>("products", { id }),
+    getByIds: (ids: string[]) => many<Product>("products", { id: { $in: [...new Set(ids)] } }, { id: 1 }),
+    async create(product: Product) { await (await collection("products")).insertOne({ ...product }); return product; },
+    async update(id: string, updates: Partial<Product>) {
+        const { id: ignoredId, createdAt: ignoredDate, ...rest } = updates;
+        const patch = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined));
+        if (!Object.keys(patch).length)
+            return this.getById(id);
+        return clean<Product>(await (await collection("products")).findOneAndUpdate({ id }, { $set: patch }, { returnDocument: "after" }));
+    },
+    async delete(id: string) { await (await collection("products")).deleteOne({ id }); },
 };
