@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { buildSchedule, businessToday, datesForRule, isRealDate, monthEnd, slotCutoffMs } from "../src/utils/schedule";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildSchedule, businessToday, datesForRule, isRealDate, istDayEndMs, monthEnd, slotCutoffMs } from "../src/utils/schedule";
 
 // Expected results are the POC worked examples in
 // reports/features/2026-12-17-milk-subscription-schedule/analysis.md section 6.
@@ -91,6 +91,33 @@ describe("businessToday / monthEnd", () => {
     expect(monthEnd("2026-12-18")).toBe("2026-12-31");
     expect(monthEnd("2028-02-01")).toBe("2028-02-29");
     expect(monthEnd("2027-02-10")).toBe("2027-02-28");
+  });
+});
+
+// India time must not depend on reading a date back from text: a JavaScript engine that
+// cannot do that made dayjs().tz() fall back to UTC without an error (P4).
+describe("India time when the engine's date text cannot be read back", () => {
+  const unreadable = () => vi.spyOn(Date.prototype, "toLocaleString").mockReturnValue("unreadable");
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("19:00 UTC is already the next business day", () => {
+    unreadable();
+    expect(businessToday(new Date("2026-12-23T19:00:00Z"))).toBe("2026-12-24");
+  });
+
+  it("buildSchedule refuses a start date of today", () => {
+    unreadable();
+    expect(buildSchedule({ startDate: TODAY, frequency: "daily" }, TODAY)).toEqual({
+      ok: false,
+      error: "START_NOT_IN_FUTURE",
+    });
+  });
+
+  it("the day ends at 23:59:59.999 India time", () => {
+    unreadable();
+    expect(istDayEndMs("2026-12-18")).toBe(Date.parse("2026-12-18T23:59:59.999+05:30"));
   });
 });
 

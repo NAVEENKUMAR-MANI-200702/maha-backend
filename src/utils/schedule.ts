@@ -1,14 +1,14 @@
 import dayjs from "dayjs";
-import timezone from "dayjs/plugin/timezone";
 import utc from "dayjs/plugin/utc";
 import type { DeliverySlot, ScheduleFrequency } from "../models/domain";
 
 dayjs.extend(utc);
-dayjs.extend(timezone);
 
 // Business dates are Asia/Kolkata calendar dates ("YYYY-MM-DD"), independent of
 // the zone the server process runs in.
-const TZ = "Asia/Kolkata";
+// India is always UTC+5:30. Do not use dayjs().tz(): on the phone it can silently fall back to UTC.
+const IST_OFFSET_MINUTES = 330;
+const IST_OFFSET_MS = IST_OFFSET_MINUTES * 60 * 1000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface ScheduleInput {
@@ -38,14 +38,17 @@ export type ScheduleResult =
     }
   | { ok: false; error: ScheduleError; date?: string };
 
-const ist = (date: string) => dayjs.tz(date, TZ);
+const ist = (date: string) => dayjs.utc(date);
 const fmt = (d: dayjs.Dayjs) => d.format("YYYY-MM-DD");
 export const isRealDate = (date: unknown): date is string =>
   typeof date === "string" && DATE_RE.test(date) && fmt(ist(date)) === date;
 
+/** An instant as India wall-clock time. Only for formatting. */
+export const toIst = (at: Date | string) => dayjs.utc(at).add(IST_OFFSET_MINUTES, "minute");
+
 /** The IST calendar date of an instant. */
 export function businessToday(now: Date = new Date()): string {
-  return dayjs(now).tz(TZ).format("YYYY-MM-DD");
+  return toIst(now).format("YYYY-MM-DD");
 }
 
 /**
@@ -147,12 +150,12 @@ export function buildSchedule(
 
 /** Epoch ms of IST midnight at the start of a business date. */
 export function istDayStartMs(date: string): number {
-  return ist(date).valueOf();
+  return ist(date).valueOf() - IST_OFFSET_MS;
 }
 
 /** Epoch ms of the last millisecond of a business date in IST. */
 export function istDayEndMs(date: string): number {
-  return ist(date).endOf("day").valueOf();
+  return ist(date).endOf("day").valueOf() - IST_OFFSET_MS;
 }
 
 // Changes to a delivery close at a fixed time of the delivery day (decision D9). The only
