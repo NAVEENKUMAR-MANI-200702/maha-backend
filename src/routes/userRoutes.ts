@@ -122,7 +122,7 @@ router.put(
     body: z.object({
       fullName: z.string().trim().min(2, "Full name is required").max(120),
       profileImage: imageValueSchema.optional(),
-      address: profileAddressSchema,
+      address: profileAddressSchema.optional(),
     }),
   }),
   userController.completeProfile,

@@ -243,7 +243,7 @@ export const userService = {
     input: {
       fullName: string;
       profileImage?: string;
-      address: UserAddressProfile;
+      address?: UserAddressProfile;
     },
   ): Promise<PublicUser> {
     const [existing, existingRaw] = await Promise.all([
@@ -273,22 +273,24 @@ export const userService = {
       input.profileImage,
     );
 
-    const normalizedAddress: UserAddressProfile = {
-      houseNumber: input.address.houseNumber.trim(),
-      street: input.address.street.trim(),
-      locality: input.address.locality.trim(),
-      city: input.address.city.trim(),
-      district: input.address.district.trim(),
-      state: input.address.state.trim(),
-      postalCode: input.address.postalCode.trim(),
-      country: input.address.country.trim() || "India",
-    };
+    const normalizedAddress: UserAddressProfile | undefined = input.address
+      ? {
+          houseNumber: input.address.houseNumber.trim(),
+          street: input.address.street.trim(),
+          locality: input.address.locality.trim(),
+          city: input.address.city.trim(),
+          district: input.address.district.trim(),
+          state: input.address.state.trim(),
+          postalCode: input.address.postalCode.trim(),
+          country: input.address.country.trim() || "India",
+        }
+      : undefined;
 
     const updated = await userRepository.updateUserFields(uid, {
       name: cleanName,
       fullName: cleanName,
       ...imageUpdates,
-      address: normalizedAddress,
+      ...(normalizedAddress ? { address: normalizedAddress } : {}),
       profileCompleted: true,
     });
 

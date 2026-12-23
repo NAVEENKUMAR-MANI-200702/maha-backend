@@ -33,7 +33,18 @@ const productBodySchema = z.object({
   deletedAt: z.string().nullable().optional(),
 });
 
-router.get("/", productController.list);
+const listProductsQuerySchema = z.object({
+  page: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  category: z.enum(["all", "subscription", "dairy"]).optional(),
+  search: z.string().trim().max(120).optional(),
+});
+
+router.get(
+  "/",
+  validate({ query: listProductsQuerySchema }),
+  productController.list,
+);
 router.get("/:productId", productController.getById);
 
 router.post(
