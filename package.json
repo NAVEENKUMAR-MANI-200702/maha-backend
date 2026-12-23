@@ -17,8 +17,7 @@
     "migrate:mongodb": "tsx scripts/mongodb/migrate.ts",
     "test:mongo": "vitest run --config vitest.mongo.config.ts",
     "dev:local": "tsx src/server.ts",
-    "seed:products": "tsx scripts/mongodb/seedProducts.ts",
-    "seed:configuration": "tsx scripts/mongodb/seedConfiguration.ts"
+    "seed:products": "tsx scripts/mongodb/seedProducts.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1194.0",

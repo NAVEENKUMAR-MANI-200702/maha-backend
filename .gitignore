@@ -5,5 +5,4 @@ dist/
 !package.json
 !package-lock.json
 !tsconfig.json
-!config/maha_local.configuration.json
 .aws-sam/
