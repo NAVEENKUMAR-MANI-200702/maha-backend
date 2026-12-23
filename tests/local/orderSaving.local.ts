@@ -185,9 +185,16 @@ function meetBeforeSaving(mode: "together" | "skip first" | "paid first") {
 }
 
 describe("safe order saving on a real MongoDB engine", () => {
-  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  // A plain wrapper, not a spy: vi.restoreAllMocks(), also inside a test, would remove a spy
+  // and wipe its recorded calls.
+  const realFetch = globalThis.fetch;
+  const fetchCalls: unknown[] = [];
 
   beforeAll(async () => {
+    globalThis.fetch = (...args) => {
+      fetchCalls.push(args[0]);
+      return realFetch(...args);
+    };
     assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
     expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
     await dropDatabase();
@@ -205,11 +212,11 @@ describe("safe order saving on a real MongoDB engine", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     // Test users have no notification token, so no push may ever be attempted.
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetchCalls.splice(0)).toEqual([]);
   });
 
   afterAll(async () => {
-    fetchSpy.mockRestore();
+    globalThis.fetch = realFetch;
     await dropDatabase();
   });
 

@@ -104,9 +104,16 @@ const change = (orderId: string, change: any, extra: Record<string, unknown> = {
 const paymentAmount = async (paymentId: string) => (await paymentRepository.getById(paymentId))!.amount;
 
 describe("day changes on a real MongoDB engine", () => {
-  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  // A plain wrapper, not a spy: vi.restoreAllMocks(), also inside a test, would remove a spy
+  // and wipe its recorded calls.
+  const realFetch = globalThis.fetch;
+  const fetchCalls: unknown[] = [];
 
   beforeAll(async () => {
+    globalThis.fetch = (...args) => {
+      fetchCalls.push(args[0]);
+      return realFetch(...args);
+    };
     assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
     expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
     await dropDatabase();
@@ -122,11 +129,11 @@ describe("day changes on a real MongoDB engine", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     // Test users have no notification token, so no push may ever be attempted.
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetchCalls.splice(0)).toEqual([]);
   });
 
   afterAll(async () => {
-    fetchSpy.mockRestore();
+    globalThis.fetch = realFetch;
     await dropDatabase();
   });
 
@@ -225,7 +232,7 @@ describe("day changes on a real MongoDB engine", () => {
     expect(rows["2026-12-10|morning"].slotStatus).toBe("skipped");
   });
 
-  it("only the history record clashes: a replay, not a clash; the order is not saved", async () => {
+  it("a history record written before the service's \"already saved?\" check: answered as a replay, the order is not saved", async () => {
     const { id } = await seedSubscription();
     const requestId = nextRequestId();
     const getById = orderRepository.getById.bind(orderRepository);
@@ -234,7 +241,8 @@ describe("day changes on a real MongoDB engine", () => {
       const order = await getById(orderId);
       if (!wrote) {
         wrote = true;
-        // Someone wrote the history record of this request between our read and our save.
+        // Someone wrote the history record of this request between our read and the
+        // service's "already saved?" check, so no save is attempted.
         await (await collection("orderChanges")).insertOne({ id: requestId, orderId: id, type: "skip", at: "2026-12-07T04:29:00.000Z", byUid: UID, byRole: "customer", removed: [], added: [], totalBefore: 1, totalAfter: 1 });
       }
       return order;
