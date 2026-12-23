@@ -3,52 +3,168 @@ import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
 import { Address, AddressApprovalStatus, Order } from "../models/domain";
 import { reviewAddressTransaction } from "../repositories/addressMutationRepository";
-import { deliveryRepository } from "../repositories/deliveryRepository";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
-import {
-  ADDRESS_DECLINED_MESSAGE,
-  reconcileDeliverySchedule,
-} from "../utils/pricing";
-import { CoverageArea, findCoverageArea } from "../utils/geoCoverage";
+import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
+import { ChangeSummary, SettleOutcome } from "../utils/subscriptionChange";
+import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
-
-const OUTSIDE_COVERAGE_MESSAGE =
-  "Sorry! We currently deliver only within selected areas of Coimbatore. Please select a location inside the highlighted area.";
-
-// Coverage off (nothing configured) returns null and nothing changes.
-// Coverage on: the point must exist and fall inside an area; the matched area
-// then decides city, state and country.
-async function matchCoverageArea(point: {
-  latitude?: string;
-  longitude?: string;
-}): Promise<CoverageArea | null> {
-  const coverage = await configService.getParsedCoverage();
-  if (!coverage) return null;
-
-  const hasPoint =
-    Boolean(point.latitude?.trim()) && Boolean(point.longitude?.trim());
-  const latitude = hasPoint ? Number(point.latitude) : Number.NaN;
-  const longitude = hasPoint ? Number(point.longitude) : Number.NaN;
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-    throw new AppError(
-      "Select your delivery location on the map.",
-      400,
-      "ADDRESS_LOCATION_REQUIRED",
-    );
-  }
-
-  const area = findCoverageArea(coverage, latitude, longitude);
-  if (!area) {
-    throw new AppError(OUTSIDE_COVERAGE_MESSAGE, 422, "ADDRESS_OUTSIDE_COVERAGE");
-  }
-  return area;
-}
+import {
+  sendChangeMessages,
+  settledAddressMessage,
+  subscriptionChangeService,
+} from "./subscriptionChangeService";
 
 const samePoint = (a: Address, b: Address) =>
   Number(a.latitude) === Number(b.latitude) &&
   Number(a.longitude) === Number(b.longitude);
+
+interface SettledRequest {
+  orderId: string;
+  outcome: SettleOutcome;
+  order: Order;
+  summary: ChangeSummary;
+}
+
+/**
+ * Settles every running order whose waiting request is for this address. Each order has its
+ * own save, so one that is busy or fails does not stop the others (a repeat of the same
+ * decision finishes it). Returns the ids of the orders that were settled.
+ */
+async function settleWaitingRequests(
+  userId: string,
+  address: Address,
+  decision: AddressApprovalStatus,
+  reviewedBy?: { uid: string; name?: string },
+): Promise<{ settled: string[]; results: SettledRequest[] }> {
+  const settled: string[] = [];
+  const results: SettledRequest[] = [];
+  if (decision !== "approved" && decision !== "declined") return { settled, results };
+  const waiting = await ordersWithRequestFor(userId, address.id);
+  for (const order of waiting) {
+    try {
+      const outcome = await subscriptionChangeService.settlePendingAddressDetailed({
+        orderId: order.id,
+        address,
+        decision,
+        reviewer: { uid: reviewedBy?.uid, role: "admin", name: reviewedBy?.name },
+      });
+      if (outcome !== "none") {
+        settled.push(order.id);
+        results.push({ ...outcome, orderId: order.id });
+      }
+    } catch (error) {
+      console.warn(
+        `Address ${decision}, but the waiting request of order ${order.id} was not settled:`,
+        (error as { code?: string })?.code ?? (error as Error)?.name,
+      );
+    }
+  }
+  return { settled, results };
+}
+
+/**
+ * The customer's messages after an admin decided on an address. The plain message is for the
+ * address itself and for new orders that were waiting for it. A running order with a waiting
+ * request gets its own message (plan v6 S6): applied, declined or nothing left to change. These
+ * are stored in the customer's list because the customer waits for them.
+ */
+async function notifyAddressDecision(
+  userId: string,
+  address: Address,
+  decision: AddressApprovalStatus,
+  processedOrderIds: string[],
+  requestResults: SettledRequest[],
+  activationDates: number[],
+  adminName?: string,
+) {
+  const isApproved = decision === "approved";
+  const isDeclined = decision === "declined";
+  const firstActivationDate = activationDates.length ? Math.min(...activationDates) : null;
+  const cancelled = isDeclined && processedOrderIds.length > 0;
+
+  // The plain message and every order's pair of messages run at the same time (each handles its
+  // own errors), so the reply waits for the slowest one and not for the sum.
+  const sends: Promise<unknown>[] = [];
+
+  if (processedOrderIds.length > 0 || requestResults.length === 0) {
+    const title = isApproved
+      ? "Address Approved ✅"
+      : cancelled
+        ? "Order cancelled: delivery unavailable"
+        : isDeclined
+          ? "Address not approved"
+          : "Address approval updated";
+    const body = isApproved
+      ? firstActivationDate
+        ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
+        : "Your address has been approved."
+      : isDeclined
+        ? ADDRESS_DECLINED_MESSAGE
+        : "Your address is waiting for approval.";
+
+    sends.push(
+      (async () => {
+        try {
+          const customer = await userRepository.getProfileById(userId);
+          await notificationService.notifyUser({
+            userId,
+            userToken: customer?.notificationToken,
+            title,
+            body,
+            type: isDeclined ? "address_declined" : "address_approval",
+            addressId: address.id,
+            orderIds: processedOrderIds,
+          });
+        } catch (error) {
+          console.warn("Address approval notification failed:", error);
+        }
+      })(),
+    );
+  }
+
+  for (const result of requestResults) {
+    sends.push(
+      sendChangeMessages({
+        order: result.order,
+        message: settledAddressMessage(result.outcome, result.order, result.summary, address.id),
+        adminName,
+      }),
+    );
+  }
+  await Promise.allSettled(sends);
+}
+
+const addressInUse = () =>
+  new AppError(
+    "An order is waiting for approval of this address. Please wait, or use another address.",
+    409,
+    "ADDRESS_IN_USE",
+  );
+
+/** Running orders with a waiting request for this address (an admin has to decide). */
+async function ordersWithRequestFor(uid: string, addressId: string): Promise<Order[]> {
+  const orders = await orderRepository.listAllByUser(uid);
+  return orders.filter((order) => order.pendingAddressChange?.address?.id === addressId);
+}
+
+/**
+ * Orders that wait for an admin to approve this address: a new order that was placed with it
+ * (D25, F1, F3) and running orders with a request for it. Their pin and the address itself
+ * must not move or disappear meanwhile.
+ */
+async function ordersWaitingForAddress(uid: string, addressId: string): Promise<Order[]> {
+  const orders = await orderRepository.listAllByUser(uid);
+  return orders.filter(
+    (order) =>
+      (order.pendingAddressChange?.address?.id === addressId &&
+        (order.status === "pending" || order.status === "in-progress")) ||
+      (order.status === "pending" &&
+        order.address?.id === addressId &&
+        (order.address?.isApproved ?? "pending") === "pending"),
+  );
+}
 
 export const addressService = {
   async addAddress(
@@ -56,7 +172,7 @@ export const addressService = {
     addressInput: Omit<Address, "id" | "isApproved" | "createdAt" | "updatedAt">,
     setAsDefault = false,
   ) {
-    const area = await matchCoverageArea(addressInput);
+    const area = await configService.matchCoverageArea(addressInput);
     const existingAddresses = await userRepository.getAddresses(uid);
     const shouldBeDefault = setAsDefault || existingAddresses.length === 0;
     const now = new Date().toISOString();
@@ -104,7 +220,11 @@ export const addressService = {
     const pointChanged =
       !existing.latitude || !existing.longitude || !samePoint(existing, merged);
     // Saved points outside the area stay editable while the point is unchanged.
-    const area = pointChanged ? await matchCoverageArea(merged) : null;
+    const area = pointChanged ? await configService.matchCoverageArea(merged) : null;
+    // The pin of an address an order waits for stays; text edits are fine (D25).
+    if (pointChanged && existing.latitude && existing.longitude) {
+      if ((await ordersWaitingForAddress(uid, addressId)).length > 0) throw addressInUse();
+    }
 
     const allAddresses = await userRepository.getAddresses(uid);
     const updatedAddress: Address = {
@@ -134,6 +254,8 @@ export const addressService = {
       throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
     }
 
+    if ((await ordersWaitingForAddress(uid, addressId)).length > 0) throw addressInUse();
+
     const remaining = addresses.filter((a) => a.id !== addressId);
     const usable = remaining.filter((a) => a.isApproved !== "declined");
     const existingDefault = usable.find((a) => a.isDefault === true);
@@ -159,6 +281,8 @@ export const addressService = {
     addressId: string;
     isApproved: AddressApprovalStatus;
     orderIds: string[];
+    /** The admin who decided; goes into the history of orders with a waiting request. */
+    reviewedBy?: { uid: string; name?: string };
   }) {
     const { userId, addressId, isApproved, orderIds } = params;
     const isAddressApproved = isApproved === "approved";
@@ -171,6 +295,20 @@ export const addressService = {
     }
 
     if ((address.isApproved ?? "pending") !== "pending") {
+      // The server may have stopped after the address was saved and before the running
+      // orders were settled: the same decision again finishes them. Anything else is refused.
+      if (isApproved === address.isApproved && (isAddressApproved || isAddressDeclined)) {
+        const { settled: finished, results } = await settleWaitingRequests(
+          userId,
+          address,
+          isApproved,
+          params.reviewedBy,
+        );
+        if (finished.length > 0) {
+          await notifyAddressDecision(userId, address, isApproved, [], results, [], params.reviewedBy?.name);
+          return { address, processedOrderIds: [], activationDates: [], addressChangeOrderIds: finished };
+        }
+      }
       throw new AppError(
         "This address request was already reviewed. Refresh the list and try again.",
         409,
@@ -196,7 +334,6 @@ export const addressService = {
         order.status === "pending",
     );
 
-    const approvalDate = dayjs().startOf("day");
     const activationDates: number[] = [];
     const processedOrderIds: string[] = [];
     const updatedOrders: Order[] = [];
@@ -209,98 +346,65 @@ export const addressService = {
 
 
     for (const order of eligibleOrders) {
-      const requestedStartDate = order.requestedStartDate ?? null;
-      const activationDate = isAddressApproved
-        ? Math.max(requestedStartDate ?? 0, approvalDate.valueOf())
-        : null;
-      const deliveryStatus =
-        isAddressApproved && order.isRecurring && activationDate !== null
-          ? reconcileDeliverySchedule(order, activationDate)
-          : order.deliveryStatus;
-
-      if (isAddressApproved && activationDate !== null) {
-        activationDates.push(activationDate);
-      }
       processedOrderIds.push(order.id);
 
-      const nextStatus = isAddressApproved
-        ? ("in-progress" as const)
-        : isAddressDeclined
-          ? ("cancelled" as const)
-          : ("pending" as const);
-
-      const nextOrder: Order = {
-        ...order,
-        address: {
-          ...order.address,
-          isApproved,
+      let nextOrder: Order;
+      if (isAddressApproved) {
+        // The approval day is an IST day, whatever zone the server runs in.
+        const started = activateApprovedOrder(order, updatedAddress, new Date(reviewedAt));
+        activationDates.push(started.activationDate);
+        nextOrder = started.order;
+      } else {
+        nextOrder = {
+          ...order,
+          address: {
+            ...order.address,
+            isApproved,
+            updatedAt: reviewedAt,
+          },
+          activationDate: null,
+          status: isAddressDeclined ? "cancelled" : "pending",
           updatedAt: reviewedAt,
-        },
-        activationDate,
-        status: nextStatus,
-        updatedAt: reviewedAt,
-        ...(deliveryStatus ? { deliveryStatus } : {}),
-        ...(isAddressDeclined
-          ? {
-              cancelledAt: reviewedAt,
-              cancelledBy: "admin",
-              cancellationReason: ADDRESS_DECLINED_MESSAGE,
-            }
-          : {}),
-      };
-
-      if (isAddressApproved && activationDate !== null) {
-        delete nextOrder.requestedStartDate;
+          ...(isAddressDeclined
+            ? {
+                cancelledAt: reviewedAt,
+                cancelledBy: "admin",
+                cancellationReason: ADDRESS_DECLINED_MESSAGE,
+              }
+            : {}),
+        };
       }
 
       updatedOrders.push(nextOrder);
     }
 
+    // Address, orders and their agent-list rows are saved together. An order that changed
+    // or stopped being pending refuses the whole approval (409).
     await reviewAddressTransaction(userId, updatedAddress, updatedOrders);
 
-    // Sync schedule adjacency records for affected recurring orders
-    await Promise.all(
-      updatedOrders
-        .filter((order) => order.isRecurring)
-        .map((order) => deliveryRepository.syncOrderSchedule(order)),
+    // Running orders that wait for this address (D22): each is settled in its own save.
+    const { settled: addressChangeOrderIds, results: requestResults } = await settleWaitingRequests(
+      userId,
+      updatedAddress,
+      isApproved,
+      params.reviewedBy,
     );
 
-    const customer = await userRepository.getProfileById(userId);
-    const firstActivationDate = activationDates.length
-      ? Math.min(...activationDates)
-      : null;
-
-    const notificationTitle = isAddressApproved
-      ? "Address Approved ✅"
-      : isAddressDeclined
-        ? "Order cancelled: delivery unavailable"
-        : "Address approval updated";
-    const notificationBody = isAddressApproved
-      ? firstActivationDate
-        ? `Your address is approved. Your orders will start from ${dayjs(firstActivationDate).format("DD MMM YYYY")}.`
-        : "Your address has been approved."
-      : isAddressDeclined
-        ? ADDRESS_DECLINED_MESSAGE
-        : "Your address is waiting for approval.";
-
-    try {
-      await notificationService.notifyUser({
-        userId,
-        userToken: customer?.notificationToken,
-        title: notificationTitle,
-        body: notificationBody,
-        type: isAddressDeclined ? "address_declined" : "address_approval",
-        addressId,
-        orderIds: processedOrderIds,
-      });
-    } catch (error) {
-      console.warn("Address approval notification failed:", error);
-    }
+    await notifyAddressDecision(
+      userId,
+      updatedAddress,
+      isApproved,
+      processedOrderIds,
+      requestResults,
+      activationDates,
+      params.reviewedBy?.name,
+    );
 
     return {
       address: updatedAddress,
       processedOrderIds,
       activationDates,
+      addressChangeOrderIds,
     };
   },
 };

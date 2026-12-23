@@ -655,7 +655,7 @@ describe("slice 2 on a real MongoDB engine", () => {
     expect(await orderService.listAllOrdersForUser(uid)).toHaveLength(2);
   });
 
-  it("KNOWN GAP G4: a skip after paid changes the payment amount while success stays true", async () => {
+  it("G4 fixed (plan v6, D24): a skip after paid is refused with 409 ORDER_PAID and the payment stays as it was", async () => {
     const { uid, order } = await approvedSubscription("k5");
     await paymentService.updatePaymentStatus({
       orderId: order.id,
@@ -663,17 +663,22 @@ describe("slice 2 on a real MongoDB engine", () => {
       paymentId: order.paymentId,
       undo: false,
     });
-    await orderService.skipDeliverySlot({
-      orderId: order.id,
-      requesterUid: uid,
-      requesterRole: "user",
-      routineType: "morning",
-      selectedDate: day(1),
-    });
+    const refused = await failure(
+      orderService.skipDeliverySlot({
+        orderId: order.id,
+        requesterUid: uid,
+        requesterRole: "user",
+        routineType: "morning",
+        selectedDate: day(1),
+      }),
+    );
+    expect(refused?.statusCode).toBe(409);
+    expect(refused?.code).toBe("ORDER_PAID");
 
     const payment = (await paymentRepository.getById(order.paymentId))!;
     expect(payment.success).toBe(true);
-    expect(payment.amount).toBe(30 * SUB_DAYS - 30);
+    expect(payment.amount).toBe(30 * SUB_DAYS);
+    expect((await reload(order.id)).deliveryStatus![day(1)].morning?.status).toBe("pending");
   });
 
   it("KNOWN GAP G10: cancelling a cancelled order succeeds again", async () => {

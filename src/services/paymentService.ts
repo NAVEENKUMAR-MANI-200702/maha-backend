@@ -1,6 +1,6 @@
 import { AppError } from "../middleware/errorHandler";
 import { Order, Payment } from "../models/domain";
-import { orderRepository } from "../repositories/orderRepository";
+import { orderRepository, withOrderRetry } from "../repositories/orderRepository";
 import { paymentRepository } from "../repositories/paymentRepository";
 import { userRepository } from "../repositories/userRepository";
 import { paymentConfirmationBody } from "../utils/pricing";
@@ -21,68 +21,72 @@ export const paymentService = {
     paymentId: string;
     undo: boolean;
   }): Promise<{ order: Order; payment: Payment; notificationSent: boolean }> {
-    const order = await orderRepository.getById(params.orderId);
-    if (!order) {
-      throw new AppError(
-        `Order ${params.orderId} does not exist`,
-        404,
-        "ORDER_NOT_FOUND",
+    const { order, updatedOrder, updatedPayment } = await withOrderRetry(async () => {
+      const order = await orderRepository.getById(params.orderId);
+      if (!order) {
+        throw new AppError(
+          `Order ${params.orderId} does not exist`,
+          404,
+          "ORDER_NOT_FOUND",
+        );
+      }
+
+      if (
+        params.undo &&
+        (order.userId !== params.userId ||
+          order.paymentId !== params.paymentId ||
+          order.paymentDetails?.success !== true)
+      ) {
+        throw new AppError(
+          "Payment details changed. Refresh and try again.",
+          409,
+          "PAYMENT_CONFLICT",
+        );
+      }
+
+      const existingPayment = await paymentRepository.getById(params.paymentId);
+      if (!params.undo && (existingPayment?.cancelledAt || order.paymentDetails?.cancelledAt)) {
+        throw new AppError(
+          "This payment was cancelled with the order. Nothing is due.",
+          409,
+          "PAYMENT_CANCELLED",
+        );
+      }
+      const paidAt = params.undo ? null : new Date().toISOString();
+      const nextAmount =
+        !params.undo &&
+        typeof order.deliveredPrice === "number" &&
+        Number.isFinite(order.deliveredPrice) &&
+        order.deliveredPrice > 0
+          ? order.deliveredPrice
+          : (existingPayment?.amount ?? order.paymentDetails?.amount ?? order.totalPrice);
+
+      const updatedPayment: Payment = {
+        id: params.paymentId,
+        userId: params.userId,
+        method: existingPayment?.method ?? order.paymentDetails?.method ?? "cod",
+        createdAt: existingPayment?.createdAt ?? order.orderDate,
+        amount: nextAmount,
+        paidAt,
+        success: !params.undo,
+      };
+
+      const updatedOrder: Order = {
+        ...order,
+        paymentDetails: {
+          ...order.paymentDetails,
+          ...updatedPayment,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+
+      await paymentRepository.updateOrderAndPaymentStatus(
+        updatedOrder,
+        updatedPayment,
       );
-    }
 
-    if (
-      params.undo &&
-      (order.userId !== params.userId ||
-        order.paymentId !== params.paymentId ||
-        order.paymentDetails?.success !== true)
-    ) {
-      throw new AppError(
-        "Payment details changed. Refresh and try again.",
-        409,
-        "PAYMENT_CONFLICT",
-      );
-    }
-
-    const existingPayment = await paymentRepository.getById(params.paymentId);
-    if (!params.undo && (existingPayment?.cancelledAt || order.paymentDetails?.cancelledAt)) {
-      throw new AppError(
-        "This payment was cancelled with the order. Nothing is due.",
-        409,
-        "PAYMENT_CANCELLED",
-      );
-    }
-    const paidAt = params.undo ? null : new Date().toISOString();
-    const nextAmount =
-      !params.undo &&
-      typeof order.deliveredPrice === "number" &&
-      Number.isFinite(order.deliveredPrice) &&
-      order.deliveredPrice > 0
-        ? order.deliveredPrice
-        : (existingPayment?.amount ?? order.paymentDetails?.amount ?? order.totalPrice);
-
-    const updatedPayment: Payment = {
-      id: params.paymentId,
-      userId: params.userId,
-      method: existingPayment?.method ?? order.paymentDetails?.method ?? "cod",
-      createdAt: existingPayment?.createdAt ?? order.orderDate,
-      amount: nextAmount,
-      paidAt,
-      success: !params.undo,
-    };
-
-    const updatedOrder: Order = {
-      ...order,
-      paymentDetails: {
-        ...order.paymentDetails,
-        ...updatedPayment,
-      },
-      updatedAt: new Date().toISOString(),
-    };
-
-    await paymentRepository.updateOrderAndPaymentStatus(
-      updatedOrder,
-      updatedPayment,
-    );
+      return { order, updatedOrder, updatedPayment };
+    });
 
     const customer = await userRepository.getProfileById(params.userId);
     let notificationSent = true;

@@ -6,9 +6,13 @@ import {
   Order,
 } from "../models/domain";
 import { isEligibleScheduleRecord } from "../utils/scheduleEligibility";
-import { saveDeliveryChange } from "../repositories/deliveryMutationRepository";
 import { deliveryRepository } from "../repositories/deliveryRepository";
-import { orderRepository } from "../repositories/orderRepository";
+import {
+  OrderBusyError,
+  OrderConflictError,
+  orderRepository,
+  withOrderRetry,
+} from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
   calculateDeliveredMetrics,
@@ -16,6 +20,8 @@ import {
   isDeliveryPlanComplete,
   parseQuantityToMl,
 } from "../utils/pricing";
+import { isBeforeActivation } from "../utils/schedule";
+import { addressForSlot } from "../utils/subscriptionChange";
 import { notificationService } from "./notificationService";
 
 const MAX_BULK_DELIVERIES = 30;
@@ -130,6 +136,35 @@ async function notifyDeliveryCustomers(params: {
   );
 }
 
+/**
+ * One read-change-save per order. After a clash the order is read again and the change
+ * is worked out again from that fresh copy. An order that still clashes after the last
+ * try, or that no longer fits the change on the fresh read, is left out (the caller
+ * reports it as a conflict); the other orders are not held up. Notifications are the
+ * caller's job, after this returns, so a retry never sends one twice.
+ */
+async function updateEachOrder(
+  orders: Order[],
+  apply: (order: Order) => Promise<Order | null>,
+): Promise<Order[]> {
+  const updated: Order[] = [];
+  for (const first of orders) {
+    let alreadyRead: Order | null = first;
+    try {
+      const saved = await withOrderRetry(async () => {
+        const order = alreadyRead ?? (await orderRepository.getById(first.id));
+        alreadyRead = null;
+        return order ? apply(order) : null;
+      });
+      if (saved) updated.push(saved);
+    } catch (error) {
+      if (error instanceof OrderConflictError || error instanceof OrderBusyError) continue;
+      throw error;
+    }
+  }
+  return updated;
+}
+
 export const deliveryService = {
   async getDeliveryStats(date: string, slot: DeliverySlot) {
     const entries = await deliveryRepository.listByDateAndSlot(date, slot);
@@ -189,7 +224,11 @@ export const deliveryService = {
       });
 
     return {
-      items: ordered,
+      // R12: each slot goes to the address that was current when it closed.
+      items: ordered.map((order) => ({
+        ...order,
+        address: addressForSlot(order, params.date, params.slot),
+      })),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
     };
@@ -214,15 +253,12 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       if (getDeliveryOutcome(order, params.date, params.slot) !== "pending") {
-        continue;
+        return null;
       }
       const quantity = getScheduledQuantity(order, params.date, params.slot);
-      if (quantity <= 0) continue;
+      if (quantity <= 0) return null;
 
       const currentStatusMap = order.deliveryStatus ?? {};
       const currentDateStatuses = currentStatusMap[params.date] ?? {};
@@ -306,14 +342,14 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      await saveDeliveryChange(nextOrder, {
-        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
-        slotStatus:params.outcome,quantity:nextSlotStatus.quantity ?? quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
-        orderStatus:nextOrder.status,updatedAt:nowIso,
-      }, scheduledTotal !== null && order.paymentId ? { id: order.paymentId, amount: scheduledTotal } : undefined);
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      if (scheduledTotal !== null && order.paymentId) {
+        await orderRepository.saveOrderWithPaymentAmount(nextOrder, order.paymentId, scheduledTotal, undefined, { previous: order });
+      } else {
+        await orderRepository.saveOrder(nextOrder, { previous: order });
+      }
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,
@@ -344,12 +380,11 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
-      if (currentStatus?.status !== "skipped") continue;
+      if (currentStatus?.status !== "skipped") return null;
+      // A delivery that was moved to another date is not restored here (it goes to conflictIds).
+      if (currentStatus.movedTo) return null;
 
       const savedQuantity = Number(currentStatus.quantity ?? 0);
       const currentQuantity = Number(
@@ -361,11 +396,11 @@ export const deliveryService = {
           : currentQuantity > 0
             ? currentQuantity
             : parseQuantityToMl(order.orderItems?.[0]?.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      if (!Number.isFinite(quantity) || quantity <= 0) return null;
 
       const restoredStatus =
         order.activationDate &&
-        dayjs(params.date).isBefore(dayjs(order.activationDate), "day")
+        isBeforeActivation(params.date, order.activationDate)
           ? ("not_activated" as const)
           : ("pending" as const);
 
@@ -436,14 +471,14 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      await saveDeliveryChange(nextOrder, {
-        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
-        slotStatus:restoredStatus,quantity:quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
-        orderStatus:nextOrder.status,updatedAt:nowIso,
-      }, scheduledTotal !== null && order.paymentId ? { id: order.paymentId, amount: scheduledTotal } : undefined);
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      if (scheduledTotal !== null && order.paymentId) {
+        await orderRepository.saveOrderWithPaymentAmount(nextOrder, order.paymentId, scheduledTotal, undefined, { previous: order });
+      } else {
+        await orderRepository.saveOrder(nextOrder, { previous: order });
+      }
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,
@@ -473,12 +508,9 @@ export const deliveryService = {
 
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
-    const updatedOrders: Order[] = [];
-    const updatedIds: string[] = [];
-
-    for (const order of orders) {
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
       if (getDeliveryOutcome(order, params.date, params.slot) !== "delivered") {
-        continue;
+        return null;
       }
 
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
@@ -492,7 +524,7 @@ export const deliveryService = {
           : scheduledQuantity > 0
             ? scheduledQuantity
             : parseQuantityToMl(order.orderItems?.[0]?.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      if (!Number.isFinite(quantity) || quantity <= 0) return null;
 
       const nextDeliveryDates = {
         ...(order.deliveryDates ?? {}),
@@ -540,15 +572,10 @@ export const deliveryService = {
         updatedAt: nowIso,
       };
 
-      await saveDeliveryChange(nextOrder, {
-        orderId:nextOrder.id,userId:nextOrder.userId,date:params.date,slot:params.slot,
-        slotStatus:"pending",quantity,addressIsApproved:nextOrder.address?.isApproved ?? "approved",
-        orderStatus:nextOrder.status,updatedAt:nowIso,
-      });
-
-      updatedOrders.push(nextOrder);
-      updatedIds.push(nextOrder.id);
-    }
+      await orderRepository.saveOrder(nextOrder, { previous: order });
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((updated) => updated.id);
 
     await notifyDeliveryCustomers({
       orders: updatedOrders,

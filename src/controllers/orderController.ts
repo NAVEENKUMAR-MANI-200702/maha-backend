@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from "express";
 import { orderService } from "../services/orderService";
+import { subscriptionChangeService } from "../services/subscriptionChangeService";
 
 export const orderController = {
   async listMyOrders(req: Request, res: Response, next: NextFunction) {
@@ -126,6 +127,50 @@ export const orderController = {
         newQuantity: req.body.newQuantity,
       });
       res.json({ data: order });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async previewChange(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await subscriptionChangeService.preview({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+        change: req.body.change,
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async applyChange(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await subscriptionChangeService.change({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+        requestId: req.body.requestId,
+        scheduleVersion: req.body.scheduleVersion,
+        totalPrice: req.body.totalPrice,
+        change: req.body.change,
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async listChanges(req: Request, res: Response, next: NextFunction) {
+    try {
+      const records = await subscriptionChangeService.listChanges({
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+      });
+      res.json({ data: records });
     } catch (error) {
       next(error);
     }

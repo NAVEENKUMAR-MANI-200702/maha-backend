@@ -98,7 +98,8 @@ describe("placeRecurringOrder with schedule", () => {
     expect(order.requestedStartDate).toBe(Date.parse("2026-12-18T00:00:00+05:30"));
     expect(order.endDate).toBe(Date.parse("2026-12-31T23:59:59.999+05:30"));
     expect(order.recurrenceType).toBe("14days");
-    expect(sync).toHaveBeenCalledTimes(1);
+    // The rows are saved inside saveOrderAndPayment now, not by a second write.
+    expect(sync).not.toHaveBeenCalled();
     const rows = buildScheduleEntriesForOrder(order);
     expect(rows.map((r) => r.date)).toEqual(ALT);
   });

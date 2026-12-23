@@ -255,6 +255,10 @@ export interface DeliveryStatusValue {
   deliveredBy: string | null;
   deliveredAt: string | null;
   note: string | null;
+  /** A delivery that was moved to another date keeps status "skipped" and points to the new date. */
+  movedTo?: string;
+  /** The delivery on the new date points back to the date it was moved from. */
+  movedFrom?: string;
 }
 
 export type ScheduleFrequency = "daily" | "alternate" | "weekdays" | "custom";
@@ -264,6 +268,29 @@ export interface OrderSchedule {
   weekdays?: number[];
   startDate: string;
   endDate: string;
+  /** Where an "alternate days" rhythm counts from, once a plan change has moved the rule's start. */
+  patternStart?: string;
+}
+
+/** An address the order used before an address change, with the price it had. */
+export interface PreviousAddress {
+  address: Address;
+  replacedAt: string;
+  price: number;
+  basePrice?: number;
+  pricingSnapshot?: OrderPricingSnapshot;
+}
+
+/** A new address that waits for an admin; the running order keeps its address and price until then. */
+export interface PendingAddressChange {
+  address: Address;
+  price: number;
+  basePrice?: number;
+  /** Missing means the same map point as now: no new price. */
+  pricingSnapshot?: OrderPricingSnapshot;
+  requestedAt: string;
+  requestedBy: string;
+  requestedByRole: "customer" | "admin";
 }
 
 export interface Order {
@@ -306,6 +333,51 @@ export interface Order {
   pricingSnapshot?: OrderPricingSnapshot;
   schedule?: OrderSchedule;
   scheduleVersion?: number;
+  /** Counts every save of the order. Missing means 0. Each save checks it, so two requests cannot overwrite each other. */
+  revision?: number;
+  previousAddresses?: PreviousAddress[];
+  pendingAddressChange?: PendingAddressChange;
+}
+
+export type ChangeType =
+  | "skip"
+  | "restore"
+  | "add"
+  | "move"
+  | "quantity"
+  | "plan"
+  | "address"
+  | "address_requested"
+  | "address_request_cancelled"
+  | "address_declined"
+  | "address_not_needed";
+
+/** One line of an order's change history. Its key also marks the request id as used (double tap). */
+export interface ChangeRecord {
+  id: string;
+  orderId: string;
+  type: ChangeType;
+  at: string;
+  byUid: string;
+  byRole: "customer" | "admin";
+  byName?: string;
+  removed: { date: string; slot: DeliverySlot }[];
+  added: { date: string; slot: DeliverySlot }[];
+  fromDate?: string;
+  toDate?: string;
+  planBefore?: string;
+  planAfter?: string;
+  addressBefore?: string;
+  addressAfter?: string;
+  priceBefore?: number;
+  priceAfter?: number;
+  totalBefore: number;
+  totalAfter: number;
+  /** Not in the plan's list: lets a replay answer with the same numbers. */
+  deliveriesBefore?: number;
+  deliveriesAfter?: number;
+  /** Not in the plan's list: a short remark, for example a size that kept its old price. */
+  note?: string;
 }
 
 export interface DeliveryScheduleEntry {

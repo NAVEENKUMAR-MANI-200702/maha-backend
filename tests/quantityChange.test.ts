@@ -338,3 +338,159 @@ describe("size not in the price snapshot", () => {
     await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 400, code: "PRICE_NOT_CONFIGURED" });
   });
 });
+
+describe("cut-off, order state and history (plan v6, S2)", () => {
+  /** The history records handed to the save (none or one). */
+  const savedItems = () => [saveWithAmount.mock.calls[0]?.[4]?.change].filter(Boolean) as any[];
+
+  it("after the cut-off of the slot the change is refused (409 SLOT_LOCKED), nothing saved", async () => {
+    load(makeOrder());
+    vi.setSystemTime(new Date("2026-12-19T19:30:00Z")); // 20 Dec 01:00 IST: the morning is closed
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+    expect(saveOrder).not.toHaveBeenCalled();
+  });
+
+  it("one second before the cut-off it still works", async () => {
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    vi.setSystemTime(new Date("2026-12-19T19:29:59Z")); // 20 Dec 00:59:59 IST
+    const updated = await change("500 ml");
+    expect(updated.deliveryStatus?.[DAY]?.morning).toMatchObject({ quantityKey: "500 ml", unitPrice: 31 });
+  });
+
+  it("the cut-off is per slot: with both slots, a closed morning refuses the whole change", async () => {
+    load(
+      makeOrder({
+        routineType: "both",
+        deliveryDates: { [DAY]: { morning: 1000, evening: 1000 }, [OTHER_DAY]: { morning: 1000 } },
+        deliveryStatus: {
+          [DAY]: { morning: slot("1 litre", 62) as never, evening: slot("1 litre", 62) as never },
+          [OTHER_DAY]: { morning: slot("1 litre", 62) as never },
+        },
+      }),
+    );
+    vi.setSystemTime(new Date("2026-12-20T04:30:00Z")); // 20 Dec 10:00 IST
+    await expect(
+      orderService.updateOrderQuantity({
+        orderId: "order-1",
+        requesterUid: UID,
+        requesterRole: "user",
+        selectedSlotModify: "both",
+        selectedDateModify: DAY,
+        newQuantity: "500 ml",
+      }),
+    ).rejects.toMatchObject({ code: "SLOT_LOCKED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+  });
+
+  it("a paid order is refused (409 ORDER_PAID) and a cancelled one too (409 ORDER_CLOSED)", async () => {
+    load(makeOrder({ paymentDetails: { id: "pay-1", userId: UID, amount: 124, method: "cod", success: true } as never }));
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "ORDER_PAID" });
+    load(makeOrder({ status: "cancelled" }));
+    await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "ORDER_CLOSED" });
+    expect(saveWithAmount).not.toHaveBeenCalled();
+  });
+
+  it("a stranger still gets 403", async () => {
+    load(makeOrder());
+    await expect(
+      orderService.updateOrderQuantity({
+        orderId: "order-1",
+        requesterUid: "someone-else",
+        requesterRole: "user",
+        selectedSlotModify: "morning",
+        selectedDateModify: DAY,
+        newQuantity: "500 ml",
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it("raises scheduleVersion and saves a history record with the order, the payment and the rows", async () => {
+    load(makeOrder({ scheduleVersion: 4, pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    const updated = await change("500 ml");
+
+    expect(updated.scheduleVersion).toBe(5);
+    expect(saveWithAmount).toHaveBeenCalledTimes(1);
+    const items = savedItems();
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      id: expect.any(String),
+      orderId: "order-1",
+      type: "quantity",
+      byUid: UID,
+      byRole: "customer",
+      fromDate: DAY,
+      planBefore: "1 litre",
+      planAfter: "500 ml",
+      totalBefore: 124,
+      totalAfter: 93,
+    });
+  });
+
+  it("an admin's change is recorded as admin", async () => {
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    await orderService.updateOrderQuantity({
+      orderId: "order-1",
+      requesterUid: "admin-1",
+      requesterRole: "admin",
+      selectedSlotModify: "morning",
+      selectedDateModify: DAY,
+      newQuantity: "500 ml",
+    });
+    expect(savedItems()[0]).toMatchObject({ byUid: "admin-1", byRole: "admin" });
+  });
+
+  it("no history record when nothing changed (same size again)", async () => {
+    load(makeOrder({ scheduleVersion: 4 }));
+    const unchanged = await change("1 litre");
+    expect(savedItems()).toHaveLength(0);
+    expect(unchanged.scheduleVersion).toBe(4);
+  });
+});
+
+describe("messages after a saved size change (plan v6 S6, D29)", () => {
+  it("one customer push 'Delivery updated' (not stored) and one admin message; the old message is gone", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+
+    const updated = await change("500 ml");
+
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    expect(notifyUser.mock.calls[0][0]).toMatchObject({
+      title: "Delivery updated",
+      type: "delivery_quantity_updated",
+      persistInApp: false,
+      retry: true,
+    });
+    expect(notifyUser.mock.calls[0][0].body).toMatch(/^Quantity changed: .* to 500 ml\. New total ₹[\d,.]+\.$/);
+    expect(notifyAdmins).toHaveBeenCalledTimes(1);
+    expect(notifyAdmins.mock.calls[0][0]).toMatchObject({ title: "Test - Subscription changed", type: "delivery_quantity_updated", retry: true });
+    expect(notifyAdmins.mock.calls[0][0].body).toBe(notifyUser.mock.calls[0][0].body);
+    expect(updated.totalPrice).toBeGreaterThan(0);
+  });
+
+  it("an admin changing it: 'Mahaas changed your subscription.' first, admin name in the admin message", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
+    await orderService.updateOrderQuantity({
+      orderId: "order-1", requesterUid: "admin-9", requesterRole: "admin",
+      selectedSlotModify: "morning", selectedDateModify: DAY, newQuantity: "500 ml",
+    });
+    expect(notifyUser.mock.calls[0][0].body).toMatch(/^Mahaas changed your subscription\. Quantity changed/);
+    expect(notifyAdmins.mock.calls[0][0].body).toMatch(/, by Test\.$/);
+  });
+
+  it("a failed change sends nothing", async () => {
+    const notifyUser = vi.spyOn(notificationService, "notifyUser").mockResolvedValue({ pushSent: true } as never);
+    const notifyAdmins = vi.spyOn(notificationService, "notifyAdmins");
+    load(makeOrder({
+      pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } },
+      deliveryStatus: { [DAY]: { morning: slot("1 litre", 62, "delivered") as never } },
+    }));
+    await expect(change("500 ml")).rejects.toMatchObject({ code: "NO_EDITABLE_SLOTS" });
+    expect(notifyUser).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+  });
+});

@@ -4,11 +4,14 @@ import { createApp } from "../src/app";
 import * as firebaseAdmin from "../src/config/firebaseAdmin";
 import { configRepository } from "../src/repositories/configRepository";
 import { productRepository } from "../src/repositories/productRepository";
+import { orderRepository } from "../src/repositories/orderRepository";
 import { userRepository } from "../src/repositories/userRepository";
 import { addressService } from "../src/services/addressService";
 import { deliveryService } from "../src/services/deliveryService";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
+import { subscriptionChangeService } from "../src/services/subscriptionChangeService";
+import { AppError } from "../src/middleware/errorHandler";
 import fakeCoverage from "./fixtures/fake-coverage.json";
 
 function invokeApp(
@@ -441,6 +444,21 @@ describe("Express API routes", () => {
     expect(review).toHaveBeenCalledTimes(1);
   });
 
+  it("address approval: the service gets the signed-in admin as reviewedBy, not one from the body", async () => {
+    const review = vi
+      .spyOn(addressService, "reviewAddressApproval")
+      .mockResolvedValue({ address: {}, processedOrderIds: [], activationDates: [] } as never);
+    signInAs("admin");
+    const res = await invokeApp(app, {
+      method: "POST",
+      url: "/api/users/u-1/addresses/addr-1/approval",
+      headers: authHeader,
+      body: { isApproved: "approved", orderIds: [], reviewedBy: { uid: "someone-else", name: "Fake" } },
+    });
+    expect(res.status).toBe(200);
+    expect(review.mock.calls[0][0]).toMatchObject({ reviewedBy: { uid: "u-1", name: "U" } });
+  });
+
   const oneTimeBody = {
     userId: "u-1",
     orderItems: [
@@ -663,6 +681,210 @@ describe("Express API routes", () => {
     expect(list).toHaveBeenCalledTimes(1);
   });
 
+  describe("day changes (plan v6, S2)", () => {
+    const changeBody = {
+      requestId: "req-12345678",
+      scheduleVersion: 0,
+      totalPrice: 478,
+      change: { type: "skip", date: "2026-12-19", slots: ["morning"] },
+    };
+    const post = (url: string, body: unknown) =>
+      invokeApp(app, { method: "POST", url, headers: authHeader, body });
+
+    it("POST /changes: the service gets the order, the person, and the body as sent", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: true, replayed: false, summary: {} } as never);
+      const res = await post("/api/orders/o-1/changes", changeBody);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ changed: true, replayed: false });
+      expect(change).toHaveBeenCalledWith({
+        orderId: "o-1",
+        requesterUid: "u-1",
+        requesterRole: "user",
+        requestId: "req-12345678",
+        scheduleVersion: 0,
+        totalPrice: 478,
+        change: changeBody.change,
+      });
+    });
+
+    it("POST /changes/preview needs no requestId, version or total, and saves nothing", async () => {
+      signInAs("user");
+      const preview = vi
+        .spyOn(subscriptionChangeService, "preview")
+        .mockResolvedValue({ scheduleVersion: 3, summary: { totalAfter: 478 } } as never);
+      const res = await post("/api/orders/o-1/changes/preview", { change: changeBody.change });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ scheduleVersion: 3, summary: { totalAfter: 478 } });
+      expect(preview).toHaveBeenCalledWith({
+        orderId: "o-1",
+        requesterUid: "u-1",
+        requesterRole: "user",
+        change: changeBody.change,
+      });
+    });
+
+    it("GET /changes returns the history for the order", async () => {
+      signInAs("admin");
+      const list = vi.spyOn(subscriptionChangeService, "listChanges").mockResolvedValue([{ id: "req-1" }] as never);
+      const res = await invokeApp(app, { method: "GET", url: "/api/orders/o-1/changes", headers: authHeader });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual([{ id: "req-1" }]);
+      expect(list).toHaveBeenCalledWith({ orderId: "o-1", requesterUid: "u-1", requesterRole: "admin" });
+    });
+
+    it("a blocked user gets 403 USER_BLOCKED, and without a token 401", async () => {
+      signInAs("user", true);
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const blocked = await post("/api/orders/o-1/changes", changeBody);
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.error.code).toBe("USER_BLOCKED");
+      expect(change).not.toHaveBeenCalled();
+
+      const anonymous = await invokeApp(app, { method: "POST", url: "/api/orders/o-1/changes", body: changeBody });
+      expect(anonymous.status).toBe(401);
+    });
+
+    it.each([
+      ["a short requestId", { requestId: "abc" }],
+      ["a requestId with a space", { requestId: "req 12345678" }],
+      ["a requestId of 65 characters", { requestId: "a".repeat(65) }],
+      ["no scheduleVersion", { scheduleVersion: undefined }],
+      ["no totalPrice", { totalPrice: undefined }],
+      ["an unknown type", { change: { type: "teleport", date: "2026-12-19", slots: ["morning"] } }],
+      ["no slots", { change: { type: "skip", date: "2026-12-19", slots: [] } }],
+      ["the same slot twice", { change: { type: "skip", date: "2026-12-19", slots: ["morning", "morning"] } }],
+      ["three slots", { change: { type: "skip", date: "2026-12-19", slots: ["morning", "evening", "morning"] } }],
+      ["a date that is not YYYY-MM-DD", { change: { type: "skip", date: "19/12/2026", slots: ["morning"] } }],
+      ["a move without toDate", { change: { type: "move", fromDate: "2026-12-19", slots: ["morning"] } }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, patch) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, ...patch });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
+    it("restore, add and move are accepted", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      for (const body of [
+        { type: "restore", date: "2026-12-19", slots: ["morning", "evening"] },
+        { type: "add", date: "2026-12-20", slots: ["evening"] },
+        { type: "move", fromDate: "2026-12-19", toDate: "2026-12-22", slots: ["morning"] },
+      ]) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change).toHaveBeenCalledTimes(3);
+    });
+
+    it("a plan change is accepted with a frequency, a time slot, or both, and reaches the service as sent", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      const bodies = [
+        { type: "plan", fromDate: "2026-12-20", frequency: "alternate" },
+        { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [1, 3, 5] },
+        { type: "plan", fromDate: "2026-12-20", frequency: "custom", dates: ["2026-12-22", "2026-12-24"] },
+        { type: "plan", fromDate: "2026-12-20", routineType: "evening" },
+        { type: "plan", fromDate: "2026-12-20", frequency: "daily", routineType: "both" },
+      ];
+      for (const body of bodies) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change).toHaveBeenCalledTimes(5);
+      expect(change.mock.calls.map((call) => call[0].change)).toEqual(bodies);
+      const preview = vi
+        .spyOn(subscriptionChangeService, "preview")
+        .mockResolvedValue({ scheduleVersion: 0, summary: {} } as never);
+      expect((await post("/api/orders/o-1/changes/preview", { change: bodies[0] })).status).toBe(200);
+      expect(preview).toHaveBeenCalledTimes(1);
+    });
+
+    it("an address change and a cancel of the waiting request are accepted", async () => {
+      signInAs("user");
+      const change = vi
+        .spyOn(subscriptionChangeService, "change")
+        .mockResolvedValue({ order: {}, changed: true, replayed: false, summary: {} } as never);
+      const bodies = [{ type: "address", addressId: "addr-b" }, { type: "cancelAddress" }];
+      for (const body of bodies) {
+        expect((await post("/api/orders/o-1/changes", { ...changeBody, change: body })).status).toBe(200);
+      }
+      expect(change.mock.calls.map((call) => call[0].change)).toEqual(bodies);
+    });
+
+    it.each([
+      ["an address change without an address", { type: "address" }],
+      ["an address change with an empty address id", { type: "address", addressId: "" }],
+      ["an address change with an address id that is too long", { type: "address", addressId: "a".repeat(129) }],
+      ["a cancel with an unknown type spelling", { type: "cancel_address" }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, body) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, change: body });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a plan with neither frequency nor time slot", { type: "plan", fromDate: "2026-12-20" }],
+      ["a plan without a date", { type: "plan", frequency: "daily" }],
+      ["a plan with an unknown frequency", { type: "plan", fromDate: "2026-12-20", frequency: "monthly" }],
+      ["a plan with an unknown time slot", { type: "plan", fromDate: "2026-12-20", routineType: "noon" }],
+      ["a plan with weekday 7", { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [7] }],
+      ["a plan with a repeated weekday", { type: "plan", fromDate: "2026-12-20", frequency: "weekdays", weekdays: [1, 1] }],
+      ["a plan with no custom date", { type: "plan", fromDate: "2026-12-20", frequency: "custom", dates: [] }],
+      ["a plan with a date that is not YYYY-MM-DD", { type: "plan", fromDate: "20/12/2026", frequency: "daily" }],
+    ])("%s gives 400 VALIDATION_ERROR and calls nothing", async (_name, body) => {
+      signInAs("user");
+      const change = vi.spyOn(subscriptionChangeService, "change");
+      const res = await post("/api/orders/o-1/changes", { ...changeBody, change: body });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("VALIDATION_ERROR");
+      expect(change).not.toHaveBeenCalled();
+    });
+
+    it("old POST /skip and /restore: same body, same reply shape", async () => {
+      signInAs("user");
+      const skip = vi
+        .spyOn(orderService, "skipDeliverySlot")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: true, message: "Tomorrow’s delivery cancelled." } as never);
+      const restore = vi
+        .spyOn(orderService, "restoreDeliverySlot")
+        .mockResolvedValue({ order: { id: "o-1" }, changed: false, message: "No skipped delivery is available to restore." } as never);
+      const body = { routineType: "both", selectedDate: "2026-12-19" };
+
+      const skipped = await post("/api/orders/o-1/skip", body);
+      expect(skipped.status).toBe(200);
+      expect(skipped.body).toEqual({ data: { order: { id: "o-1" }, changed: true, message: "Tomorrow’s delivery cancelled." } });
+      expect(skip).toHaveBeenCalledWith({ orderId: "o-1", requesterUid: "u-1", requesterRole: "user", routineType: "both", selectedDate: "2026-12-19" });
+
+      const restored = await post("/api/orders/o-1/restore", body);
+      expect(restored.status).toBe(200);
+      expect(restored.body.data).toMatchObject({ changed: false, message: "No skipped delivery is available to restore." });
+      expect(restore).toHaveBeenCalledTimes(1);
+
+      expect((await post("/api/orders/o-1/skip", { routineType: "noon", selectedDate: "2026-12-19" })).status).toBe(400);
+    });
+
+    it("the new refusals reach the app as 4xx with the plan's code and message", async () => {
+      signInAs("user");
+      vi.spyOn(orderService, "skipDeliverySlot").mockRejectedValue(
+        new AppError("This delivery can no longer be modified.", 409, "SLOT_LOCKED"),
+      );
+      const res = await post("/api/orders/o-1/skip", { routineType: "morning", selectedDate: "2026-12-17" });
+      expect(res.status).toBe(409);
+      expect(res.body.error).toEqual({ code: "SLOT_LOCKED", message: "This delivery can no longer be modified." });
+    });
+  });
+
   it("POST /api/payments/:id/mark-paid: 403 for a user and an agent, 200 for an admin", async () => {
     const mark = vi
       .spyOn(paymentService, "updatePaymentStatus")
@@ -846,6 +1068,8 @@ describe("Address coverage check", () => {
   }
 
   function spies(existing: any[] = []) {
+    // Moving a pin now checks for orders that wait for the address: none here.
+    vi.spyOn(orderRepository, "listAllByUser").mockResolvedValue([]);
     vi.spyOn(userRepository, "getAddresses").mockResolvedValue(existing as never);
     vi.spyOn(userRepository, "getAddressById").mockImplementation(
       async (_uid, id) => (existing.find((a) => a.id === id) ?? null) as never,

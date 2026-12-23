@@ -63,6 +63,7 @@ function sourceKeys(name: string, doc: any): any {
         case "whatsappMessages": return keys.whatsappMessageStatusKeys(doc.messageId);
         case "products": return keys.productKeys(doc.id, doc.createdAt);
         case "orders": return keys.orderKeys(doc.id, doc.userId, doc.status, doc.orderDate);
+        case "orderChanges": return keys.changeKeys(doc.orderId, doc.id);
         case "payments": return keys.paymentKeys(doc.id, doc.userId, doc.createdAt ?? "");
         case "deliverySlots": return keys.scheduleKeys(doc.date, doc.slot, doc.orderId, doc.slotStatus);
         case "notifications": return keys.notificationKeys(doc.userId, doc.createdAt, doc.id);
@@ -129,6 +130,11 @@ export function mockMongoFromLegacyFixtures(table: Map<string, any>) {
         bulkWrite: async (ops: any[]) => { for (const op of ops) {
             if (op.replaceOne)
                 put(name, op.replaceOne.replacement);
+            if (op.deleteOne) {
+                const found = rows(name).find(row => matches(row.doc, op.deleteOne.filter));
+                if (found)
+                    table.delete(found.key);
+            }
         } },
     }) as any);
     function change(name: string, filter: any, update: any, all: boolean) {
