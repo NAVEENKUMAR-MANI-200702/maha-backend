@@ -1,12 +1,7 @@
-import {
-  DeleteTableCommand,
-  DynamoDBClient,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertLocalTarget } from "../../scripts/local/localEnv";
-import { createLocalTable } from "../../scripts/local/table";
-import { env } from "../../src/config/env";
+import { closeDatabase, collection, getDatabase } from "../../src/config/mongodb";
+import { initializeMongoSchema } from "../../src/models/mongoSchema";
 import { Address, Order, Payment } from "../../src/models/domain";
 import {
   buildScheduleEntriesForOrder,
@@ -18,26 +13,17 @@ import { productRepository } from "../../src/repositories/productRepository";
 import { userRepository } from "../../src/repositories/userRepository";
 import { addressService } from "../../src/services/addressService";
 import { paymentRepository } from "../../src/repositories/paymentRepository";
+import { orderService } from "../../src/services/orderService";
+import { userService } from "../../src/services/userService";
 import { subscriptionChangeService } from "../../src/services/subscriptionChangeService";
 
-// Plan changes and address changes (plan v6, slice S3) on a real DynamoDB engine: order,
-// payment, agent-list rows and history agree after each change. Own table (the other local
+// Plan changes and address changes (plan v6, slice S3) on a real MongoDB engine: order,
+// payment, agent-list rows and history agree after each change. Own database (the other local
 // files run in parallel). Only Date is faked; every test sets its own "now".
-vi.hoisted(() => {
-  process.env.DYNAMODB_TABLE_NAME = "maha-localAddressChangeTestDb";
-});
-
-const client = new DynamoDBClient({
-  region: env.AWS_REGION,
-  endpoint: env.DYNAMODB_ENDPOINT,
-});
-
-async function dropTable() {
-  try {
-    await client.send(new DeleteTableCommand({ TableName: env.DYNAMODB_TABLE_NAME }));
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-  }
+async function dropDatabase() {
+  const db = await getDatabase();
+  await db.dropDatabase();
+  await closeDatabase();
 }
 
 const UID = "local-address-user";
@@ -68,6 +54,7 @@ async function seedSubscription(
   days = 31,
   slots: ("morning" | "evening")[] = ["morning"],
   price = 30,
+  overrides: Partial<Order> = {},
 ) {
   const id = `ac-${Date.now()}-${++counter}`;
   const paymentId = `pay-${id}`;
@@ -117,6 +104,7 @@ async function seedSubscription(
     address,
     paymentId,
     paymentDetails: payment,
+    ...overrides,
   } as Order;
   await orderRepository.saveOrderAndPayment(order, payment);
   return { id, paymentId, total };
@@ -138,14 +126,71 @@ const storedRows = async (orderId: string) =>
     Object.entries(await rowsOf(orderId)).map(([key, r]) => [key, `${r.slotStatus}/${r.quantity}`]),
   );
 
-describe("plan and address changes on a real DynamoDB engine", () => {
+/**
+ * Starts an approval and a cancel together. Both have read the order before either saves.
+ * "together": both then save at once. "approval first": the cancel saves after the approval
+ * has finished. "cancel first": the approval saves after the cancel was saved.
+ */
+async function approveAndCancel<A, C>(
+  mode: "together" | "approval first" | "cancel first",
+  approve: () => Promise<A>,
+  cancel: () => Promise<C>,
+) {
+  let arrived = 0;
+  let release!: () => void;
+  const open = new Promise<void>((resolve) => (release = resolve));
+  const meet = async () => {
+    arrived += 1;
+    if (arrived >= 2) release();
+    await open;
+  };
+  let approvalFinished!: () => void;
+  const approvalDone = new Promise<void>((resolve) => (approvalFinished = resolve));
+  let cancelFinished!: () => void;
+  const cancelSaved = new Promise<void>((resolve) => (cancelFinished = resolve));
+  const getById = orderRepository.getById.bind(orderRepository);
+  const getByIds = orderRepository.getByIds.bind(orderRepository);
+  const save = orderRepository.saveOrderWithPaymentAmount.bind(orderRepository);
+  let metById = false;
+  let metByIds = false;
+  // The cancel reads with getById, the approval with getByIds.
+  vi.spyOn(orderRepository, "getById").mockImplementation(async (id) => {
+    const order = await getById(id);
+    if (!metById) {
+      metById = true;
+      await meet();
+    }
+    return order;
+  });
+  vi.spyOn(orderRepository, "getByIds").mockImplementation(async (ids) => {
+    const orders = await getByIds(ids);
+    if (!metByIds) {
+      metByIds = true;
+      await meet();
+      if (mode === "cancel first") await cancelSaved;
+    }
+    return orders;
+  });
+  vi.spyOn(orderRepository, "saveOrderWithPaymentAmount").mockImplementation(async (...args) => {
+    if (mode === "approval first") await approvalDone;
+    await save(...args);
+    cancelFinished();
+  });
+  const [approval, cancelled] = await Promise.allSettled([approve().finally(approvalFinished), cancel()]);
+  vi.restoreAllMocks();
+  return { approval, cancel: cancelled };
+}
+
+describe("plan and address changes on a real MongoDB engine", () => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
-    assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
-    expect(env.DYNAMODB_TABLE_NAME).toBe("maha-localAddressChangeTestDb");
-    await dropTable();
-    await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+    assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
+    expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
+    await dropDatabase();
+    await initializeMongoSchema();
+    // Saving an address needs the user's own record.
+    await userService.bootstrapOrGetMe({ uid: UID, email: "local-address@example.com", name: "Local Address", phoneNumber: "", photoURL: "" });
     // The centre and a milk product: 500 ml is 60 at the centre, up to 65 at 10 km.
     await configRepository.setHubLocation({ latitude: 10.97, longitude: 77.05, name: "Hub", highestPriceKm: 10 });
     await productRepository.create({
@@ -176,7 +221,7 @@ describe("plan and address changes on a real DynamoDB engine", () => {
 
   afterAll(async () => {
     fetchSpy.mockRestore();
-    await dropTable();
+    await dropDatabase();
   });
 
   it("daily -> alternate from the 10th: order, payment, rows and history agree, removed dates lose their rows", async () => {
@@ -312,5 +357,60 @@ describe("plan and address changes on a real DynamoDB engine", () => {
     expect(second).toMatchObject({ changed: false, replayed: true });
     expect(await orderRepository.listChanges(id)).toHaveLength(1);
     expect((await orderRepository.getById(id))!.revision).toBe(1);
+  });
+
+  it("an admin approves the address while the customer cancels: order and rows agree, whichever wins (20 times)", async () => {
+    const winners: Record<string, string[]> = { "together": [], "approval first": [], "cancel first": [] };
+    for (let repeat = 0; repeat < 20; repeat++) {
+      const mode = (["together", "approval first", "together", "cancel first"] as const)[repeat % 4];
+      const pending = { ...address, id: `addr-clash-${repeat}`, isApproved: "pending" } as Address;
+      await userRepository.saveAddress(UID, { ...pending, isDefault: false });
+      const { id, paymentId } = await seedSubscription("2026-12", 31, ["morning"], 30, {
+        status: "pending",
+        activationDate: null,
+        address: pending,
+      });
+
+      const approve = () =>
+        addressService.reviewAddressApproval({ userId: UID, addressId: pending.id, isApproved: "approved", orderIds: [id] });
+      const { approval, cancel } = await approveAndCancel(mode, approve, () =>
+        orderService.cancelOrderCompletely({ orderId: id, requesterUid: UID, requesterRole: "user" }),
+      );
+
+      expect(cancel.status).toBe("fulfilled");
+      const approvalWon = approval.status === "fulfilled";
+      if (approval.status === "rejected") {
+        expect(approval.reason).toMatchObject({ statusCode: 409, code: "ORDER_CHANGED" });
+      } else {
+        expect(approval.value.processedOrderIds).toEqual([id]);
+      }
+      const approved = approvalWon ? "approved" : "pending";
+
+      const stored = (await orderRepository.getById(id))!;
+      expect(stored.status).toBe("cancelled");
+      expect(stored.revision).toBe(approvalWon ? 2 : 1);
+      expect(stored.address.isApproved).toBe(approved);
+      expect(stored.activationDate).toBe(approvalWon ? Date.parse("2026-12-09T00:00:00+05:30") : null);
+      expect((await userRepository.getAddressById(UID, pending.id))!.isApproved).toBe(approved);
+      expect(stored.totalPrice).toBe(0);
+      expect(stored.paymentDetails?.amount).toBe(0);
+      const payment = (await paymentRepository.getById(paymentId))!;
+      expect(payment).toMatchObject({ amount: 0, success: false });
+      expect((payment as { cancelledAt?: string }).cancelledAt).toBe(stored.cancelledAt);
+      const rows = await deliveryRepository.listByOrderId(id);
+      expect(rows).toHaveLength(31);
+      expect(rows.every((r) => r.orderStatus === "cancelled" && r.addressIsApproved === approved)).toBe(true);
+      expect(await storedRows(id)).toEqual(expectedRows(stored));
+      expect(await orderRepository.listChanges(id)).toHaveLength(0);
+
+      if (!approvalWon) {
+        // Nothing of the refused approval was saved: the admin can try again.
+        await expect(approve()).resolves.toMatchObject({ processedOrderIds: [] });
+        expect((await orderRepository.getById(id))!.revision).toBe(1);
+      }
+      winners[mode].push(approvalWon ? "approval" : "cancel");
+    }
+    expect(winners["approval first"]).toEqual(Array(5).fill("approval"));
+    expect(winners["cancel first"]).toEqual(Array(5).fill("cancel"));
   });
 });

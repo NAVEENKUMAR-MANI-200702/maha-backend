@@ -1,39 +1,22 @@
-import {
-  DeleteTableCommand,
-  DynamoDBClient,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertLocalTarget } from "../../scripts/local/localEnv";
-import { createLocalTable } from "../../scripts/local/table";
-import { env } from "../../src/config/env";
+import { closeDatabase, collection, getDatabase } from "../../src/config/mongodb";
+import { initializeMongoSchema } from "../../src/models/mongoSchema";
 import { Address, Order, Payment } from "../../src/models/domain";
-import { putItem } from "../../src/repositories/baseRepository";
 import { deliveryRepository } from "../../src/repositories/deliveryRepository";
-import { orderRepository } from "../../src/repositories/orderRepository";
+import { ChangeAlreadyRecordedError, orderRepository } from "../../src/repositories/orderRepository";
 import { paymentRepository } from "../../src/repositories/paymentRepository";
 import { orderService } from "../../src/services/orderService";
 import { subscriptionChangeService } from "../../src/services/subscriptionChangeService";
 
-// Day changes (plan v6, S2) on a real DynamoDB engine: order, payment, rows and history
+// Day changes (plan v6, S2) on a real MongoDB engine: order, payment, rows and history
 // agree after skip, add and move; double tap; the history record's failed condition is not
-// taken for an order clash or a missing payment. Own table (the other local files run in
+// taken for an order clash or a missing payment. Own database (the other local files run in
 // parallel). "Now" is 7 Dec 2026 10:00 IST (only Date is faked).
-vi.hoisted(() => {
-  process.env.DYNAMODB_TABLE_NAME = "maha-localSubscriptionChangeTestDb";
-});
-
-const client = new DynamoDBClient({
-  region: env.AWS_REGION,
-  endpoint: env.DYNAMODB_ENDPOINT,
-});
-
-async function dropTable() {
-  try {
-    await client.send(new DeleteTableCommand({ TableName: env.DYNAMODB_TABLE_NAME }));
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-  }
+async function dropDatabase() {
+  const db = await getDatabase();
+  await db.dropDatabase();
+  await closeDatabase();
 }
 
 const UID = "local-change-user";
@@ -120,14 +103,14 @@ const change = (orderId: string, change: any, extra: Record<string, unknown> = {
   subscriptionChangeService.change({ orderId, requesterUid: UID, requesterRole: "user", requestId: nextRequestId(), change, ...extra } as any);
 const paymentAmount = async (paymentId: string) => (await paymentRepository.getById(paymentId))!.amount;
 
-describe("day changes on a real DynamoDB engine", () => {
+describe("day changes on a real MongoDB engine", () => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
-    assertLocalTarget(env.DYNAMODB_ENDPOINT, env.DYNAMODB_TABLE_NAME);
-    expect(env.DYNAMODB_TABLE_NAME).toBe("maha-localSubscriptionChangeTestDb");
-    await dropTable();
-    await createLocalTable(client, env.DYNAMODB_TABLE_NAME);
+    assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
+    expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
+    await dropDatabase();
+    await initializeMongoSchema();
   });
 
   beforeEach(() => {
@@ -144,7 +127,7 @@ describe("day changes on a real DynamoDB engine", () => {
 
   afterAll(async () => {
     fetchSpy.mockRestore();
-    await dropTable();
+    await dropDatabase();
   });
 
   it("skip, add an extra evening and move: order, payment, rows and history agree", async () => {
@@ -183,6 +166,7 @@ describe("day changes on a real DynamoDB engine", () => {
     expect(history.map((record) => record.type)).toEqual(["move", "add", "skip"]);
     expect(history[0]).toMatchObject({ removed: [{ date: "2026-12-12", slot: "morning" }], added: [{ date: "2026-12-10", slot: "morning" }], byRole: "customer" });
     expect(history[0]).not.toHaveProperty("PK");
+    expect(history[0]).not.toHaveProperty("_id");
   });
 
   it("history records do not appear in the order lists", async () => {
@@ -206,17 +190,39 @@ describe("day changes on a real DynamoDB engine", () => {
   });
 
   it("two taps at the same moment: one change, one history record", async () => {
-    const { id, total } = await seedSubscription();
+    const { id, paymentId, total } = await seedSubscription();
     const requestId = nextRequestId();
+    // Both have passed the "already saved?" check before either of them saves.
+    const save = orderRepository.saveOrderWithPaymentAmount.bind(orderRepository);
+    let arrived = 0;
+    let release!: () => void;
+    const open = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(orderRepository, "saveOrderWithPaymentAmount").mockImplementation(async (...args) => {
+      arrived += 1;
+      if (arrived >= 2) release();
+      await open;
+      return save(...args);
+    });
     const [a, b] = await Promise.all([
       change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] }, { requestId }),
       change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] }, { requestId }),
     ]);
+    expect(arrived).toBeGreaterThanOrEqual(2);
     expect([a.replayed, b.replayed].sort()).toEqual([false, true]);
-    expect(await orderRepository.listChanges(id)).toHaveLength(1);
+    expect([a.changed, b.changed].sort()).toEqual([false, true]);
+    const history = await orderRepository.listChanges(id);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: requestId, type: "skip", totalBefore: total, totalAfter: total - 30 });
     const stored = (await orderRepository.getById(id))!;
     expect(stored.revision).toBe(1);
+    expect(stored.scheduleVersion).toBe(1);
     expect(stored.totalPrice).toBe(total - 30);
+    expect(stored.paymentDetails?.amount).toBe(total - 30);
+    expect(await paymentAmount(paymentId)).toBe(total - 30);
+    expect(stored.deliveryStatus!["2026-12-10"].morning!.status).toBe("skipped");
+    const rows = await rowsOf(id);
+    expect(Object.keys(rows)).toHaveLength(31);
+    expect(rows["2026-12-10|morning"].slotStatus).toBe("skipped");
   });
 
   it("only the history record clashes: a replay, not a clash; the order is not saved", async () => {
@@ -229,7 +235,7 @@ describe("day changes on a real DynamoDB engine", () => {
       if (!wrote) {
         wrote = true;
         // Someone wrote the history record of this request between our read and our save.
-        await putItem({ PK: `ORDER#${id}`, SK: `CHANGE#${requestId}`, entityType: "ORDER_CHANGE", id: requestId, orderId: id, type: "skip", at: "2026-12-07T04:29:00.000Z", byUid: UID, byRole: "customer", removed: [], added: [], totalBefore: 1, totalAfter: 1 });
+        await (await collection("orderChanges")).insertOne({ id: requestId, orderId: id, type: "skip", at: "2026-12-07T04:29:00.000Z", byUid: UID, byRole: "customer", removed: [], added: [], totalBefore: 1, totalAfter: 1 });
       }
       return order;
     });
@@ -242,14 +248,46 @@ describe("day changes on a real DynamoDB engine", () => {
     expect((await orderRepository.getById(id))!.deliveryStatus!["2026-12-10"].morning!.status).toBe("pending");
   });
 
-  it("a missing payment is still the database error, not a replay and not a clash", async () => {
-    const { id, paymentId } = await seedSubscription();
-    await client.send(new (await import("@aws-sdk/client-dynamodb")).DeleteItemCommand({
-      TableName: env.DYNAMODB_TABLE_NAME,
-      Key: { PK: { S: `PAYMENT#${paymentId}` }, SK: { S: "METADATA" } },
-    }));
+  it("(d) a history record that exists already: ChangeAlreadyRecordedError, and the whole transaction is rolled back", async () => {
+    const { id, paymentId, total } = await seedSubscription();
+    const requestId = nextRequestId();
+    await change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] }, { requestId });
+    const before = (await orderRepository.getById(id))!;
+    const rowsBefore = await rowsOf(id);
+    const record = (await orderRepository.getChange(id, requestId))!;
+    const expectNothingSaved = async () => {
+      expect(await orderRepository.getById(id)).toEqual(before);
+      expect(await paymentAmount(paymentId)).toBe(total - 30);
+      expect(await rowsOf(id)).toEqual(rowsBefore);
+      expect(await orderRepository.listChanges(id)).toEqual([record]);
+    };
 
-    await expect(change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] })).rejects.toMatchObject({ name: "TransactionCanceledException" });
+    // Order, payment and a row are written first; the history insert then meets the same record.
+    const next = {
+      ...before,
+      totalPrice: total - 60,
+      deliveryDates: { ...before.deliveryDates, "2026-12-11": { morning: 0 } },
+      deliveryStatus: { ...before.deliveryStatus, "2026-12-11": { morning: { ...before.deliveryStatus!["2026-12-11"].morning!, status: "skipped" as const } } },
+    };
+    await expect(
+      orderRepository.saveOrderWithPaymentAmount(next, paymentId, total - 60, undefined, { previous: before, change: record }),
+    ).rejects.toBeInstanceOf(ChangeAlreadyRecordedError);
+    await expectNothingSaved();
+
+    // The same through the service, when its own "already saved?" check did not see the record yet.
+    const save = vi.spyOn(orderRepository, "saveOrderWithPaymentAmount");
+    vi.spyOn(orderRepository, "getChange").mockResolvedValueOnce(null);
+    const result = await change(id, { type: "skip", date: "2026-12-11", slots: ["morning"] }, { requestId });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ changed: false, replayed: true });
+    await expectNothingSaved();
+  });
+
+  it("a missing payment is still 409 CONFLICT, not a replay and not a clash", async () => {
+    const { id, paymentId } = await seedSubscription();
+    await (await collection("payments")).deleteOne({ id: paymentId });
+
+    await expect(change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] })).rejects.toMatchObject({ statusCode: 409, code: "CONFLICT" });
 
     expect((await orderRepository.getById(id))!.revision).toBeUndefined();
     expect(await orderRepository.listChanges(id)).toHaveLength(0);
