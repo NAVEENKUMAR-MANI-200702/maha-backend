@@ -7,7 +7,7 @@ export type RoutineType = "morning" | "evening" | "both";
 export type DeliverySlot = "morning" | "evening";
 export type RecurrenceType = "none" | "custom" | `${number}days`;
 export type OrderStatus = "pending" | "in-progress" | "delivered" | "cancelled";
-export type PaymentType = "card" | "upi" | "cod";
+export type PaymentType = "card" | "upi" | "cod" | "cash" | "bank" | "other";
 export type SlotDeliveryStatus = "pending" | "not_activated" | "delivered" | "skipped";
 export type DeliveryOutcome = SlotDeliveryStatus;
 
@@ -50,6 +50,22 @@ export interface AddressPriceOverride {
   price: number;
 }
 
+export type DeclineReasonCode =
+  | "outside_zone"
+  | "incomplete_address"
+  | "duplicate_request"
+  | "unreachable_location"
+  | "other";
+
+export interface AddressApprovalHistoryEntry {
+  status: AddressApprovalStatus;
+  at: string;
+  by: string;
+  pricing?: Address["deliveryPricing"];
+  reasonCode?: DeclineReasonCode | null;
+  note?: string | null;
+}
+
 export interface Address {
   subscriptionUseVersion?: number;
   locationKey?: string;
@@ -60,7 +76,10 @@ export interface Address {
     litrePrices?: { productId: string; price: number }[];
     overrides?: AddressPriceOverride[];
   };
-  approvalHistory?: { status: AddressApprovalStatus; at: string; by: string; pricing?: Address['deliveryPricing'] }[];
+  defaultDeliveryAgentId?: string | null;
+  declineReasonCode?: DeclineReasonCode | null;
+  declineNote?: string | null;
+  approvalHistory?: AddressApprovalHistoryEntry[];
   id: string;
   customName: string;
   contactName: string;
@@ -232,6 +251,9 @@ export interface Payment {
   createdAt?: string;
   // set when an unpaid payment is closed because its order was cancelled with nothing delivered
   cancelledAt?: string | null;
+  referenceNote?: string | null;
+  markedPaidBy?: string | null;
+  markedPaidAt?: string | null;
 }
 
 export interface OrderPricingSnapshot {
@@ -273,6 +295,9 @@ export interface DeliveryStatusValue {
   deliveredBy: string | null;
   deliveredAt: string | null;
   note: string | null;
+  /** Optional one-day delivery agent override for this slot. */
+  deliveryAgentId?: string | null;
+  deliveryAgentName?: string | null;
   /** A delivery that was moved to another date keeps status "skipped" and points to the new date. */
   movedTo?: string;
   /** The delivery on the new date points back to the date it was moved from. */
@@ -436,4 +461,25 @@ export interface HubLocation {
   address?: string;
   // From this distance on, the highest price applies. Not set: everyone pays the highest price.
   highestPriceKm?: number;
+}
+
+export type AuditEntityType =
+  | "address"
+  | "order"
+  | "delivery"
+  | "payment"
+  | "product"
+  | "user"
+  | "config";
+
+export interface AdminAuditLog {
+  id: string;
+  action: string;
+  entityType: AuditEntityType;
+  entityId: string;
+  actorUid: string;
+  actorName: string;
+  summary: string;
+  meta?: Record<string, unknown>;
+  createdAt: string;
 }

@@ -23,6 +23,16 @@ export const collectionDefinitions: Record<string, Definition> = {
     notifications: { required: ["userId", "id", "createdAt"], indexes: [unique("userId", "id"), query("userId", "createdAt", "id"), query("userId", "read")] },
     configuration: { required: ["name"], indexes: [unique("name")] },
     orderChanges: { required: ["orderId", "id", "type", "at"], indexes: [unique("orderId", "id")] },
+    auditLogs: {
+        required: ["id", "action", "entityType", "entityId", "actorUid", "createdAt"],
+        indexes: [
+            unique("id"),
+            query("createdAt", "id"),
+            query("entityType", "createdAt", "id"),
+            query("action", "createdAt", "id"),
+            query("actorUid", "createdAt", "id"),
+        ],
+    },
 };
 // Explicit deployment step. Do not require schema-management privileges on the runtime user.
 export async function initializeMongoSchema() {

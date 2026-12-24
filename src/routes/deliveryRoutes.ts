@@ -23,6 +23,17 @@ router.get(
 );
 
 router.get(
+  "/packing-summary",
+  validate({
+    query: z.object({
+      date: z.string().regex(dateRegex),
+      slot: z.enum(["morning", "evening"]),
+    }),
+  }),
+  deliveryController.getPackingSummary,
+);
+
+router.get(
   "/",
   validate({
     query: z.object({
@@ -31,9 +42,24 @@ router.get(
       status: z.enum(["all", "pending", "delivered", "skipped"]).default("all"),
       limit: z.coerce.number().int().positive().max(30).default(30),
       cursor: z.string().optional(),
+      agentId: z.string().trim().max(128).optional(),
     }),
   }),
   deliveryController.list,
+);
+
+router.post(
+  "/assign-agent",
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      orderIds: z.array(z.string().min(1)).min(1).max(30),
+      date: z.string().regex(dateRegex),
+      slot: z.enum(["morning", "evening"]),
+      agentId: z.string().min(1).max(128).nullable(),
+    }),
+  }),
+  deliveryController.assignAgent,
 );
 
 router.post(

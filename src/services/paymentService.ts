@@ -1,5 +1,5 @@
 import { AppError } from "../middleware/errorHandler";
-import { Order, Payment } from "../models/domain";
+import { Order, Payment, PaymentType } from "../models/domain";
 import { orderRepository, withOrderRetry } from "../repositories/orderRepository";
 import { paymentRepository } from "../repositories/paymentRepository";
 import { userRepository } from "../repositories/userRepository";
@@ -63,6 +63,9 @@ export const paymentService = {
     userId: string;
     paymentId: string;
     undo: boolean;
+    method?: PaymentType;
+    referenceNote?: string;
+    actorUid?: string;
   }): Promise<{ order: Order; payment: Payment; notificationSent: boolean }> {
     const { order, updatedOrder, updatedPayment } = await withOrderRetry(async () => {
       const order = await orderRepository.getById(params.orderId);
@@ -113,11 +116,18 @@ export const paymentService = {
       const updatedPayment: Payment = {
         id: params.paymentId,
         userId: params.userId,
-        method: existingPayment?.method ?? order.paymentDetails?.method ?? "cod",
+        method: params.undo
+          ? (existingPayment?.method ?? order.paymentDetails?.method ?? "cod")
+          : (params.method ?? existingPayment?.method ?? order.paymentDetails?.method ?? "cod"),
         createdAt: existingPayment?.createdAt ?? order.orderDate,
         amount: nextAmount,
         paidAt,
         success: !params.undo,
+        referenceNote: params.undo
+          ? null
+          : (params.referenceNote?.trim() || existingPayment?.referenceNote || null),
+        markedPaidBy: params.undo ? null : (params.actorUid ?? existingPayment?.markedPaidBy ?? null),
+        markedPaidAt: params.undo ? null : paidAt,
       };
 
       const updatedOrder: Order = {

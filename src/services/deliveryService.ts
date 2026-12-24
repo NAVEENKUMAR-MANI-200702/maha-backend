@@ -1,5 +1,7 @@
 import dayjs from "dayjs";
+import { AppError } from "../middleware/errorHandler";
 import {
+  Address,
   DeliveryOutcome,
   DeliverySlot,
   DeliveryStatusValue,
@@ -165,6 +167,34 @@ async function updateEachOrder(
   return updated;
 }
 
+function detectUnit(originalQuantity: string | number): "ml" | "g" | "unit" {
+  const unit = String(originalQuantity).toLowerCase();
+  if (/kg|kilogram/.test(unit)) return "g";
+  if (/(^|[^a-z])g(ram)?s?\b|gm\b/.test(unit)) return "g";
+  if (/l|litre|liter|ml|millilitre|milliliter/.test(unit)) return "ml";
+  return "unit";
+}
+
+function resolveSlotAgent(
+  order: Order,
+  date: string,
+  slot: DeliverySlot,
+  slotAddress: Address,
+  liveAddressMap: Map<string, Address>,
+  agentNameMap: Map<string, string>,
+): { assignedAgentId: string | null; assignedAgentName: string | null; isAgentOverride: boolean } {
+  const slotStatus = order.deliveryStatus?.[date]?.[slot];
+  const overrideId = slotStatus?.deliveryAgentId ?? null;
+  const liveAddr = liveAddressMap.get(`${order.userId}:${slotAddress.id}`);
+  const defaultId = liveAddr?.defaultDeliveryAgentId ?? slotAddress.defaultDeliveryAgentId ?? null;
+  const assignedAgentId = overrideId || defaultId || null;
+  const isAgentOverride = Boolean(overrideId);
+  const assignedAgentName = assignedAgentId
+    ? (agentNameMap.get(assignedAgentId) ?? slotStatus?.deliveryAgentName ?? "Delivery Agent")
+    : null;
+  return { assignedAgentId, assignedAgentName, isAgentOverride };
+}
+
 export const deliveryService = {
   async getDeliveryStats(date: string, slot: DeliverySlot) {
     const entries = await deliveryRepository.listByDateAndSlot(date, slot);
@@ -198,6 +228,7 @@ export const deliveryService = {
     status: "all" | "pending" | "delivered" | "skipped";
     limit?: number;
     cursor?: string | null;
+    agentId?: string;
   }) {
     const limit = Math.min(params.limit ?? MAX_BULK_DELIVERIES, MAX_BULK_DELIVERIES);
     const page = await deliveryRepository.listPageByDateAndSlot(
@@ -223,14 +254,229 @@ export const deliveryService = {
         return outcome !== null && outcome !== "not_activated";
       });
 
-    return {
+    const [liveAddresses, agents] = await Promise.all([
+      userRepository.getAddressesByUserIds(ordered.map((o) => o.userId)),
+      userRepository.listDeliveryAgents(),
+    ]);
+    const liveAddressMap = new Map(liveAddresses.map((addr) => [`${addr.userId}:${addr.id}`, addr]));
+    const agentNameMap = new Map(
+      agents.map((a) => [a.uid, a.fullName || a.name || a.email || a.uid]),
+    );
+
+    const enriched = ordered.map((order) => {
       // R12: each slot goes to the address that was current when it closed.
-      items: ordered.map((order) => ({
+      const slotAddress = addressForSlot(order, params.date, params.slot);
+      const agent = resolveSlotAgent(order, params.date, params.slot, slotAddress, liveAddressMap, agentNameMap);
+      return {
         ...order,
-        address: addressForSlot(order, params.date, params.slot),
-      })),
+        address: slotAddress,
+        ...agent,
+      };
+    });
+
+    const filtered = params.agentId
+      ? params.agentId === "unassigned"
+        ? enriched.filter((item) => !item.assignedAgentId)
+        : enriched.filter((item) => item.assignedAgentId === params.agentId)
+      : enriched;
+
+    return {
+      items: filtered,
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
+    };
+  },
+
+  async getPackingSummary(date: string, slot: DeliverySlot) {
+    const entries = await deliveryRepository.listByDateAndSlot(date, slot);
+    const eligibleIds = entries.filter(isEligibleScheduleRecord).map((e) => e.orderId);
+    const orders = await orderRepository.getByIds(eligibleIds);
+    const [liveAddresses, agents] = await Promise.all([
+      userRepository.getAddressesByUserIds(orders.map((o) => o.userId)),
+      userRepository.listDeliveryAgents(),
+    ]);
+    const liveAddressMap = new Map(liveAddresses.map((addr) => [`${addr.userId}:${addr.id}`, addr]));
+    const agentNameMap = new Map(
+      agents.map((a) => [a.uid, a.fullName || a.name || a.email || a.uid]),
+    );
+
+    const productAgg = new Map<string, {
+      productId: string;
+      productName: string;
+      unit: "ml" | "g" | "unit";
+      totalQuantity: number;
+      pendingQuantity: number;
+      deliveredQuantity: number;
+      packetCount: number;
+      pendingCount: number;
+      deliveredCount: number;
+      sizes: Map<string, number>;
+    }>();
+    const agentAgg = new Map<string, {
+      agentId: string | null;
+      agentName: string;
+      orderCount: number;
+      pendingCount: number;
+      deliveredCount: number;
+      skippedCount: number;
+    }>();
+
+    let totalOrders = 0;
+    let totalPending = 0;
+    let totalDelivered = 0;
+    let totalSkipped = 0;
+
+    for (const order of orders) {
+      const outcome = getDeliveryOutcome(order, date, slot);
+      if (!outcome || outcome === "not_activated") continue;
+      totalOrders += 1;
+      if (outcome === "pending") totalPending += 1;
+      else if (outcome === "delivered") totalDelivered += 1;
+      else if (outcome === "skipped") totalSkipped += 1;
+
+      const slotAddress = addressForSlot(order, date, slot);
+      const { assignedAgentId, assignedAgentName } = resolveSlotAgent(
+        order,
+        date,
+        slot,
+        slotAddress,
+        liveAddressMap,
+        agentNameMap,
+      );
+      const agentKey = assignedAgentId ?? "__unassigned__";
+      const existingAgent = agentAgg.get(agentKey) ?? {
+        agentId: assignedAgentId,
+        agentName: assignedAgentName ?? "Unassigned",
+        orderCount: 0,
+        pendingCount: 0,
+        deliveredCount: 0,
+        skippedCount: 0,
+      };
+      existingAgent.orderCount += 1;
+      if (outcome === "pending") existingAgent.pendingCount += 1;
+      else if (outcome === "delivered") existingAgent.deliveredCount += 1;
+      else if (outcome === "skipped") existingAgent.skippedCount += 1;
+      agentAgg.set(agentKey, existingAgent);
+
+      if (outcome === "skipped") continue;
+      const item = order.orderItems?.[0];
+      if (!item) continue;
+      const qty = getScheduledQuantity(order, date, slot) ||
+        Number(order.deliveryStatus?.[date]?.[slot]?.quantity ?? 0) ||
+        parseQuantityToMl(item.quantity);
+      const sizeKey =
+        order.deliveryStatus?.[date]?.[slot]?.quantityKey ??
+        String(item.quantityKey ?? item.quantity ?? "default");
+      const unit = detectUnit(item.quantity);
+      const existingProduct = productAgg.get(item.productId) ?? {
+        productId: item.productId,
+        productName: item.productName ?? "Product",
+        unit,
+        totalQuantity: 0,
+        pendingQuantity: 0,
+        deliveredQuantity: 0,
+        packetCount: 0,
+        pendingCount: 0,
+        deliveredCount: 0,
+        sizes: new Map<string, number>(),
+      };
+      existingProduct.totalQuantity += qty;
+      existingProduct.packetCount += 1;
+      if (outcome === "pending") {
+        existingProduct.pendingQuantity += qty;
+        existingProduct.pendingCount += 1;
+      } else if (outcome === "delivered") {
+        existingProduct.deliveredQuantity += qty;
+        existingProduct.deliveredCount += 1;
+      }
+      existingProduct.sizes.set(sizeKey, (existingProduct.sizes.get(sizeKey) ?? 0) + 1);
+      productAgg.set(item.productId, existingProduct);
+    }
+
+    return {
+      date,
+      slot,
+      totals: {
+        orders: totalOrders,
+        pending: totalPending,
+        delivered: totalDelivered,
+        skipped: totalSkipped,
+      },
+      byProduct: [...productAgg.values()]
+        .map(({ sizes, ...rest }) => ({
+          ...rest,
+          bySize: [...sizes.entries()].map(([quantityKey, count]) => ({ quantityKey, count })),
+        }))
+        .sort((a, b) => b.totalQuantity - a.totalQuantity),
+      byAgent: [...agentAgg.values()].sort((a, b) => b.orderCount - a.orderCount),
+    };
+  },
+
+  async assignAgentBatch(params: {
+    orderIds: string[];
+    date: string;
+    slot: DeliverySlot;
+    agentId: string | null;
+  }) {
+    const ids = [...new Set(params.orderIds.filter(Boolean))].slice(0, MAX_BULK_DELIVERIES);
+    if (ids.length === 0) {
+      return { updatedIds: [] as string[], conflictIds: [] as string[], agentName: null as string | null };
+    }
+
+    let agentName: string | null = null;
+    if (params.agentId) {
+      const agent = await userRepository.getProfileById(params.agentId);
+      if (!agent || agent.role !== "delivery-agent") {
+        throw new AppError("Selected user is not a valid delivery agent.", 400, "INVALID_DELIVERY_AGENT");
+      }
+      agentName = agent.fullName || agent.name || agent.email || agent.uid;
+    }
+
+    const orders = await orderRepository.getByIds(ids);
+    const nowIso = new Date().toISOString();
+    const updatedOrders = await updateEachOrder(orders, async (order) => {
+      if (order.billingClosedAt) return null;
+      const outcome = getDeliveryOutcome(order, params.date, params.slot);
+      if (!outcome || outcome === "not_activated") return null;
+
+      const currentStatusMap = order.deliveryStatus ?? {};
+      const currentDateStatuses = currentStatusMap[params.date] ?? {};
+      const previousStatus = currentDateStatuses[params.slot];
+      const quantity = previousStatus?.quantity ?? getScheduledQuantity(order, params.date, params.slot);
+
+      const nextSlotStatus: DeliveryStatusValue = {
+        ...(previousStatus ?? {
+          status: outcome,
+          quantity,
+          deliveredBy: null,
+          deliveredAt: null,
+          note: null,
+        }),
+        deliveryAgentId: params.agentId,
+        deliveryAgentName: agentName,
+      };
+
+      const nextOrder: Order = {
+        ...order,
+        deliveryStatus: {
+          ...currentStatusMap,
+          [params.date]: {
+            ...currentDateStatuses,
+            [params.slot]: nextSlotStatus,
+          },
+        },
+        updatedAt: nowIso,
+      };
+
+      await orderRepository.saveOrder(nextOrder, { previous: order });
+      return nextOrder;
+    });
+    const updatedIds = updatedOrders.map((u) => u.id);
+
+    return {
+      updatedIds,
+      conflictIds: ids.filter((id) => !updatedIds.includes(id)),
+      agentName,
     };
   },
 
@@ -265,6 +511,12 @@ export const deliveryService = {
       const previousStatus = currentDateStatuses[params.slot];
 
       const nextSlotStatus: DeliveryStatusValue = {
+        ...(previousStatus?.deliveryAgentId !== undefined
+          ? {
+              deliveryAgentId: previousStatus.deliveryAgentId,
+              deliveryAgentName: previousStatus.deliveryAgentName ?? null,
+            }
+          : {}),
         status: params.outcome,
         quantity: previousStatus?.quantity ?? quantity,
         ...(previousStatus?.quantityKey

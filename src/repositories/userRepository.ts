@@ -41,6 +41,11 @@ export const userRepository = {
     async getAddresses(uid: string): Promise<Address[]> {
         return many<Address>("addresses", { userId: uid }, { id: 1 });
     },
+    async getAddressesByUserIds(uids: string[]): Promise<(Address & { userId: string })[]> {
+        const unique = [...new Set(uids.filter(Boolean))];
+        if (!unique.length) return [];
+        return many("addresses", { userId: { $in: unique } }, { userId: 1, id: 1 });
+    },
     async getAddressById(uid: string, addressId: string): Promise<Address | null> {
         return one<Address>("addresses", { userId: uid, id: addressId });
     },
@@ -52,6 +57,9 @@ export const userRepository = {
     },
     async listAdmins(): Promise<PublicUser[]> {
         return Promise.all((await many<User>("users", { role: "admin" }, { uid: 1 })).map(toPublicUser));
+    },
+    async listDeliveryAgents(): Promise<PublicUser[]> {
+        return Promise.all((await many<User>("users", { role: "delivery-agent" }, { uid: 1 })).map(toPublicUser));
     },
     async createUser(user: User): Promise<PublicUser> {
         const record = { ...user, id: user.uid, fullName: user.fullName ?? user.name ?? "", name: user.name || user.fullName || "", profileImage: user.profileImage ?? user.photoURL ?? "", photoURL: user.photoURL || user.profileImage || "", phoneVerified: user.phoneVerified === true, profileCompleted: user.profileCompleted === true, createdAt: user.createdAt ?? new Date().toISOString() };
@@ -75,7 +83,7 @@ export const userRepository = {
         if (profile?.profileImageKey)
             await mediaService.deleteAvatarImage(profile.profileImageKey);
     },
-    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = [], edit?: { previous: Address; orders: { before: Order; after: Order }[] }): Promise<Address> {
+    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = [], edit?: { previous: Address; orders: { before: Order; after: Order; paymentAmount?: number }[] }): Promise<Address> {
         await withTransaction(async (session) => {
             required(await (await collection("users")).updateOne({ uid }, { $inc: { addressVersion: 1 } }, { session }));
             const addresses = await collection("addresses");
@@ -100,8 +108,15 @@ export const userRepository = {
             }, { ...address, userId: uid }, { session, upsert: !edit });
             if (edit && !result.matchedCount)
                 throw new AppError("The delivery address changed. Refresh and try again.", 409, "ADDRESS_CHANGED");
-            for (const { before, after } of edit?.orders ?? []) {
+            for (const { before, after, paymentAmount } of edit?.orders ?? []) {
                 await replaceOrder(after, session);
+                if (paymentAmount !== undefined && after.paymentId && !after.billingFromDeliveries && !after.paymentDetails?.success) {
+                    await (await collection("payments")).updateOne(
+                        { id: after.paymentId, success: { $ne: true } },
+                        { $set: { amount: paymentAmount } },
+                        { session },
+                    );
+                }
                 await deliveryRepository.writeScheduleRows(deliveryRepository.buildScheduleRowWrites(before, after), session);
             }
         });

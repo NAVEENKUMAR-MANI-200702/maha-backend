@@ -35,6 +35,7 @@ const envSchema = z.object({
   OTP_HMAC_SECRET: z.string().optional(),
   AUTH_TOKEN_SECRET: z.string().optional(),
   MEDIA_S3_BUCKET: z.string().trim().optional(),
+  MEDIA_PUBLIC_BASE_URL: z.string().trim().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);

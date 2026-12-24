@@ -1,13 +1,27 @@
 import { randomUUID } from "node:crypto";
 import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
-import { Address, AddressApprovalStatus, AddressPriceOverride, Order } from "../models/domain";
+import {
+  Address,
+  AddressApprovalStatus,
+  AddressPriceOverride,
+  DeclineReasonCode,
+  Order,
+} from "../models/domain";
 import { reviewAddressTransaction } from "../repositories/addressMutationRepository";
 import { productRepository } from "../repositories/productRepository";
 import { DeliveryDistance, getDeliveryDistance } from "./pricingService";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
-import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE, buildQuantityPriceSnapshot, deliveryFieldsOf, liquidPackageMl, priceForLiquidPackage } from "../utils/pricing";
+import {
+  activateApprovedOrder,
+  ADDRESS_DECLINED_MESSAGE,
+  buildQuantityPriceSnapshot,
+  calculateScheduledItemsTotal,
+  deliveryFieldsOf,
+  liquidPackageMl,
+  priceForLiquidPackage,
+} from "../utils/pricing";
 import { addressForSlot, ChangeSummary, orderUnitPrice, SettleOutcome } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
@@ -17,6 +31,26 @@ import {
   settledAddressMessage,
   subscriptionChangeService,
 } from "./subscriptionChangeService";
+
+const DECLINE_REASON_LABELS: Record<DeclineReasonCode, string> = {
+  outside_zone: "Outside our current delivery zone",
+  incomplete_address: "Address details are incomplete or unclear",
+  duplicate_request: "Duplicate address request",
+  unreachable_location: "Delivery location pin could not be reached",
+  other: "Unable to serve this address at the moment",
+};
+
+function formatDeclineMessage(reasonCode?: DeclineReasonCode | null, note?: string | null): string {
+  const cleanNote = note?.trim();
+  const base = reasonCode ? DECLINE_REASON_LABELS[reasonCode] : ADDRESS_DECLINED_MESSAGE;
+  if (cleanNote && reasonCode && reasonCode !== "other") {
+    return `${base}. Note: ${cleanNote}`;
+  }
+  if (cleanNote) {
+    return cleanNote;
+  }
+  return base;
+}
 
 const samePoint = (a: Address, b: Address) =>
   Number(a.latitude) === Number(b.latitude) &&
@@ -114,11 +148,14 @@ async function notifyAddressDecision(
   requestResults: SettledRequest[],
   activationDates: number[],
   adminName?: string,
+  declineReasonCode?: DeclineReasonCode | null,
+  declineNote?: string | null,
 ) {
   const isApproved = decision === "approved";
   const isDeclined = decision === "declined";
   const firstActivationDate = activationDates.length ? Math.min(...activationDates) : null;
   const cancelled = isDeclined && processedOrderIds.length > 0;
+  const declinedMessage = formatDeclineMessage(declineReasonCode, declineNote);
 
   // The plain message and every order's pair of messages run at the same time (each handles its
   // own errors), so the reply waits for the slowest one and not for the sum.
@@ -137,7 +174,7 @@ async function notifyAddressDecision(
         ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
         : "Your address has been approved. Open any subscription on hold to review and accept its pricing."
       : isDeclined
-        ? ADDRESS_DECLINED_MESSAGE
+        ? declinedMessage
         : "Your address is waiting for approval.";
 
     sends.push(
@@ -374,6 +411,264 @@ export const addressService = {
     return userRepository.getUserWithAddresses(uid);
   },
 
+  async assignDefaultAgent(params: {
+    userId: string;
+    addressId: string;
+    agentId: string | null;
+  }) {
+    const existing = await userRepository.getAddressById(params.userId, params.addressId);
+    if (!existing) {
+      throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
+    }
+    let agentName: string | null = null;
+    if (params.agentId) {
+      const agent = await userRepository.getProfileById(params.agentId);
+      if (!agent || agent.role !== "delivery-agent") {
+        throw new AppError("Selected user is not a valid delivery agent.", 400, "INVALID_DELIVERY_AGENT");
+      }
+      agentName = agent.fullName || agent.name || agent.email || agent.uid;
+    }
+
+    const updatedAddress: Address = {
+      ...existing,
+      defaultDeliveryAgentId: params.agentId,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await userRepository.saveAddress(params.userId, updatedAddress, [], {
+      previous: existing,
+      orders: [],
+    });
+
+    return { address: updatedAddress, agentName };
+  },
+
+  async updateApprovedAddressPricing(params: {
+    userId: string;
+    addressId: string;
+    litrePrices: { productId: string; price: number }[];
+    effectiveDate?: string;
+    reviewedBy?: { uid: string; name?: string };
+  }) {
+    const existing = await userRepository.getAddressById(params.userId, params.addressId);
+    if (!existing) {
+      throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
+    }
+    if ((existing.isApproved ?? "pending") !== "approved") {
+      throw new AppError(
+        "Only approved addresses can receive future price updates.",
+        409,
+        "ADDRESS_NOT_APPROVED",
+      );
+    }
+
+    const todayIst = businessToday();
+    const effectiveDate = params.effectiveDate ?? dayjs(todayIst).add(1, "day").format("YYYY-MM-DD");
+    if (effectiveDate < todayIst) {
+      throw new AppError(
+        `Effective date must be today (${todayIst}) or later in IST so past deliveries are never modified.`,
+        400,
+        "INVALID_EFFECTIVE_DATE",
+      );
+    }
+
+    const distance = existing.deliveryPricing ?? (existing.latitude && existing.longitude
+      ? await getDeliveryDistance(existing)
+      : undefined);
+    if (!distance) {
+      throw new AppError(
+        "Please pick your delivery place on the map before setting litre prices.",
+        400,
+        "ADDRESS_LOCATION_REQUIRED",
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const catalogue = await subscriptionCataloguePrices(distance);
+    const requiredProductIds = new Set<string>();
+    const litrePrices = new Map<string, number>();
+    for (const { productId, suggestedLitrePrice } of catalogue) {
+      if (suggestedLitrePrice !== null) {
+        requiredProductIds.add(productId);
+        litrePrices.set(productId, suggestedLitrePrice);
+      }
+    }
+    const edited = new Set<string>();
+    for (const { productId, price } of params.litrePrices) {
+      if (!requiredProductIds.has(productId) || edited.has(productId) || !(price > 0)) {
+        throw new AppError("Invalid or duplicate per-litre price.", 400, "INVALID_OVERRIDE");
+      }
+      litrePrices.set(productId, price);
+      edited.add(productId);
+    }
+    for (const productId of requiredProductIds) {
+      if (!edited.has(productId)) {
+        throw new AppError(
+          "Enter a positive per-litre price for every subscription product.",
+          400,
+          "MISSING_SUBSCRIPTION_PRICES",
+        );
+      }
+    }
+
+    const approvedPrices = catalogue.flatMap(({ productId, quantityKey, unitPrice, volumeMl }) => {
+      if (unitPrice === null) return [];
+      const litrePrice = litrePrices.get(productId);
+      const price = litrePrice !== undefined && volumeMl !== null
+        ? priceForLiquidPackage(litrePrice, volumeMl)
+        : unitPrice;
+      return [{ productId, quantityKey, price }];
+    });
+
+    const priceLookup = new Map(
+      approvedPrices.map((entry) => [JSON.stringify([entry.productId, entry.quantityKey]), entry.price]),
+    );
+
+    const deliveryPricing: NonNullable<Address["deliveryPricing"]> = {
+      ...distance,
+      overrides: [],
+      approvedPrices,
+      litrePrices: [...litrePrices].map(([productId, price]) => ({ productId, price })),
+    };
+
+    const updatedAddress: Address = {
+      ...existing,
+      deliveryPricing,
+      approvalHistory: [
+        ...(existing.approvalHistory ?? []),
+        {
+          status: "approved",
+          at: nowIso,
+          by: params.reviewedBy?.uid ?? "admin",
+          pricing: deliveryPricing,
+          note: `Future-only price update effective ${effectiveDate} (IST)`,
+        },
+      ],
+      updatedAt: nowIso,
+    };
+
+    const userOrders = await orderRepository.listAllByUser(params.userId);
+    const affectedOrders: { before: Order; after: Order; newPaymentAmount?: number }[] = [];
+    let updatedSlotCount = 0;
+
+    for (const before of userOrders) {
+      if (
+        !before.isRecurring ||
+        before.status !== "in-progress" ||
+        before.billingClosedAt ||
+        before.paymentDetails?.success === true
+      ) {
+        continue;
+      }
+      if (before.address.id !== params.addressId && before.eveningAddress?.id !== params.addressId) {
+        continue;
+      }
+
+      const nextDeliveryStatus = structuredClone(before.deliveryStatus ?? {});
+      const primaryItem = before.orderItems?.[0];
+      let orderChanged = false;
+
+      for (const [date, daySlots] of Object.entries(before.deliveryDates ?? {})) {
+        if (date < effectiveDate) continue;
+        for (const slot of ["morning", "evening"] as const) {
+          const slotQty = Number(daySlots?.[slot] ?? 0);
+          const statusEntry = nextDeliveryStatus[date]?.[slot];
+          const status = statusEntry?.status ?? (
+            before.deliveredDates?.[date]?.[slot]
+              ? "delivered"
+              : before.cancelledDates?.[date]?.[slot]
+                ? "skipped"
+                : slotQty > 0
+                  ? "pending"
+                  : null
+          );
+          if (status !== "pending" && status !== "not_activated") continue;
+          if (addressForSlot(before, date, slot).id !== params.addressId) continue;
+
+          const sizeKey = statusEntry?.quantityKey ?? String(primaryItem?.quantityKey ?? primaryItem?.quantity ?? "");
+          const newUnitPrice = primaryItem?.productId
+            ? priceLookup.get(JSON.stringify([primaryItem.productId, sizeKey]))
+            : undefined;
+          if (newUnitPrice === undefined) continue;
+
+          nextDeliveryStatus[date] = nextDeliveryStatus[date] ?? {};
+          nextDeliveryStatus[date][slot] = {
+            ...(statusEntry ?? {
+              status,
+              quantity: slotQty,
+              deliveredBy: null,
+              deliveredAt: null,
+              note: null,
+            }),
+            quantityKey: sizeKey,
+            unitPrice: newUnitPrice,
+          };
+          orderChanged = true;
+          updatedSlotCount += 1;
+        }
+      }
+
+      if (!orderChanged) continue;
+
+      const interim: Order = {
+        ...before,
+        address: before.address.id === params.addressId ? { ...before.address, deliveryPricing } : before.address,
+        eveningAddress: before.eveningAddress?.id === params.addressId
+          ? { ...before.eveningAddress, deliveryPricing }
+          : before.eveningAddress,
+        deliveryStatus: nextDeliveryStatus,
+        updatedAt: nowIso,
+      };
+      const scheduledTotal = !before.billingFromDeliveries ? calculateScheduledItemsTotal(interim) : null;
+      const after: Order = {
+        ...interim,
+        ...(scheduledTotal !== null
+          ? {
+              totalPrice: scheduledTotal,
+              ...(before.paymentDetails
+                ? { paymentDetails: { ...before.paymentDetails, amount: scheduledTotal } }
+                : {}),
+            }
+          : {}),
+      };
+      affectedOrders.push({
+        before,
+        after,
+        newPaymentAmount: scheduledTotal !== null && !before.billingFromDeliveries ? scheduledTotal : undefined,
+      });
+    }
+
+    await userRepository.saveAddress(params.userId, updatedAddress, [], {
+      previous: existing,
+      orders: affectedOrders.map(({ before, after, newPaymentAmount }) => ({
+        before,
+        after,
+        paymentAmount: newPaymentAmount,
+      })),
+    });
+
+    try {
+      const customer = await userRepository.getProfileById(params.userId);
+      await notificationService.notifyUser({
+        userId: params.userId,
+        userToken: customer?.notificationToken,
+        title: "Subscription pricing updated",
+        body: `Updated delivery pricing for "${existing.customName}" will apply from ${dayjs(effectiveDate).format("DD MMM YYYY")}. Past deliveries are unchanged.`,
+        type: "address_pricing_updated",
+        addressId: params.addressId,
+      });
+    } catch (error) {
+      console.warn("Address pricing update notification failed:", error);
+    }
+
+    return {
+      address: updatedAddress,
+      effectiveDate,
+      updatedOrderCount: affectedOrders.length,
+      updatedSlotCount,
+    };
+  },
+
   async reviewAddressApproval(params: {
     userId: string;
     addressId: string;
@@ -381,6 +676,8 @@ export const addressService = {
     orderIds: string[];
     overrides?: AddressPriceOverride[];
     litrePrices?: { productId: string; price: number }[];
+    declineReasonCode?: DeclineReasonCode | null;
+    declineNote?: string | null;
     /** The admin who decided; goes into the history of orders with a waiting request. */
     reviewedBy?: { uid: string; name?: string };
   }) {
@@ -489,11 +786,21 @@ export const addressService = {
       ...distance, overrides, approvedPrices,
       ...(params.litrePrices ? { litrePrices: [...litrePrices].map(([productId, price]) => ({ productId, price })) } : {}),
     } : address.deliveryPricing;
+    const declineReasonCode = isAddressDeclined ? (params.declineReasonCode ?? null) : null;
+    const declineNote = isAddressDeclined ? (params.declineNote?.trim() || null) : null;
+    const declinedReasonText = formatDeclineMessage(declineReasonCode, declineNote);
+
     const updatedAddress: Address = {
       ...address,
       deliveryPricing,
+      declineReasonCode,
+      declineNote,
       approvalHistory: [...(address.approvalHistory ?? []), {
-        status: isApproved, at: reviewedAt, by: params.reviewedBy?.uid ?? "admin", pricing: deliveryPricing,
+        status: isApproved,
+        at: reviewedAt,
+        by: params.reviewedBy?.uid ?? "admin",
+        pricing: deliveryPricing,
+        ...(isAddressDeclined ? { reasonCode: declineReasonCode, note: declineNote } : {}),
       }],
       isApproved,
       updatedAt: reviewedAt,
@@ -524,7 +831,7 @@ export const addressService = {
             ? {
                 cancelledAt: reviewedAt,
                 cancelledBy: "admin",
-                cancellationReason: ADDRESS_DECLINED_MESSAGE,
+                cancellationReason: declinedReasonText,
               }
             : {}),
         };
@@ -553,6 +860,8 @@ export const addressService = {
       requestResults,
       activationDates,
       params.reviewedBy?.name,
+      declineReasonCode,
+      declineNote,
     );
 
     return {

@@ -1,5 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { ProductCategoryFilter } from "../repositories/productRepository";
+import { auditLogService } from "../services/auditLogService";
+import { mediaService } from "../services/mediaService";
 import { productService } from "../services/productService";
 
 const parseCategory = (value: unknown): ProductCategoryFilter => {
@@ -49,9 +51,35 @@ export const productController = {
     }
   },
 
+  async uploadImage(req: Request, res: Response, next: NextFunction) {
+    try {
+      const uploaded = await mediaService.uploadProductImage(req.body.imageDataUri);
+      void auditLogService.record({
+        action: "product.image_upload",
+        entityType: "product",
+        entityId: uploaded.key,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Uploaded product image (${uploaded.key})`,
+      });
+      res.status(201).json({ data: uploaded });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async create(req: Request, res: Response, next: NextFunction) {
     try {
       const product = await productService.createProduct(req.body);
+      void auditLogService.record({
+        action: "product.create",
+        entityType: "product",
+        entityId: product.id,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Created product "${product.name}"`,
+        meta: { isRecurringOrder: product.isRecurringOrder, price: product.price },
+      });
       res.status(201).json({ data: product });
     } catch (error) {
       next(error);
@@ -64,6 +92,15 @@ export const productController = {
         String(req.params.productId),
         req.body,
       );
+      void auditLogService.record({
+        action: "product.update",
+        entityType: "product",
+        entityId: product.id,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Updated product "${product.name}"`,
+        meta: { fields: Object.keys(req.body ?? {}) },
+      });
       res.json({ data: product });
     } catch (error) {
       next(error);
@@ -72,7 +109,16 @@ export const productController = {
 
   async remove(req: Request, res: Response, next: NextFunction) {
     try {
-      await productService.deleteProduct(String(req.params.productId));
+      const productId = String(req.params.productId);
+      await productService.deleteProduct(productId);
+      void auditLogService.record({
+        action: "product.delete",
+        entityType: "product",
+        entityId: productId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Deleted product ${productId}`,
+      });
       res.json({ data: { deleted: true } });
     } catch (error) {
       next(error);

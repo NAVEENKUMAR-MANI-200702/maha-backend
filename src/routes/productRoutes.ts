@@ -59,6 +59,28 @@ const listProductsQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
 });
 
+const imageDataUriSchema = z
+  .string()
+  .trim()
+  .max(1_500_000, "Product image must be 1 MB or smaller")
+  .refine(
+    (val) =>
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
+    "Product image must be a valid JPEG, PNG, or WebP image",
+  );
+
+router.post(
+  "/image-upload",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      imageDataUri: imageDataUriSchema,
+    }),
+  }),
+  productController.uploadImage,
+);
+
 router.get(
   "/",
   validate({ query: listProductsQuerySchema }),

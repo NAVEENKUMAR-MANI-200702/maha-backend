@@ -211,6 +211,37 @@ router.get(
   userController.getApprovalPrices,
 );
 
+const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+router.patch(
+  "/:userId/addresses/:addressId/pricing",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      litrePrices: z.array(z.object({
+        productId: z.string().min(1).max(128),
+        price: z.number().positive().max(1000000)
+          .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-6),
+      })).min(1).max(100),
+      effectiveDate: z.string().regex(dateRegex).optional(),
+    }),
+  }),
+  userController.updateAddressPricing,
+);
+
+router.patch(
+  "/:userId/addresses/:addressId/agent",
+  authenticate,
+  requireRole("admin"),
+  validate({
+    body: z.object({
+      agentId: z.string().min(1).max(128).nullable(),
+    }),
+  }),
+  userController.assignAddressAgent,
+);
+
 router.post(
   "/:userId/addresses/:addressId/approval",
   authenticate,
@@ -219,6 +250,10 @@ router.post(
     body: z.object({
       isApproved: z.enum(["pending", "approved", "declined"]),
       orderIds: z.array(z.string()).default([]),
+      declineReasonCode: z
+        .enum(["outside_zone", "incomplete_address", "duplicate_request", "unreachable_location", "other"])
+        .optional(),
+      declineNote: z.string().trim().max(400).optional(),
       litrePrices: z.array(z.object({
         productId: z.string().min(1).max(128),
         price: z.number().nonnegative().max(1000000)
