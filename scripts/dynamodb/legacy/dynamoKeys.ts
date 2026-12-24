@@ -19,6 +19,7 @@ export const ENTITY_TYPES = {
   NOTIFICATION: "NOTIFICATION",
   PRODUCT: "PRODUCT",
   ORDER: "ORDER",
+  ORDER_CHANGE: "ORDER_CHANGE",
   DELIVERY_SLOT: "DELIVERY_SLOT",
   PAYMENT: "PAYMENT",
   LOCATION_CONFIG: "LOCATION_CONFIG",
@@ -151,6 +152,20 @@ export const orderKeys = (
   GSI3PK: "ENTITY#ORDER",
   GSI3SK: `${orderDate}#${orderId}`,
   entityType: ENTITY_TYPES.ORDER,
+});
+
+// A change record lives under its order but has no index keys, so order lists
+// (which read METADATA records through GSI1-GSI3) never return it.
+export const CHANGE_SK_PREFIX = "CHANGE#";
+
+export const changeKey = (orderId: string, requestId: string) => ({
+  PK: `ORDER#${orderId}`,
+  SK: `${CHANGE_SK_PREFIX}${requestId}`,
+});
+
+export const changeKeys = (orderId: string, requestId: string) => ({
+  ...changeKey(orderId, requestId),
+  entityType: ENTITY_TYPES.ORDER_CHANGE,
 });
 
 export const scheduleKeys = (

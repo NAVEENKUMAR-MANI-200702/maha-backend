@@ -41,3 +41,12 @@ The first command is a read-only dry run. Source AWS credentials are used only b
 `infra/template.yaml` updates the existing stack with masked MongoDB parameters while retaining its legacy table, media bucket and API address. The API role no longer has DynamoDB permissions. `infra/mongodb-template.yaml` is an alternative candidate for a separate API stack using an existing S3 media bucket and WhatsApp parameter. Keep the legacy table and backups until separately approved decommissioning. Build deployment packages with only `dist/src`, locked production dependencies and package metadata. Exclude local environment files, credentials, tests and migration tools.
 
 Historical DynamoDB tools and infrastructure instructions are preserved in [docs/DYNAMODB_LEGACY.md](docs/DYNAMODB_LEGACY.md). The old local database scripts and tests have not been certified for the MongoDB runtime and must not be used as a MongoDB setup procedure.
+
+## Distance price and order trust
+
+- Distance price rule: the customer pays the base price plus a distance amount, capped at the product's highest price.
+- Order trust: prices, address and approval are read from the database when an order is created, never taken from the request.
+
+## Local development
+
+Local development on MongoDB is documented in `docs/LOCAL_MONGODB.md` (to come).

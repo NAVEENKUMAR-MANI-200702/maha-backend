@@ -16,7 +16,11 @@
     "mongodb:setup": "tsx scripts/mongodb/setup.ts",
     "migrate:mongodb": "tsx scripts/mongodb/migrate.ts",
     "test:mongo": "vitest run --config vitest.mongo.config.ts",
-    "dev:local": "tsx src/server.ts",
+    "local:setup": "tsx scripts/local/setup.ts",
+    "local:users": "tsx scripts/local/users.ts",
+    "local:show": "tsx scripts/local/show.ts",
+    "local:coverage": "tsx scripts/local/coverage.ts",
+    "dev:local": "tsx scripts/local/server.ts",
     "seed:products": "tsx scripts/mongodb/seedProducts.ts"
   },
   "dependencies": {

@@ -1,23 +1,20 @@
-import { applyLocalEnv, assertLocalTarget } from "./localEnv";
+import { applyLocalEnv, assertLocalTarget, closeLocalDatabase } from "./localEnv";
 
 applyLocalEnv();
 
 async function main() {
   // src/ is loaded only after applyLocalEnv() has run.
-  const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
   const { env } = await import("../../src/config/env");
-  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+  assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
 
-  const { createLocalTable } = await import("./table");
+  const { initializeMongoSchema } = await import("../../src/models/mongoSchema");
   type Product = import("../../src/models/domain").Product;
+  const { collection } = await import("../../src/config/mongodb");
   const { productRepository } = await import("../../src/repositories/productRepository");
   const { configRepository } = await import("../../src/repositories/configRepository");
 
-  const client = new DynamoDBClient({
-    region: env.AWS_REGION,
-    endpoint: process.env.DYNAMODB_ENDPOINT,
-  });
-  await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+  // Needs the local replica set (transactions). Creates the collections and indexes; safe to repeat.
+  await initializeMongoSchema();
 
   const createdAt = "2026-01-01T00:00:00.000Z";
   const base = {
@@ -37,13 +34,18 @@ async function main() {
       price: 30,
       originalPrice: 35,
       quantities: {
+        // Base and highest price: the distance price rule. The km prices stay beside them (not used while both are set).
         "500 ml": {
+          basePrice: 30,
+          highestPrice: 33,
           distancePricing: [
             { minKm: 0, maxKm: 5, price: 30 },
             { minKm: 5, maxKm: null, price: 35 },
           ],
         },
         "1 litre": {
+          basePrice: 60,
+          highestPrice: 65,
           distancePricing: [
             { minKm: 0, maxKm: 5, price: 58 },
             { minKm: 5, maxKm: null, price: 65 },
@@ -95,17 +97,28 @@ async function main() {
   ];
 
   for (const product of products) {
+    // Safe to repeat: a product that is already there is replaced, not duplicated.
+    await (await collection("products")).deleteOne({ id: product.id });
     await productRepository.create(product);
   }
-  // Made-up hub point (Chennai centre), never the live value.
-  const hub = await configRepository.setHubLocation({ latitude: 13.0827, longitude: 80.2707 });
-  console.log(`Hub location set to ${hub.latitude}, ${hub.longitude}.`);
+  // Made-up hub point (Chennai centre), never the live value. A center you already set
+  // (point, name, address, limit) is kept; only what is missing is filled in.
+  const storedHub = await configRepository.getHubLocation();
+  const hub = await configRepository.setHubLocation({
+    latitude: 13.0827,
+    longitude: 80.2707,
+    highestPriceKm: 15,
+    ...storedHub,
+  });
+  console.log(`Hub location is ${hub.latitude}, ${hub.longitude}, highest price from ${hub.highestPriceKm} km.`);
   console.log(
-    `Local table ${(process.env.DYNAMODB_TABLE_NAME ?? "")} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
+    `Local database ${process.env.MONGODB_DB_NAME} is ready with ${products.length} sample products (one is deleted and stays hidden).`,
   );
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(closeLocalDatabase);

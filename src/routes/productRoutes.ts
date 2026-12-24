@@ -13,10 +13,28 @@ const distancePricingRowSchema = z.object({
   price: z.number(),
 });
 
-const quantityPricingSchema = z.object({
-  maxDistanceKm: z.number().nullable().optional(),
-  distancePricing: z.array(distancePricingRowSchema),
-});
+const hasAtMostTwoDecimals = (value: number) =>
+  Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+
+// Both new prices or neither. Without them the size uses its km ranges.
+const quantityPricingSchema = z
+  .object({
+    maxDistanceKm: z.number().nullable().optional(),
+    distancePricing: z.array(distancePricingRowSchema),
+    basePrice: z.number().refine(hasAtMostTwoDecimals).optional(),
+    highestPrice: z.number().refine(hasAtMostTwoDecimals).optional(),
+  })
+  .refine(
+    (size) => (size.basePrice === undefined) === (size.highestPrice === undefined),
+    { message: "basePrice and highestPrice must be sent together" },
+  )
+  .refine(
+    (size) =>
+      size.basePrice === undefined ||
+      size.highestPrice === undefined ||
+      (size.basePrice > 0 && size.highestPrice >= size.basePrice),
+    { message: "basePrice must be above 0 and highestPrice not below it" },
+  );
 
 const productBodySchema = z.object({
   name: z.string().min(1),

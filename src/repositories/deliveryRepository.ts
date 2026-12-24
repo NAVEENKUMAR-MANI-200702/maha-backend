@@ -1,4 +1,5 @@
 import { DeliveryScheduleEntry, DeliverySlot, Order, SlotDeliveryStatus } from "../models/domain";
+import { AnyBulkWriteOperation, ClientSession } from "mongodb";
 import { collection } from "../config/mongodb";
 import { many, page } from "./mongoRepository";
 export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntry[] {
@@ -32,7 +33,45 @@ export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntr
     }
     return entries;
 }
+
+const rowId = (entry: DeliveryScheduleEntry) => `${entry.date}|${entry.slot}`;
+const rowKey = ({ date, slot, orderId }: DeliveryScheduleEntry) => ({ date, slot, orderId });
+const putRow = (entry: DeliveryScheduleEntry): AnyBulkWriteOperation => ({ replaceOne: { filter: rowKey(entry), replacement: { ...entry }, upsert: true } });
+
+/**
+ * The row writes that bring the agent's list in line with a changed order, to be
+ * saved in the same transaction as the order. A row is put only when something the
+ * list shows differs (status, quantity, approval, order status) and deleted when its
+ * date or slot is gone. `before` missing means every row is new.
+ */
+function buildScheduleRowWrites(before: Order | null | undefined, after: Order): AnyBulkWriteOperation[] {
+    if (!after.isRecurring)
+        return [];
+    const previous = new Map((before?.isRecurring ? buildScheduleEntriesForOrder(before) : []).map((entry) => [rowId(entry), entry]));
+    const writes: AnyBulkWriteOperation[] = [];
+    for (const entry of buildScheduleEntriesForOrder(after)) {
+        const old = previous.get(rowId(entry));
+        previous.delete(rowId(entry));
+        if (old &&
+            old.slotStatus === entry.slotStatus &&
+            old.quantity === entry.quantity &&
+            old.addressIsApproved === entry.addressIsApproved &&
+            old.orderStatus === entry.orderStatus) {
+            continue;
+        }
+        writes.push(putRow(entry));
+    }
+    for (const gone of previous.values())
+        writes.push({ deleteOne: { filter: rowKey(gone) } });
+    return writes;
+}
+
 export const deliveryRepository = {
+    buildScheduleRowWrites,
+    async writeScheduleRows(writes: AnyBulkWriteOperation[], session?: ClientSession): Promise<void> {
+        if (writes.length)
+            await (await collection("deliverySlots")).bulkWrite(writes, { session });
+    },
     async listByDateAndSlot(date: string, slot: DeliverySlot): Promise<DeliveryScheduleEntry[]> {
         return many<DeliveryScheduleEntry>("deliverySlots", { date, slot }, { orderId: 1 });
     },
@@ -43,8 +82,7 @@ export const deliveryRepository = {
         return many<DeliveryScheduleEntry>("deliverySlots", { orderId }, { date: 1, slot: 1 });
     },
     async upsertScheduleEntries(entries: DeliveryScheduleEntry[]): Promise<void> {
-        if (entries.length)
-            await (await collection("deliverySlots")).bulkWrite(entries.map(entry => ({ replaceOne: { filter: { date: entry.date, slot: entry.slot, orderId: entry.orderId }, replacement: { ...entry }, upsert: true } })));
+        await this.writeScheduleRows(entries.map(putRow));
     },
     async syncOrderSchedule(order: Order): Promise<void> {
         await this.upsertScheduleEntries(buildScheduleEntriesForOrder(order));

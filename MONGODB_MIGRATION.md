@@ -44,6 +44,7 @@ Implement repositories with native MongoDB filters and updates. Do not build an 
 | RATELIMIT | rateLimits | unique scope/identifier, expiresOn TTL |
 | PRODUCT | products | unique id, createdAt/id |
 | ORDER | orders | unique id, userId/orderDate/id, status/orderDate/id, orderDate/id |
+| ORDER / CHANGE | orderChanges | unique orderId/id |
 | SCHEDULE | deliverySlots | unique date/slot/orderId, date/slot/slotStatus/orderId, orderId/date/slot |
 | PAYMENT | payments | unique id, userId/createdAt/id, createdAt/id |
 | USER / NOTIF | notifications | unique userId/id, userId/createdAt/id, userId/read |

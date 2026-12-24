@@ -1,39 +1,16 @@
-// Loads, replaces or clears the delivery coverage in DynamoDB LOCAL only.
+// Loads, replaces or clears the delivery coverage in the LOCAL MongoDB only.
 //   npm run local:coverage -- <path to GeoJSON file>
 //   npm run local:coverage -- --fake     (FAKE test shapes, never real)
 //   npm run local:coverage -- --off      (feature off: today's behaviour)
 //
-// Self-contained on purpose: it sets the local environment itself and refuses
-// to run against anything that is not 127.0.0.1/localhost and a "maha-local*"
-// table. Never use it for staging or production (PUT /api/config/coverage).
+// Sets the local environment itself and refuses to run against anything that
+// is not 127.0.0.1/localhost and a "maha_local*" database. Never use it for
+// staging or production (PUT /api/config/coverage).
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { applyLocalEnv, assertLocalTarget, closeLocalDatabase } from "./localEnv";
 
-const LOCAL_ENDPOINT = "http://127.0.0.1:8000";
-const DEFAULT_TABLE = "maha-localDb";
-const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
-
-process.env.NODE_ENV = "development";
-process.env.AWS_REGION = "ap-south-1";
-process.env.DYNAMODB_ENDPOINT = LOCAL_ENDPOINT;
-process.env.DYNAMODB_TABLE_NAME = DEFAULT_TABLE;
-process.env.AWS_ACCESS_KEY_ID = "local";
-process.env.AWS_SECRET_ACCESS_KEY = "local";
-process.env.AWS_PROFILE = "";
-process.env.AWS_SESSION_TOKEN = "";
-
-export function assertLocalTarget(endpoint: string | undefined, tableName: string): void {
-  if (!endpoint) {
-    throw new Error("Refusing to run: DYNAMODB_ENDPOINT is not set, so AWS would be used.");
-  }
-  const host = new URL(endpoint).hostname;
-  if (!LOCAL_HOSTS.has(host)) {
-    throw new Error(`Refusing to run: endpoint host "${host}" is not 127.0.0.1 or localhost.`);
-  }
-  if (!tableName.startsWith("maha-local")) {
-    throw new Error(`Refusing to run: table "${tableName}" does not start with "maha-local".`);
-  }
-}
+applyLocalEnv();
 
 async function main() {
   const arg = process.argv[2];
@@ -42,8 +19,7 @@ async function main() {
     process.exit(1);
   }
 
-  const { env } = await import("../../src/config/env");
-  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+  assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
   const { configService } = await import("../../src/services/configService");
 
   if (arg === "--off") {
@@ -65,7 +41,9 @@ async function main() {
   console.log(`Areas: ${areas}`);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(closeLocalDatabase);

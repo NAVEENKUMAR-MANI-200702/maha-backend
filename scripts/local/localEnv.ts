@@ -3,11 +3,11 @@
  *
  * applyLocalEnv() must run before anything in src/ is loaded. dotenv never
  * overwrites a variable that is already set (even to an empty string), so the
- * values written here win over any file on disk.
+ * values written here win over any dotenv file, even one that points to Atlas.
  */
 
-const LOCAL_ENDPOINT = "http://127.0.0.1:8000";
-const DEFAULT_TABLE = "maha-localDb";
+export const LOCAL_MONGODB_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true";
+const DEFAULT_DB = "maha_local";
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
 const BLANKED = [
@@ -18,35 +18,50 @@ const BLANKED = [
   "FIREBASE_PRIVATE_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
   "FIREBASE_AUTH_EMULATOR_HOST",
+  "MEDIA_S3_BUCKET",
+  "WHATSAPP_SSM_PARAM_NAME",
 ] as const;
 
-export function applyLocalEnv(options: { tableName?: string } = {}): void {
+/** Hosts of a MongoDB URI (a mongodb:// URI may list several). Empty when it cannot be read. */
+function hostsOf(uri: string): string[] {
+  const match = /^mongodb:\/\/(?:[^@/]*@)?([^/?]+)/.exec(uri.trim());
+  if (!match) return [];
+  return match[1].split(",").map((hostPort) => hostPort.replace(/:\d+$/, "").toLowerCase());
+}
+
+export function applyLocalEnv(options: { dbName?: string } = {}): void {
   process.env.NODE_ENV = "development";
   process.env.AWS_REGION = "ap-south-1";
-  process.env.DYNAMODB_ENDPOINT = LOCAL_ENDPOINT;
-  process.env.DYNAMODB_TABLE_NAME = options.tableName ?? DEFAULT_TABLE;
-  process.env.AWS_ACCESS_KEY_ID = "local";
-  process.env.AWS_SECRET_ACCESS_KEY = "local";
+  // LOCAL_MONGODB_URI is used if it is set; assertLocalTarget refuses it unless the host is local.
+  process.env.MONGODB_URI = process.env.LOCAL_MONGODB_URI?.trim() || LOCAL_MONGODB_URI;
+  process.env.MONGODB_DB_NAME = options.dbName ?? DEFAULT_DB;
   process.env.GOOGLE_CLOUD_PROJECT = "mahaas-development";
+  process.env.SMS_PROVIDER = "test-fixed";
   for (const key of BLANKED) {
     process.env[key] = "";
   }
 }
 
-export function assertLocalTarget(endpoint: string | undefined, tableName: string): void {
-  if (!endpoint) {
-    throw new Error("Refusing to run: DYNAMODB_ENDPOINT is not set, so AWS would be used.");
+export function assertLocalTarget(uri: string | undefined, dbName: string): void {
+  if (!uri) {
+    throw new Error("Refusing to run: MONGODB_URI is not set.");
   }
-  let host: string;
-  try {
-    host = new URL(endpoint).hostname;
-  } catch {
-    throw new Error(`Refusing to run: DYNAMODB_ENDPOINT "${endpoint}" is not a valid URL.`);
+  const hosts = hostsOf(uri);
+  if (hosts.length === 0) {
+    throw new Error("Refusing to run: MONGODB_URI is not a plain mongodb:// URI.");
   }
-  if (!LOCAL_HOSTS.has(host)) {
-    throw new Error(`Refusing to run: endpoint host "${host}" is not 127.0.0.1 or localhost.`);
+  for (const host of hosts) {
+    if (!LOCAL_HOSTS.has(host)) {
+      throw new Error(`Refusing to run: MongoDB host "${host}" is not 127.0.0.1 or localhost.`);
+    }
   }
-  if (!tableName.startsWith("maha-local")) {
-    throw new Error(`Refusing to run: table "${tableName}" does not start with "maha-local".`);
+  if (!dbName.startsWith("maha_local")) {
+    throw new Error(`Refusing to run: database "${dbName}" does not start with "maha_local".`);
   }
+}
+
+/** Lets a one-shot script exit: closes the MongoDB connection if one was opened. */
+export async function closeLocalDatabase(): Promise<void> {
+  const { closeDatabase } = await import("../../src/config/mongodb");
+  await closeDatabase();
 }

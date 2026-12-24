@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Order } from "../src/models/domain";
+import { configRepository } from "../src/repositories/configRepository";
 import { buildScheduleEntriesForOrder, deliveryRepository } from "../src/repositories/deliveryRepository";
 import { orderRepository } from "../src/repositories/orderRepository";
 import { productRepository } from "../src/repositories/productRepository";
@@ -27,21 +28,30 @@ const address = {
   addressType: "Home",
   isDefault: true,
   isApproved: "approved",
+  latitude: "13.08",
+  longitude: "80.27",
 } as Order["address"];
+
+// What the database holds. Prices and approval are read from here, not from the request.
+const milk = {
+  id: "milk",
+  name: "Milk",
+  quantities: { "500 ml": { distancePricing: [{ minKm: 0, maxKm: null, price: 30 }] } },
+};
 
 const payload = (extra: Record<string, unknown> = {}) =>
   ({
     orderItems: [
       { productId: "milk", quantityKey: "500 ml", quantity: "500 ml", price: 30, totalPrice: 30 },
     ],
-    totalPrice: 210,
+    totalPrice: 420,
     recurrenceType: "14days",
     quantity: "500 ml",
     routineType: "morning",
     activationDate: Date.parse("2026-12-18T00:00:00+05:30"),
     durationDays: 14,
     address,
-    paymentDetails: { userId: UID, amount: 210, method: "cod", success: false },
+    paymentDetails: { userId: UID, amount: 420, method: "cod", success: false },
     ...extra,
   }) as never;
 
@@ -54,7 +64,9 @@ let sync: any;
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-12-17T04:30:00Z"));
-  vi.spyOn(productRepository, "getByIds").mockResolvedValue([{ id: "milk", name: "Milk" }] as never);
+  vi.spyOn(productRepository, "getByIds").mockResolvedValue([milk] as never);
+  vi.spyOn(userRepository, "getAddressById").mockResolvedValue(address as never);
+  vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 13.08, longitude: 80.27 });
   vi.spyOn(userRepository, "getProfileById").mockResolvedValue({ name: "Test" } as never);
   vi.spyOn(notificationService, "notifyAdmins").mockResolvedValue(undefined as never);
   vi.spyOn(notificationService, "notifyUser").mockResolvedValue(undefined as never);
@@ -69,7 +81,7 @@ afterEach(() => {
 
 describe("placeRecurringOrder with schedule", () => {
   it("(a) alternate days: only the generated dates, server total, payment equal, schedule saved", async () => {
-    const order = await orderService.placeRecurringOrder(UID, payload({ schedule }));
+    const order = await orderService.placeRecurringOrder(UID, payload({ schedule, totalPrice: 210 }));
     expect(Object.keys(order.deliveryDates ?? {})).toEqual(ALT);
     for (const d of ALT) {
       expect(order.deliveryDates?.[d]).toEqual({ morning: 500 });
@@ -86,7 +98,8 @@ describe("placeRecurringOrder with schedule", () => {
     expect(order.requestedStartDate).toBe(Date.parse("2026-12-18T00:00:00+05:30"));
     expect(order.endDate).toBe(Date.parse("2026-12-31T23:59:59.999+05:30"));
     expect(order.recurrenceType).toBe("14days");
-    expect(sync).toHaveBeenCalledTimes(1);
+    // The rows are saved inside saveOrderAndPayment now, not by a second write.
+    expect(sync).not.toHaveBeenCalled();
     const rows = buildScheduleEntriesForOrder(order);
     expect(rows.map((r) => r.date)).toEqual(ALT);
   });
@@ -135,7 +148,7 @@ describe("placeRecurringOrder with schedule", () => {
     expect(order).not.toHaveProperty("schedule");
     expect(order).not.toHaveProperty("scheduleVersion");
     expect(Object.keys(order.deliveryDates ?? {})).toHaveLength(14);
-    expect(order.totalPrice).toBe(210);
+    expect(order.totalPrice).toBe(420);
     expect(order.durationDays).toBe(14);
   });
 

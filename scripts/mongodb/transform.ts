@@ -90,6 +90,10 @@ export function transform(source: Record<string, AttributeValue>, now: number): 
         name = "products";
         filter = { id: tail("PRODUCT#") };
     }
+    else if (pk.startsWith("ORDER#") && sk.startsWith("CHANGE#")) {
+        name = "orderChanges";
+        filter = { orderId: tail("ORDER#"), id: sk.slice(7) };
+    }
     else if (pk.startsWith("ORDER#")) {
         name = "orders";
         filter = { id: tail("ORDER#") };

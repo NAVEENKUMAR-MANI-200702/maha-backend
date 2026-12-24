@@ -1,12 +1,11 @@
-import { applyLocalEnv, assertLocalTarget } from "./localEnv";
+import { applyLocalEnv, assertLocalTarget, closeLocalDatabase } from "./localEnv";
 
 applyLocalEnv();
 
 const ROLES = ["user", "admin", "delivery-agent"] as const;
 
 async function main() {
-  const { env } = await import("../../src/config/env");
-  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+  assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
   const { userRepository } = await import("../../src/repositories/userRepository");
 
   const [email, role] = process.argv.slice(2);
@@ -32,11 +31,19 @@ async function main() {
     process.exit(1);
   }
 
-  await userRepository.updateUserFields(match.uid, { role: role as (typeof ROLES)[number] });
-  console.log(`${match.email} is now ${role}.`);
+  // Also mark the profile complete, so this user can place orders (requireCompletedCustomer).
+  await userRepository.updateUserFields(match.uid, {
+    role: role as (typeof ROLES)[number],
+    phoneNumber: match.phoneNumber || "+919999900000",
+    phoneVerified: true,
+    profileCompleted: true,
+  });
+  console.log(`${match.email} is now ${role} (phone verified, profile complete).`);
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(closeLocalDatabase);

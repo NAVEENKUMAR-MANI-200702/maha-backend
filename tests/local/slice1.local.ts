@@ -1,28 +1,16 @@
-import {
-  DeleteTableCommand,
-  DynamoDBClient,
-  ResourceNotFoundException,
-} from "@aws-sdk/client-dynamodb";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createLocalTable } from "../../scripts/local/table";
-import { env } from "../../src/config/env";
+import { closeDatabase, getDatabase } from "../../src/config/mongodb";
+import { initializeMongoSchema } from "../../src/models/mongoSchema";
 import { Address, Product } from "../../src/models/domain";
 import { productRepository } from "../../src/repositories/productRepository";
 import { userRepository } from "../../src/repositories/userRepository";
 import { productService } from "../../src/services/productService";
 import { userService } from "../../src/services/userService";
 
-const client = new DynamoDBClient({
-  region: env.AWS_REGION,
-  endpoint: process.env.DYNAMODB_ENDPOINT,
-});
-
-async function dropTable() {
-  try {
-    await client.send(new DeleteTableCommand({ TableName: (process.env.DYNAMODB_TABLE_NAME ?? "") }));
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-  }
+async function dropDatabase() {
+  const db = await getDatabase();
+  await db.dropDatabase();
+  await closeDatabase();
 }
 
 const profile = (uid: string) => ({
@@ -48,14 +36,14 @@ const address: Address = {
   isDefault: true,
 };
 
-describe("slice 1 on a real DynamoDB engine", () => {
+describe("slice 1 on a real MongoDB engine", () => {
   beforeAll(async () => {
-    expect((process.env.DYNAMODB_TABLE_NAME ?? "")).toBe("maha-localTestDb");
-    await dropTable();
-    await createLocalTable(client, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+    expect(process.env.MONGODB_DB_NAME).toMatch(/^maha_local_test_/);
+    await dropDatabase();
+    await initializeMongoSchema();
   });
 
-  afterAll(dropTable);
+  afterAll(dropDatabase);
 
   it("first bootstrap creates a user; a second returns it and updates Version", async () => {
     const first = await userService.bootstrapOrGetMe(profile("boot-1"));
@@ -121,15 +109,16 @@ describe("slice 1 on a real DynamoDB engine", () => {
     });
   });
 
-  it("updating an unknown product is rejected (known: surfaces as 500, not 404)", async () => {
-    // Recorded, not fixed: DynamoDB's conditional-check error is thrown before the
-    // service's "not found" check, so the API answers 500 instead of 404.
+  it("updating an unknown product is rejected (404, not 500)", async () => {
+    // On DynamoDB this surfaced as a 500 (conditional-check error). On MongoDB the
+    // service's "not found" check answers properly with 404 PRODUCT_NOT_FOUND.
     const error: any = await productService
       .updateProduct("does-not-exist", { price: 1 })
       .then(() => null, (e) => e);
     expect(error).not.toBeNull();
-    expect(error.name).toBe("ConditionalCheckFailedException");
-    expect(error.statusCode).toBeUndefined();
+    expect(error.name).toBe("AppError");
+    expect(error.statusCode).toBe(404);
+    expect(error.code).toBe("PRODUCT_NOT_FOUND");
     expect(await productRepository.getById("does-not-exist")).toBeNull();
   });
 

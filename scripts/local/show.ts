@@ -1,4 +1,4 @@
-import { applyLocalEnv, assertLocalTarget } from "./localEnv";
+import { applyLocalEnv, assertLocalTarget, closeLocalDatabase } from "./localEnv";
 
 applyLocalEnv();
 
@@ -13,8 +13,7 @@ function dateOnly(value: number | null | undefined): string {
 }
 
 async function main() {
-  const { env } = await import("../../src/config/env");
-  assertLocalTarget(process.env.DYNAMODB_ENDPOINT, (process.env.DYNAMODB_TABLE_NAME ?? ""));
+  assertLocalTarget(process.env.MONGODB_URI, process.env.MONGODB_DB_NAME ?? "");
   const { userRepository } = await import("../../src/repositories/userRepository");
   const { orderRepository } = await import("../../src/repositories/orderRepository");
   const { paymentRepository } = await import("../../src/repositories/paymentRepository");
@@ -95,7 +94,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+main()
+  .catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  })
+  .finally(closeLocalDatabase);
