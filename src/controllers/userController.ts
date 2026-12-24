@@ -168,6 +168,20 @@ export const userController = {
     }
   },
 
+  async listPendingAddresses(_req: Request, res: Response, next: NextFunction) {
+    try { res.json({ data: await addressService.listPendingAddresses() }); }
+    catch (error) { next(error); }
+  },
+
+  async getApprovalPrices(req: Request, res: Response, next: NextFunction) {
+    try {
+      const prices = await addressService.getApprovalPrices(String(req.params.userId), String(req.params.addressId));
+      res.json({ data: prices });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async reviewAddressApproval(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await addressService.reviewAddressApproval({
@@ -175,6 +189,8 @@ export const userController = {
         addressId: String(req.params.addressId),
         isApproved: req.body.isApproved,
         orderIds: req.body.orderIds ?? [],
+        overrides: req.body.overrides,
+        litrePrices: req.body.litrePrices,
         reviewedBy: { uid: req.auth!.uid, name: req.auth!.user?.name },
       });
       res.json({ data: result });

@@ -127,12 +127,12 @@ export function assertOrderAccess(
  */
 export function assertOrderOpen(order: Order) {
   if (
-    !order.isRecurring ||
+    !order.isRecurring || order.pricingAcceptanceRequired ||
     (order.status !== "pending" && order.status !== "in-progress")
   ) {
     throw refuse("ORDER_CLOSED", 409, "This subscription can no longer be changed.");
   }
-  if (order.paymentDetails?.success === true) {
+  if (order.billingClosedAt || order.paymentDetails?.success === true) {
     throw refuse(
       "ORDER_PAID",
       409,
@@ -198,7 +198,10 @@ const ownQuantityKey = (order: Order) => {
  * R6: the order's price for a size. The price snapshot first, then the item's price for
  * the order's own size. Null when the order has no price for that size.
  */
-export function orderUnitPrice(order: Order, quantityKey: string): number | null {
+export function orderUnitPrice(order: Order, quantityKey: string, slot?: DeliverySlot): number | null {
+  if (slot === "evening" && order.eveningPricingSnapshot) {
+    return order.eveningPricingSnapshot.quantityPrices[quantityKey] ?? null;
+  }
   const snapshot = order.pricingSnapshot?.quantityPrices?.[quantityKey];
   if (snapshot !== undefined && snapshot !== null && Number.isFinite(Number(snapshot))) {
     return Number(snapshot);
@@ -208,6 +211,12 @@ export function orderUnitPrice(order: Order, quantityKey: string): number | null
     return Number(item?.price);
   }
   return null;
+}
+
+function requireOrderUnitPrice(order: Order, quantityKey: string, slot: DeliverySlot): number {
+  const price = orderUnitPrice(order, quantityKey, slot);
+  if (price === null) throw refuse("QUANTITY_UNAVAILABLE", 400, "This item or size is no longer available.");
+  return price;
 }
 
 /** R7: the total of the scheduled deliveries, or null when it cannot be worked out. */
@@ -430,7 +439,8 @@ export function applyDayChange(
       const target = day(change.date);
       target.quantities[slot] = quantity;
       target.states[slot] = {
-        ...buildDefaultSlotStatus(quantity, quantityKey || undefined, unitPrice),
+        ...buildDefaultSlotStatus(quantity, quantityKey || undefined,
+          requireOrderUnitPrice(order, quantityKey, slot)),
         status: startStatus(order, change.date),
       };
       clearCancelledFlag(next, change.date, slot);
@@ -715,7 +725,8 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
       next.deliveryStatus[date] ??= {};
       next.deliveryDates[date][slot] = quantity;
       next.deliveryStatus[date][slot] = {
-        ...buildDefaultSlotStatus(quantity, quantityKey || undefined, unitPrice),
+        ...buildDefaultSlotStatus(quantity, quantityKey || undefined,
+          requireOrderUnitPrice(order, quantityKey, slot)),
         status: startStatus(order, date),
       };
     }
@@ -815,11 +826,13 @@ export function addressText(address: Address): string {
  * had closed when the address was replaced still goes to the old address.
  */
 export function addressForSlot(order: Order, date: string, slot: DeliverySlot): Address {
+  const saved = order.deliveryStatus?.[date]?.[slot]?.deliveryAddress;
+  if (saved) return saved;
   const cutoff = slotCutoffMs(date, slot);
   for (const entry of order.previousAddresses ?? []) {
     if (cutoff <= Date.parse(entry.replacedAt)) return entry.address;
   }
-  return order.address;
+  return slot === "evening" ? (order.eveningAddress ?? order.address) : order.address;
 }
 
 function slotDates(order: Order): string[] {
@@ -982,7 +995,7 @@ const noDeliveryLeft = () =>
 
 /** R11 on a running order: the new address and price apply from the deliveries that are still open. */
 function applyApprovedAddress(order: Order, quote: AddressQuote, now: Date): AddressResult {
-  const slots = repriceableSlots(order, now, false);
+  const slots = repriceableSlots(order, now, false).filter((ref) => !order.eveningAddress || ref.slot !== "evening");
   if (slots.length === 0) throw noDeliveryLeft();
 
   const next: Order = structuredClone(order);
@@ -1222,7 +1235,7 @@ export function settleAddressRequest(
   };
 
   if (decision === "declined") return remove("declined", "address_declined");
-  if (order.paymentDetails?.success === true) {
+  if (order.billingClosedAt || order.paymentDetails?.success === true) {
     return remove(
       "not_needed",
       "address_not_needed",

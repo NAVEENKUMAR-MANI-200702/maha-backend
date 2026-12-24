@@ -254,7 +254,7 @@ export const deliveryService = {
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
     const updatedOrders = await updateEachOrder(orders, async (order) => {
-      if (getDeliveryOutcome(order, params.date, params.slot) !== "pending") {
+      if (order.billingClosedAt || getDeliveryOutcome(order, params.date, params.slot) !== "pending") {
         return null;
       }
       const quantity = getScheduledQuantity(order, params.date, params.slot);
@@ -381,6 +381,7 @@ export const deliveryService = {
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
     const updatedOrders = await updateEachOrder(orders, async (order) => {
+      if (order.status === "pending" || order.status === "cancelled" || order.billingClosedAt || order.paymentDetails?.success) return null;
       const currentStatus = order.deliveryStatus?.[params.date]?.[params.slot];
       if (currentStatus?.status !== "skipped") return null;
       // A delivery that was moved to another date is not restored here (it goes to conflictIds).
@@ -509,7 +510,7 @@ export const deliveryService = {
     const orders = await orderRepository.getByIds(ids);
     const nowIso = new Date().toISOString();
     const updatedOrders = await updateEachOrder(orders, async (order) => {
-      if (getDeliveryOutcome(order, params.date, params.slot) !== "delivered") {
+      if (order.billingClosedAt || order.paymentDetails?.success || getDeliveryOutcome(order, params.date, params.slot) !== "delivered") {
         return null;
       }
 

@@ -18,6 +18,7 @@ export interface DistancePricingRow {
 }
 
 export interface QuantityPricing {
+  defaultPrice?: number;
   maxDistanceKm?: number | null;
   // Both or neither. With both, the distance rule is used instead of the km ranges.
   basePrice?: number;
@@ -43,7 +44,23 @@ export interface Product {
   deletedAt?: string | null;
 }
 
+export interface AddressPriceOverride {
+  productId: string;
+  quantityKey: string;
+  price: number;
+}
+
 export interface Address {
+  subscriptionUseVersion?: number;
+  locationKey?: string;
+  deliveryPricing?: {
+    distanceKm: number;
+    center: HubLocation;
+    approvedPrices?: AddressPriceOverride[];
+    litrePrices?: { productId: string; price: number }[];
+    overrides?: AddressPriceOverride[];
+  };
+  approvalHistory?: { status: AddressApprovalStatus; at: string; by: string; pricing?: Address['deliveryPricing'] }[];
   id: string;
   customName: string;
   contactName: string;
@@ -238,6 +255,7 @@ export interface OrderItem {
 }
 
 export interface DeliveryStatusValue {
+  deliveryAddress?: Address;
   status: SlotDeliveryStatus;
   quantity?: number;
   quantityChange?: {
@@ -331,6 +349,12 @@ export interface Order {
   paymentId: string;
   paymentDetails?: Omit<Payment, "paidAt"> & { paidAt?: string | null };
   pricingSnapshot?: OrderPricingSnapshot;
+  eveningAddress?: Address;
+  eveningPricingSnapshot?: OrderPricingSnapshot;
+  pricingAcceptanceRequired?: boolean;
+  billingFromDeliveries?: boolean;
+  billingClosedAt?: string;
+  billingMethod?: Payment['method'];
   schedule?: OrderSchedule;
   scheduleVersion?: number;
   /** Counts every save of the order. Missing means 0. Each save checks it, so two requests cannot overwrite each other. */

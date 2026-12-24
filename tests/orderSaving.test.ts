@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Order } from "../src/models/domain";
+import { configRepository } from "../src/repositories/configRepository";
 import { deliveryRepository } from "../src/repositories/deliveryRepository";
 import { orderRepository } from "../src/repositories/orderRepository";
 import { paymentRepository } from "../src/repositories/paymentRepository";
@@ -654,5 +655,49 @@ describe("(j) a save never creates an order", () => {
 
     expect(table.get("ORDER#order-sub")).toBeUndefined();
     expect(storedPayment("pay-sub").amount).toBe(508);
+  });
+});
+
+describe("monthly subscription bills", () => {
+  it("holds only subscriptions whose approved delivery location changes", async () => {
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 13.08, longitude: 80.27 });
+    vi.spyOn(configRepository, "getCoverage").mockResolvedValue(null);
+    const current = { ...address, latitude: "13.08", longitude: "80.27" };
+    table.put({ ...current, PK: `USER#${UID}`, SK: `ADDRESS#${current.id}` });
+    const affected = { ...subscription(), address: current };
+    const unaffected = { ...subscription("other-sub", "other-pay"), address: { ...current, id: "other-address" } };
+    seedOrder(affected);
+    seedOrder(unaffected);
+    await deliveryRepository.syncOrderSchedule(affected);
+    await deliveryRepository.syncOrderSchedule(unaffected);
+    await addressService.editAddress(UID, current.id, { latitude: "13.10" });
+    const updated = storedOrder(affected.id);
+    expect(updated).toMatchObject({ status: "pending", pricingAcceptanceRequired: true, activationDate: null });
+    expect(updated.deliveryStatus?.["2026-12-16"]?.morning?.deliveryAddress?.latitude).toBe("13.08");
+    expect(storedOrder(unaffected.id).status).toBe("in-progress");
+    expect(await deliveryRepository.listByOrderId(affected.id)).toHaveLength(0);
+    expect(await deliveryRepository.listByOrderId(unaffected.id)).toHaveLength(16);
+  });
+
+  it("writes the actual payable amount atomically and keeps it after payment", async () => {
+    const order = subscription("order-bill", "pay-bill");
+    delete order.paymentDetails;
+    order.billingFromDeliveries = true;
+    order.endDate = Date.parse("2026-12-31T23:59:59+05:30");
+    table.put({ ...order, PK: "ORDER#order-bill", SK: "METADATA" });
+    await expect(paymentService.updatePaymentStatus({
+      orderId: order.id, userId: UID, paymentId: order.paymentId, undo: false,
+    })).rejects.toMatchObject({ code: "PAYMENT_NOT_DUE" });
+    const closed = { ...order, status: "delivered" as const, billingClosedAt: "2027-01-01T00:00:00.000Z" };
+    await orderRepository.saveOrder(closed, { previous: order });
+    expect(storedPayment("pay-bill")).toMatchObject({ amount: 30, success: false });
+    expect(storedOrder("order-bill").paymentDetails).toMatchObject({ amount: 30, success: false });
+    await paymentService.updatePaymentStatus({
+      orderId: order.id, userId: UID, paymentId: order.paymentId, undo: false,
+    });
+    await expect(orderService.cancelOrderCompletely({
+      orderId: order.id, requesterUid: UID, requesterRole: "user",
+    })).rejects.toMatchObject({ code: "BILL_CLOSED" });
+    expect(storedPayment("pay-bill")).toMatchObject({ amount: 30, success: true });
   });
 });

@@ -265,6 +265,15 @@ Resources:
                 Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/mahaas/*"
           - !Ref "AWS::NoValue"
       Events:
+        CloseSubscriptionBills:
+          Type: ScheduleV2
+          Properties:
+            OmitName: true
+            ScheduleExpression: 'cron(7 * * * ? *)'
+            ScheduleExpressionTimezone: Asia/Kolkata
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            Input: '{"job":"close-subscription-bills"}'
         ProxyRoot:
           Type: HttpApi
           Properties:

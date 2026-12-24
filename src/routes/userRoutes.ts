@@ -12,6 +12,8 @@ import { validate } from "../middleware/validate";
 
 const router = Router();
 
+router.get("/pending-addresses", authenticate, requireRole("admin"), userController.listPendingAddresses);
+
 const addressBodySchema = z.object({
   customName: z.string().min(1),
   contactName: z.string().min(1),
@@ -202,6 +204,13 @@ router.patch(
   userController.setDefaultAddress,
 );
 
+router.get(
+  "/:userId/addresses/:addressId/approval-prices",
+  authenticate,
+  requireRole("admin"),
+  userController.getApprovalPrices,
+);
+
 router.post(
   "/:userId/addresses/:addressId/approval",
   authenticate,
@@ -210,6 +219,17 @@ router.post(
     body: z.object({
       isApproved: z.enum(["pending", "approved", "declined"]),
       orderIds: z.array(z.string()).default([]),
+      litrePrices: z.array(z.object({
+        productId: z.string().min(1).max(128),
+        price: z.number().nonnegative().max(1000000)
+          .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-6),
+      })).max(100).optional(),
+      overrides: z.array(z.object({
+        productId: z.string().min(1).max(128),
+        quantityKey: z.string().min(1).max(128),
+        price: z.number().nonnegative().max(1000000)
+          .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-6),
+      })).max(100).optional(),
     }),
   }),
   userController.reviewAddressApproval,

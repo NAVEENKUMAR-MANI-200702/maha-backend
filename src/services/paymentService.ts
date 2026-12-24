@@ -3,10 +3,53 @@ import { Order, Payment } from "../models/domain";
 import { orderRepository, withOrderRetry } from "../repositories/orderRepository";
 import { paymentRepository } from "../repositories/paymentRepository";
 import { userRepository } from "../repositories/userRepository";
-import { paymentConfirmationBody } from "../utils/pricing";
+import { businessToday, istDayStartMs } from "../utils/schedule";
+import { calculateDeliveredMetrics, paymentConfirmationBody } from "../utils/pricing";
 import { notificationService } from "./notificationService";
 
 export const paymentService = {
+  async finalizeMonthlySubscriptions(limit = 100, now = new Date()) {
+    const monthStart = istDayStartMs(`${businessToday(now).slice(0, 7)}-01`);
+    const due = await orderRepository.listSubscriptionsDueForBilling(monthStart, limit);
+    const close = (candidate: Order) => withOrderRetry(async () => {
+      const order = await orderRepository.getById(candidate.id);
+      if (!order?.billingFromDeliveries || order.billingClosedAt || order.status === "pending" ||
+          order.endDate == null || order.endDate >= monthStart) return false;
+      const deliveryStatus = structuredClone(order.deliveryStatus ?? {});
+      for (const day of Object.values(deliveryStatus)) {
+        for (const slot of [day.morning, day.evening]) {
+          if (slot?.status === "pending") slot.status = "not_activated";
+        }
+      }
+      const metrics = calculateDeliveredMetrics(order, deliveryStatus);
+      await orderRepository.saveOrder({
+        ...order, deliveryStatus,
+        status: order.status === "cancelled" ? "cancelled" : "delivered",
+        completedAt: order.completedAt ?? now.toISOString(),
+        billingClosedAt: now.toISOString(),
+        deliveredQuantity: metrics.quantity,
+        deliveredPrice: Math.round(metrics.price * 100) / 100,
+        updatedAt: now.toISOString(),
+      }, { previous: order });
+      return true;
+    });
+    const results: PromiseSettledResult<boolean>[] = [];
+    for (let index = 0; index < due.items.length; index += 4) {
+      results.push(...await Promise.allSettled(due.items.slice(index, index + 4).map(close)));
+    }
+    const failed = results.filter((result) => result.status === "rejected").length;
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") console.error("Monthly subscription billing failed", {
+        orderId: due.items[index].id,
+        code: (result.reason as { code?: string } | undefined)?.code,
+      });
+    }
+    return {
+      closed: results.filter((result) => result.status === "fulfilled" && result.value).length,
+      failed, hasMore: due.hasMore,
+    };
+  },
+
   async listAllPayments(): Promise<Payment[]> {
     return paymentRepository.listAll();
   },
@@ -31,6 +74,12 @@ export const paymentService = {
         );
       }
 
+      if (order.userId !== params.userId || order.paymentId !== params.paymentId) {
+        throw new AppError("Payment details changed. Refresh and try again.", 409, "PAYMENT_CONFLICT");
+      }
+      if (order.status === "pending" || (order.billingFromDeliveries && !order.paymentDetails)) {
+        throw new AppError("There is no bill due for this subscription.", 409, "PAYMENT_NOT_DUE");
+      }
       if (
         params.undo &&
         (order.userId !== params.userId ||
@@ -52,9 +101,9 @@ export const paymentService = {
           "PAYMENT_CANCELLED",
         );
       }
-      const paidAt = params.undo ? null : new Date().toISOString();
+      const paidAt = params.undo ? null : (existingPayment?.paidAt ?? new Date().toISOString());
       const nextAmount =
-        !params.undo &&
+        !order.billingFromDeliveries && !params.undo && !existingPayment?.success &&
         typeof order.deliveredPrice === "number" &&
         Number.isFinite(order.deliveredPrice) &&
         order.deliveredPrice > 0

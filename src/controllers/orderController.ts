@@ -72,6 +72,36 @@ export const orderController = {
     }
   },
 
+  async quoteSubscriptionPrices(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { addressId, item, eveningAddressId } = req.body;
+      const { approved, unitPrice, eveningUnitPrice } = await orderService.quoteSubscriptionPrices(
+        req.auth!.uid, addressId, item, eveningAddressId,
+      );
+      res.json({ data: { approved, unitPrice, eveningUnitPrice } });
+    } catch (error) { next(error); }
+  },
+
+  async quoteHeldSubscription(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await orderService.quoteHeldSubscription(req.auth!.uid, String(req.params.orderId));
+      res.json({ data: result.ready && result.next ? {
+        ready: true, totalPrice: result.next.totalPrice, breakdown: result.breakdown,
+        quote: orderService.subscriptionQuoteVersion(result),
+      } : {
+        ready: false,
+        rejected: [result.order.address, result.order.eveningAddress].some((address) => address?.isApproved === "declined"),
+      } });
+    } catch (error) { next(error); }
+  },
+
+  async acceptSubscriptionPricing(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await orderService.acceptSubscriptionPricing(req.auth!.uid, String(req.params.orderId), req.body.quote);
+      res.json({ data: order });
+    } catch (error) { next(error); }
+  },
+
   async markAsDelivered(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await orderService.markAsDelivered({

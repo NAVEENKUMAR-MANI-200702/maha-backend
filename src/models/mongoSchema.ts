@@ -9,7 +9,7 @@ const query = (...fields: string[]): IndexDescription => ({ key: Object.fromEntr
 const ttl: IndexDescription = { key: { expiresOn: 1 }, expireAfterSeconds: 0 };
 export const collectionDefinitions: Record<string, Definition> = {
     users: { required: ["uid", "id", "role"], indexes: [unique("uid"), unique("id"), query("role", "createdAt", "uid")] },
-    addresses: { required: ["userId", "id"], indexes: [unique("userId", "id"), query("userId", "isDefault")] },
+    addresses: { required: ["userId", "id"], indexes: [unique("userId", "id"), query("userId", "isDefault"), query("isApproved", "createdAt", "id")] },
     phoneOwners: { required: ["phoneNumber", "uid"], indexes: [unique("phoneNumber"), query("uid")] },
     otpChallenges: { required: ["purpose", "phoneNumber"], indexes: [unique("purpose", "phoneNumber"), ttl] },
     otpProofs: { required: ["tokenHash", "purpose", "phoneNumber"], indexes: [unique("tokenHash"), ttl] },
@@ -17,7 +17,7 @@ export const collectionDefinitions: Record<string, Definition> = {
     refreshSessions: { required: ["uid", "tokenHash"], indexes: [unique("uid", "tokenHash"), query("uid"), ttl] },
     rateLimits: { required: ["scope", "identifier"], indexes: [unique("scope", "identifier"), ttl] },
     products: { required: ["id", "name"], indexes: [unique("id"), query("createdAt", "id")] },
-    orders: { required: ["id", "userId", "orderDate", "status"], indexes: [unique("id"), query("userId", "orderDate", "id"), query("status", "orderDate", "id"), query("orderDate", "id")] },
+    orders: { required: ["id", "userId", "orderDate", "status"], indexes: [unique("id"), query("userId", "orderDate", "id"), query("status", "orderDate", "id"), query("billingFromDeliveries", "billingClosedAt", "endDate", "id"), query("orderDate", "id")] },
     deliverySlots: { required: ["orderId", "userId", "date", "slot"], indexes: [unique("date", "slot", "orderId"), query("date", "slot", "slotStatus", "orderId"), query("orderId", "date", "slot")] },
     payments: { required: ["id", "userId"], indexes: [unique("id"), query("userId", "createdAt", "id"), query("createdAt", "id")] },
     notifications: { required: ["userId", "id", "createdAt"], indexes: [unique("userId", "id"), query("userId", "createdAt", "id"), query("userId", "read")] },

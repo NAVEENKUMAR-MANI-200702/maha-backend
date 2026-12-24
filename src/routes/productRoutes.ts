@@ -19,6 +19,7 @@ const hasAtMostTwoDecimals = (value: number) =>
 // Both new prices or neither. Without them the size uses its km ranges.
 const quantityPricingSchema = z
   .object({
+    defaultPrice: z.number().positive().refine(hasAtMostTwoDecimals).optional(),
     maxDistanceKm: z.number().nullable().optional(),
     distancePricing: z.array(distancePricingRowSchema),
     basePrice: z.number().refine(hasAtMostTwoDecimals).optional(),

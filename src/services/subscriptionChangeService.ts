@@ -349,6 +349,7 @@ async function quoteAddress(order: Order, address: Address, now: Date): Promise<
         price: 0,
         totalPrice: 0,
       })),
+      "address-change",
     );
   } catch (error) {
     if ((error as { code?: string }).code === "DELIVERY_UNAVAILABLE") throw addressTooFar();
@@ -364,7 +365,7 @@ async function quoteAddress(order: Order, address: Address, now: Date): Promise<
     pricing: {
       price: own.price,
       ...(own.basePrice !== undefined ? { basePrice: own.basePrice } : {}),
-      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center),
+      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center, address),
     },
   };
 }

@@ -70,7 +70,7 @@ beforeEach(() => {
   vi.spyOn(userRepository, "getProfileById").mockResolvedValue({ name: "Test" } as never);
   vi.spyOn(notificationService, "notifyAdmins").mockResolvedValue(undefined as never);
   vi.spyOn(notificationService, "notifyUser").mockResolvedValue(undefined as never);
-  save = vi.spyOn(orderRepository, "saveOrderAndPayment").mockResolvedValue(undefined as never);
+  save = vi.spyOn(orderRepository, "saveSubscription").mockResolvedValue(undefined as never);
   sync = vi.spyOn(deliveryRepository, "syncOrderSchedule").mockResolvedValue(undefined as never);
 });
 
@@ -80,7 +80,7 @@ afterEach(() => {
 });
 
 describe("placeRecurringOrder with schedule", () => {
-  it("(a) alternate days: only the generated dates, server total, payment equal, schedule saved", async () => {
+  it("(a) alternate days: only the generated dates, server total, no payment before delivery, schedule saved", async () => {
     const order = await orderService.placeRecurringOrder(UID, payload({ schedule, totalPrice: 210 }));
     expect(Object.keys(order.deliveryDates ?? {})).toEqual(ALT);
     for (const d of ALT) {
@@ -89,9 +89,8 @@ describe("placeRecurringOrder with schedule", () => {
     }
     expect(order.totalPrice).toBe(210);
     expect(order.orderItems[0].totalPrice).toBe(210);
-    expect(order.paymentDetails?.amount).toBe(210);
+    expect(order.paymentDetails).toBeUndefined();
     expect(save).toHaveBeenCalledTimes(1);
-    expect((save.mock.calls[0][1] as { amount: number }).amount).toBe(210);
     expect(order.schedule).toEqual({ frequency: "alternate", startDate: "2026-12-18", endDate: "2026-12-31" });
     expect(order.scheduleVersion).toBe(0);
     expect(order.durationDays).toBe(14);

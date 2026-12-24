@@ -108,6 +108,9 @@ router.post(
       orderItems: z.array(orderItemSchema).min(1),
       totalPrice: z.number().nonnegative(),
       recurrenceType: z.string(),
+      eveningAddressId: z.string().min(1).max(128).optional(),
+      eveningUnitPrice: z.number().nonnegative().optional(),
+      approvedPricingAccepted: z.boolean().optional(),
       quantity: z.string().optional(),
       routineType: z.enum(["morning", "evening", "both"]),
       activationDate: z.number().nullable(),
@@ -125,6 +128,30 @@ router.post(
     }),
   }),
   orderController.placeRecurring,
+);
+
+router.post(
+  "/recurring/quote",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({ body: z.object({
+    addressId: z.string().min(1),
+    eveningAddressId: z.string().min(1).optional(),
+    item: orderItemSchema,
+  }) }),
+  orderController.quoteSubscriptionPrices,
+);
+
+router.get("/:orderId/pricing", authenticate, requireUserProfile, orderController.quoteHeldSubscription);
+router.post(
+  "/:orderId/pricing/accept",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  requireCompletedCustomer,
+  validate({ body: z.object({ quote: z.string().min(1).max(8192) }) }),
+  orderController.acceptSubscriptionPricing,
 );
 
 router.post(
