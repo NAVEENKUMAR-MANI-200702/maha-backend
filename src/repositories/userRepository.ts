@@ -1,4 +1,4 @@
-import { Address, Order, PublicUser, sanitizeUser, User } from "../models/domain";
+import { Address, ChangeRecord, Order, PublicUser, sanitizeUser, User } from "../models/domain";
 import { collection, withTransaction } from "../config/mongodb";
 import { clean, one, many, required } from "./mongoRepository";
 import { AppError } from "../middleware/errorHandler";
@@ -75,7 +75,7 @@ export const userRepository = {
         if (profile?.profileImageKey)
             await mediaService.deleteAvatarImage(profile.profileImageKey);
     },
-    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = [], edit?: { previous: Address; orders: { before: Order; after: Order }[] }): Promise<Address> {
+    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = [], edit?: { previous: Address; orders: { before: Order; after: Order; change?: ChangeRecord }[] }): Promise<Address> {
         await withTransaction(async (session) => {
             required(await (await collection("users")).updateOne({ uid }, { $inc: { addressVersion: 1 } }, { session }));
             const addresses = await collection("addresses");
@@ -100,9 +100,10 @@ export const userRepository = {
             }, { ...address, userId: uid }, { session, upsert: !edit });
             if (edit && !result.matchedCount)
                 throw new AppError("The delivery address changed. Refresh and try again.", 409, "ADDRESS_CHANGED");
-            for (const { before, after } of edit?.orders ?? []) {
+            for (const { before, after, change } of edit?.orders ?? []) {
                 await replaceOrder(after, session);
                 await deliveryRepository.writeScheduleRows(deliveryRepository.buildScheduleRowWrites(before, after), session);
+                if (change) await (await collection("orderChanges")).insertOne({ ...change }, { session });
             }
         });
         return address;

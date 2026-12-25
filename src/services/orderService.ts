@@ -45,6 +45,7 @@ import {
   buildChangeRecord,
   countDeliveries,
   isSlotFixed,
+  openDeliveriesForRequest,
   scheduledTotalOf,
   withScheduledTotal,
 } from "../utils/subscriptionChange";
@@ -120,8 +121,14 @@ export const orderService = {
       waitingChange.map(async (order) => {
         const waiting = order.pendingAddressChange!;
         const current = await fresh(order.userId, waiting.address.id);
+        // The admin can type another price for this address, as for a subscription on hold.
+        const adminPricingSuggestion = {
+          unitPrice: waiting.price,
+          deliveries: openDeliveriesForRequest(order, new Date()),
+        };
         return current
-          ? { ...order, pendingAddressChange: { ...waiting, address: { ...waiting.address, ...deliveryFieldsOf(current) } } }
+          ? { ...order, adminPricingSuggestion,
+              pendingAddressChange: { ...waiting, address: { ...waiting.address, ...deliveryFieldsOf(current) } } }
           : order;
       }),
     );

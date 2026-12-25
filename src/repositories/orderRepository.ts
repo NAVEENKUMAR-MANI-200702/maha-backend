@@ -156,9 +156,13 @@ export const orderRepository = {
     getByIds: (ids: string[]) => many<Order>("orders", { id: { $in: [...new Set(ids)] } }, { id: 1 }),
     listByUserPaginated: (userId: string, limit = 20, cursor?: string | null) => page<Order>("orders", { userId }, ["orderDate", "id"], limit, -1, "orders:" + userId, cursor),
     listAllByUser: (userId: string) => many<Order>("orders", { userId }, { orderDate: -1, id: -1 }),
+    // An order on hold is due too when milk was delivered before the hold.
     listSubscriptionsDueForBilling: (before: number, limit: number) => page<Order>("orders", {
         billingFromDeliveries: true, billingClosedAt: { $exists: false }, endDate: { $lt: before },
-        status: { $in: ["in-progress", "delivered", "cancelled"] },
+        $or: [
+            { status: { $in: ["in-progress", "delivered", "cancelled"] } },
+            { status: "pending", deliveredPrice: { $gt: 0 } },
+        ],
     }, ["endDate", "id"], limit, 1, "subscriptions-due-for-billing"),
     listByStatus: (status: OrderStatus) => many<Order>("orders", { status }, { orderDate: -1, id: -1 }),
     listAll: () => many<Order>("orders", {}, { orderDate: -1, id: -1 }),

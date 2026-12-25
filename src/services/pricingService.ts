@@ -148,8 +148,10 @@ export async function priceOrder(
   addressId: string,
   items: OrderItem[],
   mode: "standard" | "subscription" | "estimate" | "address-change" = "standard",
+  /** An edited address that is not saved yet; else the saved one is read. */
+  editedAddress?: Address,
 ): Promise<PricedOrder> {
-  const address = await userRepository.getAddressById(uid, addressId);
+  const address = editedAddress ?? await userRepository.getAddressById(uid, addressId);
   if (!address) {
     throw new AppError(ADDRESS_NOT_FOUND_MESSAGE, 404, "ADDRESS_NOT_FOUND");
   }

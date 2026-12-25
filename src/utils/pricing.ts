@@ -138,11 +138,12 @@ export function resolveDistancePrice(
   };
 }
 
+/** The estimate until the real price is known: the admin's default, else the highest price, so the real one is not higher. */
 export function defaultSubscriptionPrice(pricing?: QuantityPricing): number | null {
   if (!pricing) return null;
   const prices = (pricing.distancePricing ?? []).map(({ price }) => price).filter(Number.isFinite);
-  return pricing.defaultPrice ?? getDistanceRulePrices(pricing)?.basePrice ??
-    (prices.length ? Math.min(...prices) : null);
+  return pricing.defaultPrice ?? getDistanceRulePrices(pricing)?.highestPrice ??
+    (prices.length ? Math.max(...prices) : null);
 }
 
 export function resolveProductQuantityPrice(

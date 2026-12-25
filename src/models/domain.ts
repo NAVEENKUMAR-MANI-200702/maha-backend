@@ -293,6 +293,8 @@ export interface OrderSchedule {
 /** An address the order used before an address change, with the price it had. */
 export interface PreviousAddress {
   address: Address;
+  /** Only set when the order has a separate evening address: the deliveries this address was for. */
+  slot?: DeliverySlot;
   replacedAt: string;
   price: number;
   basePrice?: number;
@@ -302,6 +304,8 @@ export interface PreviousAddress {
 /** A new address that waits for an admin; the running order keeps its address and price until then. */
 export interface PendingAddressChange {
   address: Address;
+  /** Set when the request replaces only the separate evening address. */
+  slot?: "evening";
   price: number;
   basePrice?: number;
   /** Missing means the same map point as now: no new price. */

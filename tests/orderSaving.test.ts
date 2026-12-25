@@ -659,7 +659,7 @@ describe("(j) a save never creates an order", () => {
 });
 
 describe("monthly subscription bills", () => {
-  it("holds only subscriptions whose approved delivery location changes", async () => {
+  it("an address edit keeps the subscription running and saves the request with a line in the history", async () => {
     vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 13.08, longitude: 80.27 });
     vi.spyOn(configRepository, "getCoverage").mockResolvedValue(null);
     const current = { ...address, latitude: "13.08", longitude: "80.27" };
@@ -672,10 +672,15 @@ describe("monthly subscription bills", () => {
     await deliveryRepository.syncOrderSchedule(unaffected);
     await addressService.editAddress(UID, current.id, { latitude: "13.10" });
     const updated = storedOrder(affected.id);
-    expect(updated).toMatchObject({ status: "pending", pricingAcceptanceRequired: true, activationDate: null });
-    expect(updated.deliveryStatus?.["2026-12-16"]?.morning?.deliveryAddress?.latitude).toBe("13.08");
-    expect(storedOrder(unaffected.id).status).toBe("in-progress");
-    expect(await deliveryRepository.listByOrderId(affected.id)).toHaveLength(0);
+    expect(updated).toMatchObject({
+      status: "in-progress", activationDate: affected.activationDate, address: { latitude: "13.08" },
+      pendingAddressChange: { address: { id: current.id, latitude: "13.10" }, requestedByRole: "customer" },
+    });
+    expect(updated.pricingAcceptanceRequired).toBeFalsy();
+    expect(await orderRepository.listChanges(affected.id)).toMatchObject([{ type: "address_requested", byUid: UID, byRole: "customer" }]);
+    expect(await orderRepository.listChanges(unaffected.id)).toHaveLength(0);
+    expect(storedOrder(unaffected.id)).not.toHaveProperty("pendingAddressChange");
+    expect(await deliveryRepository.listByOrderId(affected.id)).toHaveLength(16);
     expect(await deliveryRepository.listByOrderId(unaffected.id)).toHaveLength(16);
   });
 

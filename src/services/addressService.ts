@@ -8,11 +8,15 @@ import { DeliveryDistance, getDeliveryDistance } from "./pricingService";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
 import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE, buildQuantityPriceSnapshot, deliveryFieldsOf, liquidPackageMl, priceForLiquidPackage } from "../utils/pricing";
-import { addressForSlot, ChangeSummary, orderUnitPrice, SettleOutcome } from "../utils/subscriptionChange";
+import { addressForSlot, ChangeSummary, hasOpenDeliveryTo, isRequestOfOwnAddress, orderUnitPrice, SettleOutcome } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
 import {
+  AppliedChange,
+  editedAddressRecord,
+  notifyEditedAddress,
+  requestEditedAddress,
   sendChangeMessages,
   settledAddressMessage,
   subscriptionChangeService,
@@ -279,7 +283,9 @@ export const addressService = {
     // Saved points outside the area stay editable while the point is unchanged.
     const area = pointChanged ? await configService.matchCoverageArea(merged) : null;
     if (pointChanged && existing.latitude && existing.longitude && (existing.isApproved ?? "pending") === "pending") {
-      if ((await ordersWaitingForAddress(uid, addressId)).some((order) => !order.pricingAcceptanceRequired || order.pendingAddressChange)) {
+      // A request that came from editing this address is simply made again with the new point.
+      if ((await ordersWaitingForAddress(uid, addressId)).some((order) =>
+        (!order.pricingAcceptanceRequired || order.pendingAddressChange) && !isRequestOfOwnAddress(order))) {
         throw addressInUse();
       }
     }
@@ -302,13 +308,30 @@ export const addressService = {
       updatedAt: new Date().toISOString(),
     };
 
-    const orders = locationChanged ? (await orderRepository.listAllByUser(uid)).filter((order) =>
-      (order.status === "in-progress" || (order.status === "pending" && order.pricingAcceptanceRequired)) &&
+    const affected = locationChanged ? (await orderRepository.listAllByUser(uid)).filter((order) =>
+      ((order.status === "in-progress" && order.isRecurring) || (order.status === "pending" && order.pricingAcceptanceRequired)) &&
       (order.address.id === addressId || order.eveningAddress?.id === addressId),
     ) : [];
+    // Paid, or no delivery left that goes there: nothing about the order changes.
+    const now = new Date();
+    const running = affected.filter((order) => order.status === "in-progress" &&
+      !order.billingClosedAt && order.paymentDetails?.success !== true && hasOpenDeliveryTo(order, addressId, now));
+    if (running.some((order) => order.pendingAddressChange &&
+        (order.pendingAddressChange.address.id !== addressId || !isRequestOfOwnAddress(order)))) {
+      throw addressInUse();
+    }
+    // A running subscription is not stopped: the edited address waits for the admin.
+    const requests: { before: Order; applied: AppliedChange }[] = [];
+    for (const before of running) {
+      const applied = await requestEditedAddress(before, updatedAddress, now);
+      if (applied.changed) requests.push({ before, applied });
+    }
+    const orders = affected.filter((order) => order.status === "pending");
     await userRepository.saveAddress(uid, updatedAddress, setAsDefault ? allAddresses : [], {
       previous: existing,
-      orders: orders.map((before) => {
+      orders: [...requests.map(({ before, applied }) => ({
+        before, after: applied.order, change: editedAddressRecord(before, applied, now),
+      })), ...orders.map((before): { before: Order; after: Order } => {
         const deliveryStatus = structuredClone(before.deliveryStatus);
         for (const [date, day] of Object.entries(deliveryStatus ?? {})) {
           for (const slot of ['morning', 'evening'] as const) {
@@ -336,8 +359,9 @@ export const addressService = {
             updatedAt: updatedAddress.updatedAt,
           },
         };
-      }),
+      })],
     });
+    await Promise.all(requests.map(({ applied }) => notifyEditedAddress(applied, addressId)));
 
     return userRepository.getUserWithAddresses(uid);
   },

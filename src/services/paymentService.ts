@@ -13,7 +13,7 @@ export const paymentService = {
     const due = await orderRepository.listSubscriptionsDueForBilling(monthStart, limit);
     const close = (candidate: Order) => withOrderRetry(async () => {
       const order = await orderRepository.getById(candidate.id);
-      if (!order?.billingFromDeliveries || order.billingClosedAt || order.status === "pending" ||
+      if (!order?.billingFromDeliveries || order.billingClosedAt ||
           order.endDate == null || order.endDate >= monthStart) return false;
       const deliveryStatus = structuredClone(order.deliveryStatus ?? {});
       for (const day of Object.values(deliveryStatus)) {
@@ -22,8 +22,11 @@ export const paymentService = {
         }
       }
       const metrics = calculateDeliveredMetrics(order, deliveryStatus);
+      // On hold and nothing delivered: there is nothing to bill.
+      if (order.status === "pending" && !(metrics.price > 0)) return false;
       await orderRepository.saveOrder({
         ...order, deliveryStatus,
+        ...(order.pricingAcceptanceRequired ? { pricingAcceptanceRequired: false } : {}),
         status: order.status === "cancelled" ? "cancelled" : "delivered",
         completedAt: order.completedAt ?? now.toISOString(),
         billingClosedAt: now.toISOString(),

@@ -351,9 +351,9 @@ describe("placeOneTimeOrder takes its facts from the database", () => {
 });
 
 describe("placeRecurringOrder takes its facts from the database", () => {
-  it("14 daily deliveries at 30 store a 420 estimate without a payment", async () => {
+  it("14 daily deliveries store an estimate at the highest price (35), without a payment", async () => {
     const order = await orderService.placeRecurringOrder(UID, recurringPayload());
-    expect(order.totalPrice).toBe(420);
+    expect(order.totalPrice).toBe(490);
     expect(order.paymentDetails).toBeUndefined();
     expect(order.status).toBe("pending");
     expect(order.address.isApproved).toBe("pending");
@@ -404,7 +404,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
     expect(order.orderItems[0].quantityKey).toBe("500 ml");
     const firstDay = Object.values(order.deliveryDates ?? {})[0];
     expect(firstDay).toEqual({ morning: 500 });
-    expect(order.totalPrice).toBe(420);
+    expect(order.totalPrice).toBe(490);
   });
 
   it("the stored price snapshot is built by the server; the sent one is ignored", async () => {
@@ -415,7 +415,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
       }),
     );
     expect(order.pricingSnapshot?.distanceKm).toBeCloseTo(0, 5);
-    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 35, "1 litre": 65 });
   });
 
   it("more than one item gives 400 INVALID_QUANTITY and nothing is written", async () => {
@@ -679,7 +679,7 @@ describe("S2: placing orders with the distance rule", () => {
     const order = await orderService.placeRecurringOrder(UID, recurringPayload());
     expect(order.orderItems[0]).not.toHaveProperty("basePrice");
     expect(order.pricingSnapshot).not.toHaveProperty("basePrices");
-    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 35, "1 litre": 65 });
   });
 
   it("a subscription sent at the old highest price is refused with 409", async () => {
@@ -705,7 +705,7 @@ describe("address approval and monthly subscription billing", () => {
     const held = await orderService.placeRecurringOrder(UID, recurringPayload({
       eveningAddressId: work.id, routineType: "both", totalPrice: 1,
     }));
-    expect(held.totalPrice).toBe(840);
+    expect(held.totalPrice).toBe(980);
     expect(held.status).toBe("pending");
     expect(held.paymentDetails).toBeUndefined();
     expect(buildScheduleEntriesForOrder(held)).toEqual([]);
