@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { AppError } from "../middleware/errorHandler";
 import { Product } from "../models/domain";
-import { productRepository } from "../repositories/productRepository";
+import {
+  ProductPageQuery,
+  ProductPageResult,
+  productRepository,
+} from "../repositories/productRepository";
 
 export const productService = {
   async listProducts(): Promise<Product[]> {
@@ -10,6 +14,10 @@ export const productService = {
     return products.filter(
       (product) => !product.deletedAt || new Date(product.deletedAt) > now,
     );
+  },
+
+  async listProductsPage(query: ProductPageQuery): Promise<ProductPageResult> {
+    return productRepository.listPage(query);
   },
 
   async getProductById(productId: string): Promise<Product> {

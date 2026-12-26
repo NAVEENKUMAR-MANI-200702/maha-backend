@@ -1,6 +1,9 @@
-import { Address, PublicUser, sanitizeUser, User } from "../models/domain";
+import { Address, ChangeRecord, Order, PublicUser, sanitizeUser, User } from "../models/domain";
 import { collection, withTransaction } from "../config/mongodb";
 import { clean, one, many, required } from "./mongoRepository";
+import { AppError } from "../middleware/errorHandler";
+import { deliveryRepository } from "./deliveryRepository";
+import { replaceOrder } from "./orderRepository";
 import { mediaService } from "../services/mediaService";
 async function toPublicUser(raw: User): Promise<PublicUser> {
     const { addressVersion, ...profile } = raw as User & {
@@ -41,6 +44,9 @@ export const userRepository = {
     async getAddressById(uid: string, addressId: string): Promise<Address | null> {
         return one<Address>("addresses", { userId: uid, id: addressId });
     },
+    async listPendingAddresses(): Promise<(Address & { userId: string })[]> {
+        return many("addresses", { $or: [{ isApproved: "pending" }, { isApproved: { $exists: false } }] }, { createdAt: 1, id: 1 });
+    },
     async listAllUsers(): Promise<PublicUser[]> {
         return Promise.all((await many<User>("users", { linkedToUid: { $exists: false } }, { createdAt: 1, uid: 1 })).map(toPublicUser));
     },
@@ -69,12 +75,36 @@ export const userRepository = {
         if (profile?.profileImageKey)
             await mediaService.deleteAvatarImage(profile.profileImageKey);
     },
-    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = []): Promise<Address> {
+    async saveAddress(uid: string, address: Address, unsetOtherDefaults: Address[] = [], edit?: { previous: Address; orders: { before: Order; after: Order; change?: ChangeRecord }[] }): Promise<Address> {
         await withTransaction(async (session) => {
             required(await (await collection("users")).updateOne({ uid }, { $inc: { addressVersion: 1 } }, { session }));
+            const addresses = await collection("addresses");
+            if (!edit && address.locationKey) {
+                const duplicate = await addresses.findOne({ userId: uid, locationKey: address.locationKey }, { session });
+                if (duplicate) {
+                    if (address.isDefault) {
+                        await addresses.updateMany({ userId: uid, id: { $ne: duplicate.id } }, { $set: { isDefault: false } }, { session });
+                        await addresses.updateOne({ userId: uid, id: duplicate.id }, { $set: { isDefault: true } }, { session });
+                    }
+                    return;
+                }
+            }
             if (unsetOtherDefaults.length || address.isDefault)
-                await (await collection("addresses")).updateMany({ userId: uid }, { $set: { isDefault: false } }, { session });
-            await (await collection("addresses")).replaceOne({ userId: uid, id: address.id }, { ...address, userId: uid }, { session, upsert: true });
+                await addresses.updateMany({ userId: uid }, { $set: { isDefault: false } }, { session });
+            const result = await addresses.replaceOne({
+                userId: uid, id: address.id,
+                ...(edit ? {
+                    updatedAt: edit.previous.updatedAt ?? null,
+                    subscriptionUseVersion: edit.previous.subscriptionUseVersion ?? { $exists: false },
+                } : {}),
+            }, { ...address, userId: uid }, { session, upsert: !edit });
+            if (edit && !result.matchedCount)
+                throw new AppError("The delivery address changed. Refresh and try again.", 409, "ADDRESS_CHANGED");
+            for (const { before, after, change } of edit?.orders ?? []) {
+                await replaceOrder(after, session);
+                await deliveryRepository.writeScheduleRows(deliveryRepository.buildScheduleRowWrites(before, after), session);
+                if (change) await (await collection("orderChanges")).insertOne({ ...change }, { session });
+            }
         });
         return address;
     },

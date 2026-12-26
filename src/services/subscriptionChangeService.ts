@@ -182,17 +182,17 @@ function messageFor(order: Order, change: DayChange, summary: ChangeSummary): Ch
   }
 }
 
-function addressAppliedMessage(order: Order, summary: ChangeSummary, stored: boolean): ChangeMessage {
+function addressAppliedMessage(order: Order, summary: ChangeSummary, stored: boolean, address = order.address): ChangeMessage {
   const from = summary.firstDate
     ? `From ${dayLabel(summary.firstDate)}${summary.firstSlot ? ` ${summary.firstSlot}` : ""} we deliver to`
     : "We deliver to";
   const price = summary.priceAfter !== undefined ? ` ${money(summary.priceAfter)} per delivery.` : "";
   return {
     title: "Delivery address changed",
-    body: `${from} ${addressText(order.address)}.${price}`,
+    body: `${from} ${addressText(address)}.${price}`,
     type: stored ? "address_approval" : "subscription_changed",
     persistInApp: stored,
-    ...(stored ? { addressId: order.address.id } : {}),
+    ...(stored ? { addressId: address.id } : {}),
   };
 }
 
@@ -203,7 +203,10 @@ export function settledAddressMessage(
   summary: ChangeSummary,
   addressId: string,
 ): ChangeMessage {
-  if (outcome === "applied") return addressAppliedMessage(order, summary, true);
+  if (outcome === "applied") {
+    const evening = order.address.id !== addressId && order.eveningAddress?.id === addressId ? order.eveningAddress : undefined;
+    return addressAppliedMessage(order, summary, true, evening);
+  }
   if (outcome === "declined") {
     return {
       title: "New address not approved",
@@ -301,7 +304,7 @@ async function notifyAfterChange(
   }
 }
 
-interface AppliedChange {
+export interface AppliedChange {
   order: Order;
   summary: ChangeSummary;
   changed: boolean;
@@ -325,8 +328,15 @@ const addressTooFar = () =>
  * the order's) the delivery area and the prices at the new distance, from today's product
  * prices (D26). Too far, or outside the area, is refused and nothing is changed (D23).
  */
-async function quoteAddress(order: Order, address: Address, now: Date): Promise<AddressQuote> {
-  if (sameMapPoint(order.address, address)) return { address, pricing: null };
+async function quoteAddress(
+  order: Order,
+  address: Address,
+  now: Date,
+  edited: { slot?: "evening" } | null = null,
+): Promise<AddressQuote> {
+  const slot = edited?.slot ? { slot: edited.slot } : {};
+  const current = edited?.slot ? (order.eveningAddress ?? order.address) : order.address;
+  if (sameMapPoint(current, address)) return { address, ...slot, pricing: null };
 
   try {
     await configService.matchCoverageArea(address);
@@ -349,6 +359,8 @@ async function quoteAddress(order: Order, address: Address, now: Date): Promise<
         price: 0,
         totalPrice: 0,
       })),
+      "address-change",
+      edited ? address : undefined,
     );
   } catch (error) {
     if ((error as { code?: string }).code === "DELIVERY_UNAVAILABLE") throw addressTooFar();
@@ -361,10 +373,11 @@ async function quoteAddress(order: Order, address: Address, now: Date): Promise<
   }
   return {
     address,
+    ...slot,
     pricing: {
       price: own.price,
       ...(own.basePrice !== undefined ? { basePrice: own.basePrice } : {}),
-      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center),
+      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center, address),
     },
   };
 }
@@ -386,6 +399,51 @@ async function applyAddress(
     throw new AppError("This is already the delivery address.", 400, "SAME_ADDRESS");
   }
   return applyAddressChange(order, await quoteAddress(order, address, now), now, actor);
+}
+
+/**
+ * The customer edited an address in the address book that a running subscription uses. The order
+ * keeps its address and price; the edited address waits for the admin, as with "Change address".
+ */
+export async function requestEditedAddress(order: Order, edited: Address, now: Date): Promise<AppliedChange> {
+  const slot = order.address.id !== edited.id && order.eveningAddress?.id === edited.id
+    ? { slot: "evening" as const } : {};
+  const inUse = slot.slot ? order.eveningAddress! : order.address;
+  // Edited back to what the order already has: nothing to wait for.
+  if (isSameAddress(inUse, edited)) return applyCancelAddress(order, now);
+  let quote: AddressQuote;
+  try {
+    quote = await quoteAddress(order, edited, now, slot);
+  } catch (error) {
+    // Out of stock or no longer sold: the address can still be edited, the price stays
+    // unless the admin types another one.
+    if (!["PRODUCT_NOT_FOUND", "QUANTITY_UNAVAILABLE"].includes(String((error as { code?: string }).code))) throw error;
+    quote = { address: edited, ...slot, pricing: null };
+  }
+  return applyAddressChange(order, quote, now, { uid: order.userId, role: "user" });
+}
+
+/** The line in the order's history for an edit in the address book. */
+export function editedAddressRecord(before: Order, applied: AppliedChange, now: Date): ChangeRecord {
+  const { type, ...fields } = applied.record;
+  return buildChangeRecord({
+    id: randomUUID(),
+    order: before,
+    type: type as ChangeRecord["type"],
+    now,
+    requesterUid: before.userId,
+    requesterRole: "user",
+    summary: applied.summary,
+    ...fields,
+  });
+}
+
+/** The same messages as "Change address", after an edit in the address book was saved. */
+export async function notifyEditedAddress(applied: AppliedChange, addressId: string): Promise<void> {
+  const change = applied.order.pendingAddressChange
+    ? { type: "address" as const, addressId }
+    : { type: "cancelAddress" as const };
+  await notifyAfterChange(applied.order, change, applied.summary, { uid: applied.order.userId, role: "user" });
 }
 
 /** Works out one change with the pure rules. Nothing is read from the clock here: `now` comes in. */

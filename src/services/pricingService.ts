@@ -14,6 +14,9 @@ import {
   buildBasePriceSnapshot,
   buildQuantityPriceSnapshot,
   calculateDistanceKm,
+  defaultSubscriptionPrice,
+  liquidPackageMl,
+  priceForLiquidPackage,
   resolveProductQuantityPrice,
 } from "../utils/pricing";
 
@@ -49,6 +52,12 @@ export function snapshotCenter(center: HubLocation): NonNullable<OrderPricingSna
   };
 }
 
+function approvedLitreSizePrice(address: Address | undefined, productId: string, quantityKey: string): number | undefined {
+  const rate = address?.deliveryPricing?.litrePrices?.find((entry) => entry.productId === productId)?.price;
+  const ml = liquidPackageMl(quantityKey);
+  return rate !== undefined && ml !== null ? priceForLiquidPackage(rate, ml) : undefined;
+}
+
 /**
  * The prices an order keeps of the product at the distance it was priced for: every
  * available size with its price and base price, the limit and the centre. Used when an
@@ -58,12 +67,27 @@ export function buildOrderPricingSnapshot(
   product: Product,
   distanceKm: number | null,
   center: HubLocation,
+  address?: Address,
+  estimate = false,
 ): OrderPricingSnapshot {
   const highestPriceKm = center.highestPriceKm ?? null;
   const basePrices = buildBasePriceSnapshot(product, distanceKm, highestPriceKm);
   return {
     distanceKm,
-    quantityPrices: buildQuantityPriceSnapshot(product, distanceKm, highestPriceKm),
+    quantityPrices: estimate
+      ? Object.fromEntries(Object.entries(product.quantities).flatMap(([key, pricing]) => {
+          const price = defaultSubscriptionPrice(pricing);
+          return price === null ? [] : [[key, price]];
+        }))
+      : {
+          ...Object.fromEntries(Object.entries(buildQuantityPriceSnapshot(product, distanceKm, highestPriceKm))
+            .map(([key, price]) => [key, approvedLitreSizePrice(address, product.id, key) ?? price])),
+          ...Object.fromEntries([
+            ...(address?.deliveryPricing?.approvedPrices ?? []),
+            ...(address?.deliveryPricing?.overrides ?? []),
+          ].filter((override) => override.productId === product.id && product.quantities[override.quantityKey])
+            .map((override) => [override.quantityKey, override.price])),
+        },
     ...(Object.keys(basePrices).length > 0 ? { basePrices } : {}),
     highestPriceKm,
     center: snapshotCenter(center),
@@ -123,8 +147,11 @@ export async function priceOrder(
   uid: string,
   addressId: string,
   items: OrderItem[],
+  mode: "standard" | "subscription" | "estimate" | "address-change" = "standard",
+  /** An edited address that is not saved yet; else the saved one is read. */
+  editedAddress?: Address,
 ): Promise<PricedOrder> {
-  const address = await userRepository.getAddressById(uid, addressId);
+  const address = editedAddress ?? await userRepository.getAddressById(uid, addressId);
   if (!address) {
     throw new AppError(ADDRESS_NOT_FOUND_MESSAGE, 404, "ADDRESS_NOT_FOUND");
   }
@@ -132,7 +159,7 @@ export async function priceOrder(
     throw new AppError(ADDRESS_DECLINED_MESSAGE, 400, "ADDRESS_DECLINED");
   }
 
-  const { distanceKm, center } = await getDeliveryDistance(address);
+  const { distanceKm, center } = (mode === "standard" ? undefined : address.deliveryPricing) ?? await getDeliveryDistance(address);
   const highestPriceKm = center.highestPriceKm ?? null;
 
   const found = await productRepository.getByIds(
@@ -141,7 +168,8 @@ export async function priceOrder(
   const now = new Date();
   const products = new Map(
     found
-      .filter((p) => !p.deletedAt || new Date(p.deletedAt) > now)
+      .filter((p) => (!p.deletedAt || new Date(p.deletedAt) > now) &&
+        (mode === "standard" || !p.isOutOfStock))
       .map((p) => [p.id, p]),
   );
 
@@ -161,15 +189,24 @@ export async function priceOrder(
       distanceKm,
       highestPriceKm,
     );
-    if (resolved.price === null) {
+    const estimate = mode === "estimate" || (mode === "subscription" && address.isApproved !== "approved");
+    const matchesSize = (entry: { productId: string; quantityKey: string }) =>
+      entry.productId === product.id && entry.quantityKey === quantityKey;
+    const reviewedPrice = mode === "standard" ? undefined :
+      address.deliveryPricing?.overrides?.find(matchesSize)?.price ??
+      address.deliveryPricing?.approvedPrices?.find(matchesSize)?.price ??
+      (resolved.price !== null ? approvedLitreSizePrice(address, product.id, quantityKey) : undefined);
+    const price = estimate ? defaultSubscriptionPrice(product.quantities[quantityKey])
+      : (reviewedPrice ?? resolved.price);
+    if (price === null) {
       throw new AppError(ITEM_UNAVAILABLE_MESSAGE, 400, "DELIVERY_UNAVAILABLE");
     }
     return {
       ...item,
       productName: product.name,
       quantityKey,
-      price: resolved.price,
-      ...(resolved.basePrice !== undefined ? { basePrice: resolved.basePrice } : {}),
+      price,
+      ...(!estimate && "basePrice" in resolved && resolved.basePrice !== undefined ? { basePrice: resolved.basePrice } : {}),
     };
   });
 

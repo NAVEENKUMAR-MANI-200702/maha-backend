@@ -19,6 +19,7 @@ const hasAtMostTwoDecimals = (value: number) =>
 // Both new prices or neither. Without them the size uses its km ranges.
 const quantityPricingSchema = z
   .object({
+    defaultPrice: z.number().positive().refine(hasAtMostTwoDecimals).optional(),
     maxDistanceKm: z.number().nullable().optional(),
     distancePricing: z.array(distancePricingRowSchema),
     basePrice: z.number().refine(hasAtMostTwoDecimals).optional(),
@@ -51,7 +52,18 @@ const productBodySchema = z.object({
   deletedAt: z.string().nullable().optional(),
 });
 
-router.get("/", productController.list);
+const listProductsQuerySchema = z.object({
+  page: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  category: z.enum(["all", "subscription", "dairy"]).optional(),
+  search: z.string().trim().max(120).optional(),
+});
+
+router.get(
+  "/",
+  validate({ query: listProductsQuerySchema }),
+  productController.list,
+);
 router.get("/:productId", productController.getById);
 
 router.post(

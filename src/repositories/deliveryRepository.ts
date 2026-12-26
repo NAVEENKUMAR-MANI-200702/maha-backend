@@ -4,6 +4,7 @@ import { collection } from "../config/mongodb";
 import { many, page } from "./mongoRepository";
 export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntry[] {
     const entries: DeliveryScheduleEntry[] = [];
+    if (order.pricingAcceptanceRequired && order.status === "pending") return entries;
     const now = new Date().toISOString();
     const addressIsApproved = order.address?.isApproved ?? "pending";
     for (const [date, slots] of Object.entries(order.deliveryDates ?? {})) {

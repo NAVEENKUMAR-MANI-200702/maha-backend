@@ -1,16 +1,22 @@
 import { randomUUID } from "node:crypto";
 import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
-import { Address, AddressApprovalStatus, Order } from "../models/domain";
+import { Address, AddressApprovalStatus, AddressPriceOverride, Order } from "../models/domain";
 import { reviewAddressTransaction } from "../repositories/addressMutationRepository";
+import { productRepository } from "../repositories/productRepository";
+import { DeliveryDistance, getDeliveryDistance } from "./pricingService";
 import { orderRepository } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
-import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
-import { ChangeSummary, SettleOutcome } from "../utils/subscriptionChange";
+import { activateApprovedOrder, ADDRESS_DECLINED_MESSAGE, buildQuantityPriceSnapshot, deliveryFieldsOf, liquidPackageMl, priceForLiquidPackage } from "../utils/pricing";
+import { addressForSlot, ChangeSummary, hasOpenDeliveryTo, isRequestOfOwnAddress, orderUnitPrice, SettleOutcome } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
 import {
+  AppliedChange,
+  editedAddressRecord,
+  notifyEditedAddress,
+  requestEditedAddress,
   sendChangeMessages,
   settledAddressMessage,
   subscriptionChangeService,
@@ -19,6 +25,40 @@ import {
 const samePoint = (a: Address, b: Address) =>
   Number(a.latitude) === Number(b.latitude) &&
   Number(a.longitude) === Number(b.longitude);
+
+const locationKey = (address: Pick<Address, 'latitude' | 'longitude' | 'houseNumber' | 'locality'>) =>
+  address.latitude && address.longitude ? JSON.stringify([
+    Number(address.latitude), Number(address.longitude),
+    address.houseNumber.trim().toLowerCase(), address.locality.trim().toLowerCase(),
+  ]) : undefined;
+
+async function subscriptionCataloguePrices(distance: DeliveryDistance, requiredProductIds: string[] = []) {
+  const required = new Set(requiredProductIds);
+  const products = await productRepository.listAll();
+  const now = new Date().toISOString();
+  return products.filter((product) =>
+    (product.isRecurringOrder || required.has(product.id)) &&
+    (!product.deletedAt || product.deletedAt > now),
+  ).flatMap((product) => {
+    const prices = buildQuantityPriceSnapshot(product, distance.distanceKm, distance.center.highestPriceKm ?? null);
+    const sizes = Object.keys(product.quantities).map((quantityKey) => ({
+      quantityKey, volumeMl: liquidPackageMl(quantityKey), unitPrice: prices[quantityKey] ?? null,
+    }));
+    const availableLiquid = sizes.filter((size) => size.volumeMl !== null && size.unitPrice !== null);
+    const reference = availableLiquid.find((size) => size.volumeMl === 1000) ??
+      availableLiquid.sort((a, b) => b.volumeMl! - a.volumeMl!)[0];
+    const suggestedLitrePrice = reference
+      ? Math.round(reference.unitPrice! * 100000 / reference.volumeMl!) / 100
+      : null;
+    return sizes.map((size) => ({
+      ...size,
+      productId: product.id,
+      productName: product.name,
+      suggestedLitrePrice,
+      isOutOfStock: product.isOutOfStock === true,
+    }));
+  });
+}
 
 interface SettledRequest {
   orderId: string;
@@ -99,7 +139,7 @@ async function notifyAddressDecision(
     const body = isApproved
       ? firstActivationDate
         ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
-        : "Your address has been approved."
+        : "Your address has been approved. Open any subscription on hold to review and accept its pricing."
       : isDeclined
         ? ADDRESS_DECLINED_MESSAGE
         : "Your address is waiting for approval.";
@@ -167,6 +207,17 @@ async function ordersWaitingForAddress(uid: string, addressId: string): Promise<
 }
 
 export const addressService = {
+  listPendingAddresses: () => userRepository.listPendingAddresses(),
+
+  async getApprovalPrices(userId: string, addressId: string) {
+    const address = await userRepository.getAddressById(userId, addressId);
+    if (!address) throw new AppError("The address request no longer exists.", 404, "ADDRESS_NOT_FOUND");
+    if ((address.isApproved ?? "pending") !== "pending") {
+      throw new AppError("This address request was already reviewed.", 409, "ALREADY_REVIEWED");
+    }
+    const distance = address.deliveryPricing ?? await getDeliveryDistance(address);
+    return { distanceKm: distance.distanceKm, prices: await subscriptionCataloguePrices(distance) };
+  },
   async addAddress(
     uid: string,
     addressInput: Omit<Address, "id" | "isApproved" | "createdAt" | "updatedAt">,
@@ -174,6 +225,13 @@ export const addressService = {
   ) {
     const area = await configService.matchCoverageArea(addressInput);
     const existingAddresses = await userRepository.getAddresses(uid);
+    const duplicate = existingAddresses.find((address) => samePoint(address, addressInput as Address) &&
+      address.houseNumber.trim().toLowerCase() === addressInput.houseNumber.trim().toLowerCase() &&
+      address.locality.trim().toLowerCase() === addressInput.locality.trim().toLowerCase());
+    if (duplicate) {
+      if (setAsDefault) await userRepository.setDefaultAddress(uid, duplicate.id, existingAddresses);
+      return userRepository.getUserWithAddresses(uid);
+    }
     const shouldBeDefault = setAsDefault || existingAddresses.length === 0;
     const now = new Date().toISOString();
 
@@ -183,6 +241,8 @@ export const addressService = {
       id: randomUUID(),
       isDefault: shouldBeDefault,
       isApproved: "pending",
+      locationKey: locationKey(addressInput),
+      ...(addressInput.latitude && addressInput.longitude ? { deliveryPricing: await getDeliveryDistance(addressInput) } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -217,13 +277,17 @@ export const addressService = {
     }
 
     const merged: Address = { ...existing, ...updates };
-    const pointChanged =
-      !existing.latitude || !existing.longitude || !samePoint(existing, merged);
+    const pointChanged = !samePoint(existing, merged);
+    const locationChanged = pointChanged || (["houseNumber", "locality", "city", "state", "postalCode", "country"] as const)
+      .some((field) => existing[field] !== merged[field]);
     // Saved points outside the area stay editable while the point is unchanged.
     const area = pointChanged ? await configService.matchCoverageArea(merged) : null;
-    // The pin of an address an order waits for stays; text edits are fine (D25).
-    if (pointChanged && existing.latitude && existing.longitude) {
-      if ((await ordersWaitingForAddress(uid, addressId)).length > 0) throw addressInUse();
+    if (pointChanged && existing.latitude && existing.longitude && (existing.isApproved ?? "pending") === "pending") {
+      // A request that came from editing this address is simply made again with the new point.
+      if ((await ordersWaitingForAddress(uid, addressId)).some((order) =>
+        (!order.pricingAcceptanceRequired || order.pendingAddressChange) && !isRequestOfOwnAddress(order))) {
+        throw addressInUse();
+      }
     }
 
     const allAddresses = await userRepository.getAddresses(uid);
@@ -232,17 +296,72 @@ export const addressService = {
       ...updates,
       ...(area ? { city: area.city, state: area.state, country: area.country } : {}),
       id: addressId,
-      // Any user edit requires admin re-review
-      isApproved: "pending",
+      locationKey: locationKey(merged),
+      isApproved: locationChanged ? "pending" : existing.isApproved,
+      ...(locationChanged ? {
+        deliveryPricing: merged.latitude && merged.longitude ? await getDeliveryDistance(merged) : undefined,
+        approvalHistory: [...(existing.approvalHistory ?? []), {
+          status: "pending", by: uid, at: new Date().toISOString(), pricing: existing.deliveryPricing,
+        }],
+      } : {}),
       isDefault: setAsDefault ? true : (updates.isDefault ?? existing.isDefault),
       updatedAt: new Date().toISOString(),
     };
 
-    await userRepository.saveAddress(
-      uid,
-      updatedAddress,
-      setAsDefault ? allAddresses : [],
-    );
+    const affected = locationChanged ? (await orderRepository.listAllByUser(uid)).filter((order) =>
+      ((order.status === "in-progress" && order.isRecurring) || (order.status === "pending" && order.pricingAcceptanceRequired)) &&
+      (order.address.id === addressId || order.eveningAddress?.id === addressId),
+    ) : [];
+    // Paid, or no delivery left that goes there: nothing about the order changes.
+    const now = new Date();
+    const running = affected.filter((order) => order.status === "in-progress" &&
+      !order.billingClosedAt && order.paymentDetails?.success !== true && hasOpenDeliveryTo(order, addressId, now));
+    if (running.some((order) => order.pendingAddressChange &&
+        (order.pendingAddressChange.address.id !== addressId || !isRequestOfOwnAddress(order)))) {
+      throw addressInUse();
+    }
+    // A running subscription is not stopped: the edited address waits for the admin.
+    const requests: { before: Order; applied: AppliedChange }[] = [];
+    for (const before of running) {
+      const applied = await requestEditedAddress(before, updatedAddress, now);
+      if (applied.changed) requests.push({ before, applied });
+    }
+    const orders = affected.filter((order) => order.status === "pending");
+    await userRepository.saveAddress(uid, updatedAddress, setAsDefault ? allAddresses : [], {
+      previous: existing,
+      orders: [...requests.map(({ before, applied }) => ({
+        before, after: applied.order, change: editedAddressRecord(before, applied, now),
+      })), ...orders.map((before): { before: Order; after: Order } => {
+        const deliveryStatus = structuredClone(before.deliveryStatus);
+        for (const [date, day] of Object.entries(deliveryStatus ?? {})) {
+          for (const slot of ['morning', 'evening'] as const) {
+            const state = day[slot];
+            const saved = addressForSlot(before, date, slot);
+            if (state?.status === 'delivered' && !state.deliveryAddress && saved.id === addressId) {
+              state.deliveryAddress = { id: saved.id, ...deliveryFieldsOf(saved) };
+              const size = state.quantityKey ?? String(before.orderItems[0]?.quantityKey ?? before.orderItems[0]?.quantity);
+              state.unitPrice ??= orderUnitPrice(before, size, slot) ?? undefined;
+            }
+          }
+        }
+        return {
+          before,
+          after: {
+            ...before,
+            deliveryStatus,
+            address: before.address.id === addressId ? updatedAddress : before.address,
+            eveningAddress: before.eveningAddress?.id === addressId ? updatedAddress : before.eveningAddress,
+            status: "pending",
+            pricingAcceptanceRequired: before.isRecurring,
+            requestedStartDate: before.requestedStartDate ?? before.activationDate,
+            activationDate: null,
+            scheduleVersion: (before.scheduleVersion ?? 0) + 1,
+            updatedAt: updatedAddress.updatedAt,
+          },
+        };
+      })],
+    });
+    await Promise.all(requests.map(({ applied }) => notifyEditedAddress(applied, addressId)));
 
     return userRepository.getUserWithAddresses(uid);
   },
@@ -254,7 +373,10 @@ export const addressService = {
       throw new AppError("Address not found", 404, "ADDRESS_NOT_FOUND");
     }
 
-    if ((await ordersWaitingForAddress(uid, addressId)).length > 0) throw addressInUse();
+    if ((await ordersWaitingForAddress(uid, addressId)).length > 0 ||
+        (await orderRepository.listAllByUser(uid)).some((order) =>
+          (order.status === "pending" || order.status === "in-progress") &&
+          (order.address.id === addressId || order.eveningAddress?.id === addressId))) throw addressInUse();
 
     const remaining = addresses.filter((a) => a.id !== addressId);
     const usable = remaining.filter((a) => a.isApproved !== "declined");
@@ -281,10 +403,12 @@ export const addressService = {
     addressId: string;
     isApproved: AddressApprovalStatus;
     orderIds: string[];
+    overrides?: AddressPriceOverride[];
+    litrePrices?: { productId: string; price: number }[];
     /** The admin who decided; goes into the history of orders with a waiting request. */
     reviewedBy?: { uid: string; name?: string };
   }) {
-    const { userId, addressId, isApproved, orderIds } = params;
+    const { userId, addressId, isApproved } = params;
     const isAddressApproved = isApproved === "approved";
     const isAddressDeclined = isApproved === "declined";
     const reviewedAt = new Date().toISOString();
@@ -316,19 +440,10 @@ export const addressService = {
       );
     }
 
-    const uniqueOrderIds = [...new Set(orderIds)];
-    if (uniqueOrderIds.length > 95) {
-      throw new AppError(
-        "This address has too many pending orders to review in one transaction.",
-        400,
-        "TOO_MANY_ORDERS",
-      );
-    }
-
-    const fetchedOrders = await orderRepository.getByIds(uniqueOrderIds);
+    const fetchedOrders = await orderRepository.listAllByUser(userId);
     const eligibleOrders = fetchedOrders.filter(
       (order) =>
-        order.userId === userId &&
+        order.userId === userId && !order.pricingAcceptanceRequired &&
         order.address?.id === addressId &&
         (order.address?.isApproved ?? "pending") === "pending" &&
         order.status === "pending",
@@ -338,8 +453,72 @@ export const addressService = {
     const processedOrderIds: string[] = [];
     const updatedOrders: Order[] = [];
 
+    const overrides = params.overrides ?? [];
+    if (overrides.length) {
+      const products = await productRepository.getByIds([...new Set(overrides.map((entry) => entry.productId))]);
+      const keys = new Set<string>();
+      for (const entry of overrides) {
+        const key = JSON.stringify([entry.productId, entry.quantityKey]);
+        if (keys.has(key) || !products.find((product) => product.id === entry.productId)?.quantities[entry.quantityKey]) {
+          throw new AppError("Invalid or duplicate pricing override.", 400, "INVALID_OVERRIDE");
+        }
+        keys.add(key);
+      }
+    }
+    const distance = address.deliveryPricing ?? (isAddressApproved && address.latitude && address.longitude
+      ? await getDeliveryDistance(address) : undefined);
+    if (isAddressApproved && !distance && (overrides.length || params.litrePrices?.length)) {
+      throw new AppError("Please pick your delivery place on the map.", 400, "ADDRESS_LOCATION_REQUIRED");
+    }
+    const requestedProducts = [...new Set(fetchedOrders.filter((order) =>
+      order.status === "pending" && order.pricingAcceptanceRequired &&
+      (order.address.id === addressId || order.eveningAddress?.id === addressId),
+    ).flatMap((order) => order.orderItems.map((item) => item.productId)))];
+    const catalogue = isAddressApproved && distance ? await subscriptionCataloguePrices(distance, requestedProducts) : [];
+    const litrePrices = new Map<string, number>();
+    if (isAddressApproved && params.litrePrices) {
+      if (overrides.length) throw new AppError("Choose either litre pricing or size overrides.", 400, "INVALID_OVERRIDE");
+      const requiredProductIds = new Set<string>();
+      for (const { productId, suggestedLitrePrice } of catalogue) {
+        if (suggestedLitrePrice !== null) {
+          requiredProductIds.add(productId);
+          litrePrices.set(productId, suggestedLitrePrice);
+        }
+      }
+      const edited = new Set<string>();
+      for (const { productId, price } of params.litrePrices) {
+        if (!requiredProductIds.has(productId) || edited.has(productId) || !(price > 0)) {
+          throw new AppError("Invalid or duplicate per-litre price.", 400, "INVALID_OVERRIDE");
+        }
+        litrePrices.set(productId, price);
+        edited.add(productId);
+      }
+      for (const productId of requiredProductIds) {
+        if (!edited.has(productId)) {
+          throw new AppError(
+            "Enter a positive per-litre price for every subscription product before approving this address.",
+            400,
+            "MISSING_SUBSCRIPTION_PRICES",
+          );
+        }
+      }
+    }
+    const approvedPrices = catalogue.flatMap(({ productId, quantityKey, unitPrice, volumeMl }) => {
+      if (unitPrice === null) return [];
+      const litrePrice = litrePrices.get(productId);
+      const price = litrePrice !== undefined && volumeMl !== null ? priceForLiquidPackage(litrePrice, volumeMl) : unitPrice;
+      return [{ productId, quantityKey, price }];
+    });
+    const deliveryPricing = isAddressApproved && distance ? {
+      ...distance, overrides, approvedPrices,
+      ...(params.litrePrices ? { litrePrices: [...litrePrices].map(([productId, price]) => ({ productId, price })) } : {}),
+    } : address.deliveryPricing;
     const updatedAddress: Address = {
       ...address,
+      deliveryPricing,
+      approvalHistory: [...(address.approvalHistory ?? []), {
+        status: isApproved, at: reviewedAt, by: params.reviewedBy?.uid ?? "admin", pricing: deliveryPricing,
+      }],
       isApproved,
       updatedAt: reviewedAt,
     };
@@ -380,7 +559,7 @@ export const addressService = {
 
     // Address, orders and their agent-list rows are saved together. An order that changed
     // or stopped being pending refuses the whole approval (409).
-    await reviewAddressTransaction(userId, updatedAddress, updatedOrders);
+    await reviewAddressTransaction(userId, updatedAddress, updatedOrders, address);
 
     // Running orders that wait for this address (D22): each is settled in its own save.
     const { settled: addressChangeOrderIds, results: requestResults } = await settleWaitingRequests(

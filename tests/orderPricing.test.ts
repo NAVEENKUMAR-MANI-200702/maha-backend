@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Address, Order, Product } from "../src/models/domain";
 import { configRepository } from "../src/repositories/configRepository";
-import { deliveryRepository } from "../src/repositories/deliveryRepository";
+import { buildScheduleEntriesForOrder, deliveryRepository } from "../src/repositories/deliveryRepository";
 import { orderRepository } from "../src/repositories/orderRepository";
 import { productRepository } from "../src/repositories/productRepository";
 import { userRepository } from "../src/repositories/userRepository";
 import { notificationService } from "../src/services/notificationService";
+import { paymentService } from "../src/services/paymentService";
 import { orderService } from "../src/services/orderService";
 import { getDeliveryDistance, priceOrder } from "../src/services/pricingService";
 import {
@@ -106,6 +107,7 @@ const recurringPayload = (extra: Record<string, unknown> = {}) =>
   }) as never;
 
 let save: any;
+let saveSubscription: any;
 let sync: any;
 let getAddress: any;
 let getHub: any;
@@ -121,6 +123,7 @@ beforeEach(() => {
   vi.spyOn(notificationService, "notifyAdmins").mockResolvedValue(undefined as never);
   vi.spyOn(notificationService, "notifyUser").mockResolvedValue(undefined as never);
   save = vi.spyOn(orderRepository, "saveOrderAndPayment").mockResolvedValue(undefined as never);
+  saveSubscription = vi.spyOn(orderRepository, "saveSubscription").mockResolvedValue(undefined);
   sync = vi.spyOn(deliveryRepository, "syncOrderSchedule").mockResolvedValue(undefined as never);
 });
 
@@ -348,16 +351,18 @@ describe("placeOneTimeOrder takes its facts from the database", () => {
 });
 
 describe("placeRecurringOrder takes its facts from the database", () => {
-  it("14 daily deliveries at 30 store the server total 420 and the payment equals it", async () => {
+  it("14 daily deliveries store an estimate at the highest price (35), without a payment", async () => {
     const order = await orderService.placeRecurringOrder(UID, recurringPayload());
-    expect(order.totalPrice).toBe(420);
-    expect(order.paymentDetails?.amount).toBe(420);
+    expect(order.totalPrice).toBe(490);
+    expect(order.paymentDetails).toBeUndefined();
     expect(order.status).toBe("pending");
     expect(order.address.isApproved).toBe("pending");
-    expect(save).toHaveBeenCalledTimes(1);
+    expect(order.pricingAcceptanceRequired).toBe(true);
+    expect(saveSubscription).toHaveBeenCalledTimes(1);
   });
 
   it("a forged price of 1 is refused with 409 PRICE_CHANGED and nothing is written", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
     await expect(
       orderService.placeRecurringOrder(
         UID,
@@ -369,6 +374,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
   });
 
   it("a price change is refused with a schedule too", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
     await expect(
       orderService.placeRecurringOrder(
         UID,
@@ -382,6 +388,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
   });
 
   it("same unit price but a different total without a schedule is 409 SCHEDULE_CHANGED", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
     await expect(
       orderService.placeRecurringOrder(UID, recurringPayload({ totalPrice: 210 })),
     ).rejects.toMatchObject({ statusCode: 409, code: "SCHEDULE_CHANGED" });
@@ -397,7 +404,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
     expect(order.orderItems[0].quantityKey).toBe("500 ml");
     const firstDay = Object.values(order.deliveryDates ?? {})[0];
     expect(firstDay).toEqual({ morning: 500 });
-    expect(order.totalPrice).toBe(420);
+    expect(order.totalPrice).toBe(490);
   });
 
   it("the stored price snapshot is built by the server; the sent one is ignored", async () => {
@@ -408,7 +415,7 @@ describe("placeRecurringOrder takes its facts from the database", () => {
       }),
     );
     expect(order.pricingSnapshot?.distanceKm).toBeCloseTo(0, 5);
-    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 35, "1 litre": 65 });
   });
 
   it("more than one item gives 400 INVALID_QUANTITY and nothing is written", async () => {
@@ -619,6 +626,7 @@ describe("S2: placing orders with the distance rule", () => {
   });
 
   it("a subscription of the litre holds 60 and 62, and the snapshot holds every size", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.124", isApproved: "approved" });
     const order = await orderService.placeRecurringOrder(
       UID,
       recurringPayload({
@@ -640,6 +648,7 @@ describe("S2: placing orders with the distance rule", () => {
   });
 
   it("morning and evening both charge the new price: 14 days x 2 x 62", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.124", isApproved: "approved" });
     const order = await orderService.placeRecurringOrder(
       UID,
       recurringPayload({
@@ -650,10 +659,11 @@ describe("S2: placing orders with the distance rule", () => {
       }),
     );
     expect(order.totalPrice).toBe(1736);
-    expect(order.paymentDetails?.amount).toBe(1736);
+    expect(order.paymentDetails).toBeUndefined();
   });
 
   it("the center name is left out of the snapshot when the center has none", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.124", isApproved: "approved" });
     getHub.mockResolvedValue({ ...HUB, highestPriceKm: 15 });
     const order = await orderService.placeRecurringOrder(
       UID,
@@ -669,10 +679,11 @@ describe("S2: placing orders with the distance rule", () => {
     const order = await orderService.placeRecurringOrder(UID, recurringPayload());
     expect(order.orderItems[0]).not.toHaveProperty("basePrice");
     expect(order.pricingSnapshot).not.toHaveProperty("basePrices");
-    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 30, "1 litre": 60 });
+    expect(order.pricingSnapshot?.quantityPrices).toEqual({ "500 ml": 35, "1 litre": 65 });
   });
 
   it("a subscription sent at the old highest price is refused with 409", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, latitude: "13.124", isApproved: "approved" });
     await expect(
       orderService.placeRecurringOrder(
         UID,
@@ -680,5 +691,85 @@ describe("S2: placing orders with the distance rule", () => {
       ),
     ).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED" });
     expect(save).not.toHaveBeenCalled();
+  });
+});
+
+// Address approval and billing use independent address and slot snapshots.
+describe("address approval and monthly subscription billing", () => {
+  it("holds both shifts until both addresses are approved and accepts the quoted slot prices once", async () => {
+    const home = { ...storedAddress, isApproved: "approved" as const, deliveryPricing: {
+      distanceKm: 0, center: HUB, overrides: [{ productId: "milk", quantityKey: "500 ml", price: 40 }],
+    } };
+    const work = { ...storedAddress, id: "work", isApproved: "pending" as Address["isApproved"] };
+    getAddress.mockImplementation(async (_uid: string, id: string) => id === "work" ? work : home);
+    const held = await orderService.placeRecurringOrder(UID, recurringPayload({
+      eveningAddressId: work.id, routineType: "both", totalPrice: 1,
+    }));
+    expect(held.totalPrice).toBe(980);
+    expect(held.status).toBe("pending");
+    expect(held.paymentDetails).toBeUndefined();
+    expect(buildScheduleEntriesForOrder(held)).toEqual([]);
+    const find = vi.spyOn(orderRepository, "getById").mockResolvedValue(held);
+    expect((await orderService.quoteHeldSubscription(UID, held.id)).ready).toBe(false);
+    work.isApproved = "declined";
+    await expect(orderService.acceptSubscriptionPricing(UID, held.id, "forged")).rejects.toMatchObject({
+      code: "SUBSCRIPTION_ON_HOLD",
+    });
+    work.isApproved = "approved";
+    const quote = await orderService.quoteHeldSubscription(UID, held.id);
+    expect(quote.breakdown).toMatchObject({
+      morning: { "500 ml": { unitPrice: 40, deliveries: 14 } },
+      evening: { "500 ml": { unitPrice: 30, deliveries: 14 } },
+    });
+    const saveOrder = vi.spyOn(orderRepository, "saveOrder").mockImplementation(async (order) => {
+      find.mockResolvedValue(order);
+      return order;
+    });
+    await expect(orderService.acceptSubscriptionPricing(UID, held.id, "forged")).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    const token = orderService.subscriptionQuoteVersion(quote);
+    const activated = await orderService.acceptSubscriptionPricing(UID, held.id, token);
+    expect(activated.status).toBe("in-progress");
+    expect(activated.totalPrice).toBe(980);
+    expect(buildScheduleEntriesForOrder(activated)).toHaveLength(28);
+    await orderService.acceptSubscriptionPricing(UID, held.id, token);
+    expect(saveOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses approved prices across months while an unrelated address is pending", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved", deliveryPricing: {
+      distanceKm: 0, center: HUB, overrides: [{ productId: "milk", quantityKey: "500 ml", price: 41 }],
+    } });
+    const first = await orderService.placeRecurringOrder(UID, recurringPayload({
+      orderItems: [subItem({ price: 41 })], totalPrice: 574,
+    }));
+    const next = await orderService.placeRecurringOrder(UID, recurringPayload({
+      orderItems: [subItem({ price: 41 })], totalPrice: 41,
+      schedule: { startDate: "2027-01-31", frequency: "daily" },
+    }));
+    expect(first.status).toBe("in-progress");
+    expect(next.status).toBe("in-progress");
+    expect(next.deliveryStatus?.["2027-01-31"]?.morning?.unitPrice).toBe(41);
+    expect(getHub).not.toHaveBeenCalled();
+  });
+
+  it("closes the calendar month using delivered slots, preserving paid and already closed orders", async () => {
+    getAddress.mockResolvedValue({ ...storedAddress, isApproved: "approved" });
+    const order = await orderService.placeRecurringOrder(UID, recurringPayload({ routineType: "both", totalPrice: 840 }));
+    const day = order.deliveryStatus!["2026-12-18"];
+    day.morning = { ...day.morning!, status: "delivered", unitPrice: 36 };
+    day.evening = { ...day.evening!, status: "skipped", unitPrice: 90 };
+    const find = vi.spyOn(orderRepository, "getById").mockResolvedValue(order);
+    vi.spyOn(orderRepository, "listSubscriptionsDueForBilling").mockResolvedValue({
+      items: [order], hasMore: false, nextCursor: null,
+    });
+    const write = vi.spyOn(orderRepository, "saveOrder").mockImplementation(async (saved) => {
+      find.mockResolvedValue(saved);
+      return saved;
+    });
+    const now = new Date("2027-01-01T01:00:00+05:30");
+    expect(await paymentService.finalizeMonthlySubscriptions(20, now)).toMatchObject({ closed: 1 });
+    expect(write.mock.calls[0][0]).toMatchObject({ status: "delivered", deliveredPrice: 36, deliveredQuantity: 500 });
+    expect(await paymentService.finalizeMonthlySubscriptions(20, now)).toMatchObject({ closed: 0 });
+    expect(write).toHaveBeenCalledTimes(1);
   });
 });

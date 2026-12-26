@@ -77,6 +77,15 @@ Resources:
               Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
               Resource: !Sub 'arn:${AWS::Partition}:s3:::${ExistingMediaBucket}/avatars/*'
       Events:
+        CloseSubscriptionBills:
+          Type: ScheduleV2
+          Properties:
+            OmitName: true
+            ScheduleExpression: 'cron(7 * * * ? *)'
+            ScheduleExpressionTimezone: Asia/Kolkata
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            Input: '{"job":"close-subscription-bills"}'
         Root:
           Type: HttpApi
           Properties:

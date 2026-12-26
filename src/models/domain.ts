@@ -18,6 +18,7 @@ export interface DistancePricingRow {
 }
 
 export interface QuantityPricing {
+  defaultPrice?: number;
   maxDistanceKm?: number | null;
   // Both or neither. With both, the distance rule is used instead of the km ranges.
   basePrice?: number;
@@ -43,7 +44,23 @@ export interface Product {
   deletedAt?: string | null;
 }
 
+export interface AddressPriceOverride {
+  productId: string;
+  quantityKey: string;
+  price: number;
+}
+
 export interface Address {
+  subscriptionUseVersion?: number;
+  locationKey?: string;
+  deliveryPricing?: {
+    distanceKm: number;
+    center: HubLocation;
+    approvedPrices?: AddressPriceOverride[];
+    litrePrices?: { productId: string; price: number }[];
+    overrides?: AddressPriceOverride[];
+  };
+  approvalHistory?: { status: AddressApprovalStatus; at: string; by: string; pricing?: Address['deliveryPricing'] }[];
   id: string;
   customName: string;
   contactName: string;
@@ -238,6 +255,7 @@ export interface OrderItem {
 }
 
 export interface DeliveryStatusValue {
+  deliveryAddress?: Address;
   status: SlotDeliveryStatus;
   quantity?: number;
   quantityChange?: {
@@ -275,6 +293,8 @@ export interface OrderSchedule {
 /** An address the order used before an address change, with the price it had. */
 export interface PreviousAddress {
   address: Address;
+  /** Only set when the order has a separate evening address: the deliveries this address was for. */
+  slot?: DeliverySlot;
   replacedAt: string;
   price: number;
   basePrice?: number;
@@ -284,6 +304,8 @@ export interface PreviousAddress {
 /** A new address that waits for an admin; the running order keeps its address and price until then. */
 export interface PendingAddressChange {
   address: Address;
+  /** Set when the request replaces only the separate evening address. */
+  slot?: "evening";
   price: number;
   basePrice?: number;
   /** Missing means the same map point as now: no new price. */
@@ -331,6 +353,12 @@ export interface Order {
   paymentId: string;
   paymentDetails?: Omit<Payment, "paidAt"> & { paidAt?: string | null };
   pricingSnapshot?: OrderPricingSnapshot;
+  eveningAddress?: Address;
+  eveningPricingSnapshot?: OrderPricingSnapshot;
+  pricingAcceptanceRequired?: boolean;
+  billingFromDeliveries?: boolean;
+  billingClosedAt?: string;
+  billingMethod?: Payment['method'];
   schedule?: OrderSchedule;
   scheduleVersion?: number;
   /** Counts every save of the order. Missing means 0. Each save checks it, so two requests cannot overwrite each other. */
@@ -338,6 +366,18 @@ export interface Order {
   previousAddresses?: PreviousAddress[];
   pendingAddressChange?: PendingAddressChange;
 }
+
+/**
+ * Why a subscription is on hold. Worked out when a customer's orders are read, never stored:
+ * the address copy in the order stays "pending" until the customer accepts the price.
+ */
+export interface OrderHold {
+  /** Address not approved yet, price to accept, address declined, or no delivery day left. */
+  state: "waiting" | "accept" | "declined" | "ended";
+  /** The declined address. */
+  addressId?: string;
+}
+export type OrderWithHold = Order & { hold?: OrderHold };
 
 export type ChangeType =
   | "skip"

@@ -23,13 +23,8 @@ export function parseQuantityToMl(
   const gMatch = normalized.match(/^(\d+(?:\.\d+)?)\s*(g|gram|grams|gm|gms)$/);
   if (gMatch) return Number(gMatch[1]);
 
-  const mlMatch = normalized.match(
-    /^(\d+(?:\.\d+)?)\s*(ml|millilitre|milliliter|millilitres|milliliters)$/,
-  );
-  if (mlMatch) return Number(mlMatch[1]);
-
-  const litreMatch = normalized.match(/^(\d+(?:\.\d+)?)\s*(l|litre|liter)$/);
-  if (litreMatch) return Math.round(Number(litreMatch[1]) * 1000);
+  const liquidMl = liquidPackageMl(normalized);
+  if (liquidMl !== null) return liquidMl;
 
   const bareNumberMatch = normalized.match(/^(\d+(?:\.\d+)?)$/);
   if (bareNumberMatch) return Number(bareNumberMatch[1]);
@@ -44,6 +39,18 @@ export function parseQuantityToMl(
   }
 
   return 0;
+}
+
+export function liquidPackageMl(quantityKey: string): number | null {
+  const match = quantityKey.trim().match(/^(\d+(?:\.\d+)?|\d+\s*\/\s*\d+)\s*(ml|millilit(?:re|er)s?|l|lit(?:re|er)s?)$/i);
+  if (!match) return null;
+  const [numerator, denominator = "1"] = match[1].split("/");
+  const ml = Math.round(Number(numerator) / Number(denominator) * (match[2][0].toLowerCase() === "m" ? 1 : 1000));
+  return Number.isSafeInteger(ml) && ml > 0 ? ml : null;
+}
+
+export function priceForLiquidPackage(litrePrice: number, ml: number): number {
+  return Math.round(Math.round(litrePrice * 100) * ml / 1000) / 100;
 }
 
 export function calculateDistanceKm(
@@ -129,6 +136,14 @@ export function resolveDistancePrice(
       ? { minKm: match.minKm, maxKm: match.maxKm }
       : null,
   };
+}
+
+/** The estimate until the real price is known: the admin's default, else the highest price, so the real one is not higher. */
+export function defaultSubscriptionPrice(pricing?: QuantityPricing): number | null {
+  if (!pricing) return null;
+  const prices = (pricing.distancePricing ?? []).map(({ price }) => price).filter(Number.isFinite);
+  return pricing.defaultPrice ?? getDistanceRulePrices(pricing)?.highestPrice ??
+    (prices.length ? Math.max(...prices) : null);
 }
 
 export function resolveProductQuantityPrice(
@@ -276,7 +291,8 @@ export function calculateScheduledItemsTotal(order: Order): number | null {
 
   const scheduledSlotPrices = scheduledDates.reduce((total, [date, slots]) => {
     const priceForSlot = (slot: "morning" | "evening") => {
-      if (order.cancelledDates?.[date]?.[slot]) return 0;
+      if (order.cancelledDates?.[date]?.[slot] ||
+          order.deliveryStatus?.[date]?.[slot]?.status === "not_activated") return 0;
       const quantity = slots[slot] ?? 0;
       if (quantity <= 0) return 0;
       const deliveryStatus = order.deliveryStatus?.[date]?.[slot];

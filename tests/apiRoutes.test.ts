@@ -1068,6 +1068,7 @@ describe("Address coverage check", () => {
   }
 
   function spies(existing: any[] = []) {
+    vi.spyOn(configRepository, "getHubLocation").mockResolvedValue({ latitude: 13.08, longitude: 80.27 });
     // Moving a pin now checks for orders that wait for the address: none here.
     vi.spyOn(orderRepository, "listAllByUser").mockResolvedValue([]);
     vi.spyOn(userRepository, "getAddresses").mockResolvedValue(existing as never);

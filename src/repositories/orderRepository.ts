@@ -1,5 +1,5 @@
 import { ClientSession, MongoError } from "mongodb";
-import { ChangeRecord, Order, OrderStatus, Payment } from "../models/domain";
+import { Address, ChangeRecord, Order, OrderStatus, Payment } from "../models/domain";
 import { collection, withTransaction } from "../config/mongodb";
 import { AppError } from "../middleware/errorHandler";
 import { deliveryRepository } from "./deliveryRepository";
@@ -86,18 +86,53 @@ export async function withOrderRetry<T>(run: () => Promise<T>): Promise<T> {
 }
 
 export interface SaveOptions {
+    requireCurrentAddresses?: boolean;
     /** The order as it was read. Its changed rows are saved, and removed rows deleted, in the same transaction. */
     previous?: Order;
     /** The history record of the change. Written last; the same record twice is a ChangeAlreadyRecordedError. */
     change?: ChangeRecord;
 }
 
+async function assertSavedAddresses(order: Order, session: ClientSession) {
+    const addresses = [order.address, order.eveningAddress].filter((value): value is Address => Boolean(value));
+    for (const address of addresses) {
+        const result = await (await collection("addresses")).updateOne({
+            userId: order.userId, id: address.id,
+            isApproved: address.isApproved ?? { $exists: false },
+            updatedAt: address.updatedAt ?? null,
+            latitude: address.latitude ?? null, longitude: address.longitude ?? null,
+        }, { $inc: { subscriptionUseVersion: 1 } }, { session });
+        if (!result.matchedCount)
+            throw new AppError("The delivery address changed. Review the subscription again.", 409, "ADDRESS_CHANGED");
+    }
+}
+
 /** Order, payment amount, agent-list rows and history, in that order, in one transaction. */
 async function saveChanged(order: Order, options: SaveOptions, payment?: { id: string; amount: number; cancelledAt?: string }) {
     const rows = options.previous ? deliveryRepository.buildScheduleRowWrites(options.previous, order) : [];
+    const actualBilling = order.billingFromDeliveries && order.billingClosedAt && !order.paymentDetails?.success;
+    let bill: Payment | undefined;
+    if (actualBilling) {
+        const amount = Math.round((order.deliveredPrice ?? 0) * 100) / 100;
+        if ((order.status === "delivered" || order.status === "cancelled") && amount > 0) {
+            bill = {
+                id: order.paymentId, userId: order.userId, method: order.billingMethod ?? "cod",
+                amount, success: false, paidAt: null,
+                createdAt: order.completedAt ?? order.cancelledAt ?? order.orderDate,
+            };
+        }
+        order.paymentDetails = bill;
+    } else if (order.billingFromDeliveries && !order.billingClosedAt) {
+        delete order.paymentDetails;
+    }
     await orderTransaction(async (session) => {
+        if (options.requireCurrentAddresses) await assertSavedAddresses(options.previous ?? order, session);
         await replaceOrder(order, session);
-        if (payment) {
+        if (actualBilling) {
+            const payments = await collection("payments");
+            if (bill) await payments.replaceOne({ id: bill.id, success: { $ne: true } }, { ...bill }, { session, upsert: true });
+            else await payments.deleteOne({ id: order.paymentId, success: { $ne: true } }, { session });
+        } else if (payment && !order.billingFromDeliveries) {
             const { id, amount, cancelledAt } = payment;
             required(await (await collection("payments")).updateOne({ id }, { $set: { amount, ...(cancelledAt ? { cancelledAt } : {}) } }, { session }));
         }
@@ -121,6 +156,14 @@ export const orderRepository = {
     getByIds: (ids: string[]) => many<Order>("orders", { id: { $in: [...new Set(ids)] } }, { id: 1 }),
     listByUserPaginated: (userId: string, limit = 20, cursor?: string | null) => page<Order>("orders", { userId }, ["orderDate", "id"], limit, -1, "orders:" + userId, cursor),
     listAllByUser: (userId: string) => many<Order>("orders", { userId }, { orderDate: -1, id: -1 }),
+    // An order on hold is due too when milk was delivered before the hold.
+    listSubscriptionsDueForBilling: (before: number, limit: number) => page<Order>("orders", {
+        billingFromDeliveries: true, billingClosedAt: { $exists: false }, endDate: { $lt: before },
+        $or: [
+            { status: { $in: ["in-progress", "delivered", "cancelled"] } },
+            { status: "pending", deliveredPrice: { $gt: 0 } },
+        ],
+    }, ["endDate", "id"], limit, 1, "subscriptions-due-for-billing"),
     listByStatus: (status: OrderStatus) => many<Order>("orders", { status }, { orderDate: -1, id: -1 }),
     listAll: () => many<Order>("orders", {}, { orderDate: -1, id: -1 }),
     /** A new order: order, payment, then the agent-list rows, all in one transaction. */
@@ -130,6 +173,17 @@ export const orderRepository = {
             await (await collection("orders")).insertOne({ ...order }, { session });
             await (await collection("payments")).insertOne({ ...payment, createdAt: payment.createdAt ?? order.orderDate }, { session });
             await deliveryRepository.writeScheduleRows(rows, session);
+        });
+    },
+    async saveSubscription(order: Order) {
+        if (order.status === "in-progress" && (order.address.isApproved !== "approved" ||
+            (order.eveningAddress && order.eveningAddress.isApproved !== "approved"))) {
+            throw new AppError("Every delivery address needs approval.", 409, "SUBSCRIPTION_ON_HOLD");
+        }
+        await orderTransaction(async (session) => {
+            await assertSavedAddresses(order, session);
+            await (await collection("orders")).insertOne({ ...order }, { session });
+            await deliveryRepository.writeScheduleRows(deliveryRepository.buildScheduleRowWrites(undefined, order), session);
         });
     },
     async saveOrder(order: Order, options: SaveOptions = {}): Promise<Order> {

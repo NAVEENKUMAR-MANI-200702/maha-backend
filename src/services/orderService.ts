@@ -7,8 +7,10 @@ import {
   DeliveryStatusValue,
   HubLocation,
   Order,
+  OrderHold,
   OrderItem,
   OrderPricingSnapshot,
+  OrderWithHold,
   Payment,
   Product,
   RoutineType,
@@ -22,6 +24,7 @@ import { userRepository } from "../repositories/userRepository";
 import {
   buildBasePriceSnapshot,
   buildDefaultSlotStatus,
+  activateApprovedOrder,
   buildQuantityPriceSnapshot,
   calculateDeliveredMetrics,
   calculateScheduledItemsTotal,
@@ -36,6 +39,7 @@ import {
   businessToday,
   istDayEndMs,
   istDayStartMs,
+  slotCutoffMs,
 } from "../utils/schedule";
 import {
   assertOrderAccess,
@@ -43,6 +47,7 @@ import {
   buildChangeRecord,
   countDeliveries,
   isSlotFixed,
+  openDeliveriesForRequest,
   scheduledTotalOf,
   withScheduledTotal,
 } from "../utils/subscriptionChange";
@@ -58,6 +63,36 @@ import { subscriptionChangeService } from "./subscriptionChangeService";
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 const TOTAL_TOLERANCE = 0.01;
+type HeldPricingQuote = {
+  order: Order;
+  ready: boolean;
+  next?: Order;
+  breakdown?: Record<DeliverySlot, Record<string, { unitPrice: number; deliveries: number }>>;
+  firstDelivery?: { date: string; slot: DeliverySlot };
+};
+
+/** Adds the reason to every subscription on hold. Each address is read once; other orders stay as they are. */
+async function withHolds(orders: Order[], now = Date.now()): Promise<OrderWithHold[]> {
+  const saved = new Map<string, Promise<Address | null>>();
+  const statusOf = async (uid: string, address: Address) => {
+    const key = `${uid}#${address.id}`;
+    if (!saved.has(key)) saved.set(key, userRepository.getAddressById(uid, address.id));
+    return { id: address.id, status: (await saved.get(key))?.isApproved ?? "pending" };
+  };
+  const holdOf = async (order: Order): Promise<OrderHold> => {
+    const open = Object.entries(order.deliveryStatus ?? {}).some(([date, day]) =>
+      (["morning", "evening"] as const).some((slot) =>
+        day[slot]?.status === "pending" && slotCutoffMs(date, slot) > now));
+    if (!open) return { state: "ended" };
+    const addresses = await Promise.all([order.address, ...(order.eveningAddress ? [order.eveningAddress] : [])]
+      .map((address) => statusOf(order.userId, address)));
+    const declined = addresses.find(({ status }) => status === "declined");
+    if (declined) return { state: "declined", addressId: declined.id };
+    return { state: addresses.every(({ status }) => status === "approved") ? "accept" : "waiting" };
+  };
+  return Promise.all(orders.map(async (order) =>
+    order.status === "pending" && order.pricingAcceptanceRequired ? { ...order, hold: await holdOf(order) } : order));
+}
 
 /** Whole number above 0, else null. An empty text is not 0 and not valid. */
 function parseItemCount(value: unknown): number | null {
@@ -73,11 +108,12 @@ function slotsOf(routineType: RoutineType): DeliverySlot[] {
 
 export const orderService = {
   async listMyOrders(uid: string, limit = 20, cursor?: string | null) {
-    return orderRepository.listByUserPaginated(uid, limit, cursor);
+    const page = await orderRepository.listByUserPaginated(uid, limit, cursor);
+    return { ...page, items: await withHolds(page.items) };
   },
 
-  async listAllOrdersForUser(uid: string): Promise<Order[]> {
-    return orderRepository.listAllByUser(uid);
+  async listAllOrdersForUser(uid: string): Promise<OrderWithHold[]> {
+    return withHolds(await orderRepository.listAllByUser(uid));
   },
 
   async listAllOrders(): Promise<Order[]> {
@@ -87,7 +123,7 @@ export const orderService = {
   async listPendingApprovals(): Promise<Order[]> {
     const pendingOrders = await orderRepository.listByStatus("pending");
     const waitingNew = pendingOrders.filter(
-      (order) =>
+      (order) => !order.pricingAcceptanceRequired &&
         order.address?.isApproved === "pending" && order.status === "pending",
     );
     // Running orders whose customer asked for another address that is not approved yet.
@@ -112,19 +148,47 @@ export const orderService = {
       waitingChange.map(async (order) => {
         const waiting = order.pendingAddressChange!;
         const current = await fresh(order.userId, waiting.address.id);
+        // The admin can type another price for this address, as for a subscription on hold.
+        const adminPricingSuggestion = {
+          unitPrice: waiting.price,
+          deliveries: openDeliveriesForRequest(order, new Date()),
+        };
         return current
-          ? { ...order, pendingAddressChange: { ...waiting, address: { ...waiting.address, ...deliveryFieldsOf(current) } } }
+          ? { ...order, adminPricingSuggestion,
+              pendingAddressChange: { ...waiting, address: { ...waiting.address, ...deliveryFieldsOf(current) } } }
           : order;
       }),
     );
-    return [...newOrders, ...requests];
+    const holds = await Promise.all(pendingOrders.filter((order) => order.pricingAcceptanceRequired)
+      .flatMap((order) => [order.address, order.eveningAddress].flatMap((saved) => saved ? [{ order, saved }] : []))
+      .map(async ({ order, saved }) => {
+        const address = await fresh(order.userId, saved.id);
+        if (!address || (address.isApproved ?? "pending") !== "pending") return null;
+        const item = order.orderItems[0];
+        const pricing = address.deliveryPricing ?? await getDeliveryDistance(address);
+        const product = (await productRepository.getByIds([item.productId]))[0];
+        const snapshot = product && buildOrderPricingSnapshot(product, pricing.distanceKm, pricing.center);
+        const quantityKey = item.quantityKey ?? String(item.quantity);
+        const price = snapshot?.quantityPrices[quantityKey];
+        const slots = Object.values(order.deliveryStatus ?? {}).reduce((count, day) => count +
+          (["morning", "evening"] as const).filter((slot) =>
+            day[slot]?.status === "pending" &&
+            (slot === "evening" ? (order.eveningAddress ?? order.address) : order.address).id === address.id,
+          ).length, 0);
+        return {
+          ...order,
+          address: { ...address, isApproved: "pending" as const, deliveryPricing: pricing },
+          adminPricingSuggestion: { unitPrice: price ?? null, deliveries: slots },
+        };
+      }));
+    return [...newOrders, ...requests, ...holds.flatMap((order) => order ? [order] : [])];
   },
 
   async getOrderById(
     orderId: string,
     requesterUid: string,
     requesterRole: UserRole,
-  ): Promise<Order> {
+  ): Promise<OrderWithHold> {
     const order = await orderRepository.getById(orderId);
     if (!order) {
       throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
@@ -136,7 +200,7 @@ export const orderService = {
     ) {
       throw new AppError("Insufficient permissions", 403, "FORBIDDEN");
     }
-    return order;
+    return (await withHolds([order]))[0];
   },
 
   async placeOneTimeOrder(
@@ -274,6 +338,9 @@ export const orderService = {
       address: Order["address"];
       paymentDetails: Omit<Payment, "id" | "paidAt">;
       pricingSnapshot?: OrderPricingSnapshot;
+      eveningAddressId?: string;
+      eveningUnitPrice?: number;
+      approvedPricingAccepted?: boolean;
       schedule?: {
         startDate: string;
         frequency: ScheduleFrequency;
@@ -291,17 +358,17 @@ export const orderService = {
       );
     }
     const sentItem = payload.orderItems[0];
-    const priced = await priceOrder(uid, payload.address.id, [
-      {
-        ...sentItem,
-        quantityKey: sentItem.quantityKey ?? String(sentItem.quantity),
-      },
-    ]);
+    const requestedItem = { ...sentItem, quantityKey: sentItem.quantityKey ?? String(sentItem.quantity) };
+    const quote = await this.quoteSubscriptionPrices(uid, payload.address.id, requestedItem,
+      payload.routineType === "both" ? payload.eveningAddressId : undefined,
+      payload.approvedPricingAccepted === false);
+    const { priced, evening, approved, unitPrice, eveningUnitPrice } = quote;
     const address = priced.address;
-    const pricedItem = priced.items[0];
-    const unitPrice = pricedItem.price;
+    const pricedItem = { ...priced.items[0], price: unitPrice };
     const quantityKey = pricedItem.quantityKey as string;
-    if (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE) {
+    if (approved && (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE ||
+        (evening && (payload.eveningUnitPrice === undefined ||
+          Math.abs(eveningUnitPrice - payload.eveningUnitPrice) > TOTAL_TOLERANCE)))) {
       throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED");
     }
 
@@ -334,16 +401,10 @@ export const orderService = {
       ? generated.periodDays
       : (payload.durationDays ?? 1);
     const activationInput = scheduledStartMs ?? payload.activationDate;
-    const endDate = generated
-      ? istDayEndMs(generated.endDate)
-      : (payload.endDate ??
-      (payload.activationDate !== null
-        ? dayjs(payload.activationDate)
-            .add(durationDays - 1, "day")
-            .valueOf()
-        : address.isApproved === "approved"
-          ? tomorrow.add(durationDays - 1, "day").valueOf()
-          : null));
+    if (!generated && payload.activationDate !== null && businessToday(new Date(payload.activationDate)) < businessToday()) {
+      throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE");
+    }
+    const endDate = generated ? istDayEndMs(generated.endDate) : null;
 
     const initialQuantityKey = quantityKey;
 
@@ -352,16 +413,12 @@ export const orderService = {
       snapshotProduct,
       priced.distanceKm,
       priced.center,
+      address,
+      !approved,
     );
-
-    const payment: Payment = {
-      ...payload.paymentDetails,
-      id: paymentId,
-      userId: uid,
-      paidAt: null,
-      success: false,
-      createdAt: nowIso,
-    };
+    const eveningPricingSnapshot = evening ? buildOrderPricingSnapshot(
+      snapshotProduct, evening.distanceKm, evening.center, evening.address, !approved,
+    ) : undefined;
 
     const order: Order = {
       id: orderId,
@@ -373,9 +430,9 @@ export const orderService = {
       deliveredPrice: 0,
       durationDays,
       orderDate: nowIso,
-      status: address.isApproved === "approved" ? "in-progress" : "pending",
+      status: approved ? "in-progress" : "pending",
       activationDate:
-        address.isApproved === "approved"
+        approved
           ? (activationInput ?? tomorrow.valueOf())
           : null,
       endDate,
@@ -391,7 +448,10 @@ export const orderService = {
       deliveredBy: null,
       address,
       paymentId,
-      paymentDetails: payment,
+      billingFromDeliveries: true,
+      billingMethod: payload.paymentDetails.method,
+      pricingAcceptanceRequired: !approved,
+      ...(evening ? { eveningAddress: evening.address, eveningPricingSnapshot } : {}),
       ...(generated
         ? {
             schedule: {
@@ -444,7 +504,7 @@ export const orderService = {
           statusEntry.evening = buildDefaultSlotStatus(
             qty,
             initialQuantityKey || undefined,
-            initialUnitPrice,
+            eveningUnitPrice,
           );
         }
         if (Object.keys(entry).length > 0) {
@@ -458,12 +518,16 @@ export const orderService = {
     }
 
     const serverTotal = calculateScheduledItemsTotal(order);
+    if (!generated) {
+      const lastDate = Object.keys(order.deliveryDates ?? {}).sort().at(-1);
+      if (lastDate) order.endDate = istDayEndMs(lastDate);
+    }
     if (serverTotal === null) {
       throw new AppError("Invalid delivery schedule", 400, "INVALID_SCHEDULE", {
         reason: "EMPTY_SCHEDULE",
       });
     }
-    if (Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE) {
+    if (approved && Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE) {
       throw new AppError(
         "Schedule changed, please review again",
         409,
@@ -475,10 +539,7 @@ export const orderService = {
     order.orderItems = order.orderItems.map((item, index) =>
       index === 0 ? { ...item, totalPrice: serverTotal } : item,
     );
-    payment.amount = serverTotal;
-
-    // The order, its payment and its agent-list rows are saved in one transaction.
-    await orderRepository.saveOrderAndPayment(order, payment);
+    await orderRepository.saveSubscription(order);
 
     try {
       const customer = await userRepository.getProfileById(uid);
@@ -503,7 +564,7 @@ export const orderService = {
         userToken: customer?.notificationToken,
         title: "Subscription Scheduled 🔁",
         body:
-          order.address.isApproved === "approved"
+          approved
             ? `Your ${productName} subscription is set to start on ${startDateDisplay} for ${routineDisplay}. We'll notify you on each delivery.`
             : `Your ${productName} subscription is under review. We'll notify you once it's approved.`,
         type: "subscription_scheduled",
@@ -517,6 +578,117 @@ export const orderService = {
     return order;
   },
 
+  async quoteSubscriptionPrices(uid: string, addressId: string, item: OrderItem, eveningAddressId?: string, estimateOnly = false) {
+    const [address, eveningAddress] = await Promise.all([
+      userRepository.getAddressById(uid, addressId),
+      eveningAddressId && eveningAddressId !== addressId
+        ? userRepository.getAddressById(uid, eveningAddressId) : null,
+    ]);
+    if (!address || (eveningAddressId && eveningAddressId !== addressId && !eveningAddress)) {
+      throw new AppError("This address no longer exists.", 404, "ADDRESS_NOT_FOUND");
+    }
+    const approved = !estimateOnly && address.isApproved === "approved" && (!eveningAddress || eveningAddress.isApproved === "approved");
+    const mode = approved ? "subscription" : "estimate";
+    const [priced, evening] = await Promise.all([
+      priceOrder(uid, addressId, [item], mode),
+      eveningAddress ? priceOrder(uid, eveningAddress.id, [item], mode) : null,
+    ]);
+    if (approved && (priced.address.isApproved !== "approved" || (evening && evening.address.isApproved !== "approved"))) {
+      throw new AppError("The delivery address changed. Review the subscription again.", 409, "ADDRESS_CHANGED");
+    }
+    return {
+      priced, evening, approved,
+      unitPrice: priced.items[0].price,
+      eveningUnitPrice: evening?.items[0].price ?? priced.items[0].price,
+    };
+  },
+
+  async quoteHeldSubscription(uid: string, orderId: string, now = new Date()): Promise<HeldPricingQuote> {
+    const order = await orderRepository.getById(orderId);
+    if (!order || order.userId !== uid) throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    if (order.status !== "pending" || !order.pricingAcceptanceRequired) {
+      return { order, ready: false };
+    }
+    const [address, evening] = await Promise.all([
+      userRepository.getAddressById(uid, order.address.id),
+      order.eveningAddress ? userRepository.getAddressById(uid, order.eveningAddress.id) : null,
+    ]);
+    const withAddresses = { ...order, address: address ?? order.address, eveningAddress: evening ?? order.eveningAddress };
+    if (address?.isApproved !== "approved" || (order.eveningAddress && evening?.isApproved !== "approved")) {
+      return { order: withAddresses, ready: false };
+    }
+
+    const item = order.orderItems[0];
+    const product = (await productRepository.getByIds([item.productId]))[0];
+    if (!product || product.isOutOfStock || (product.deletedAt && new Date(product.deletedAt) <= now)) {
+      throw new AppError("This item or size is no longer available.", 409, "PRODUCT_NOT_FOUND");
+    }
+    const snapshotFor = async (saved: Address) => {
+      const { distanceKm, center } = saved.deliveryPricing ?? await getDeliveryDistance(saved);
+      return buildOrderPricingSnapshot(product, distanceKm, center, saved);
+    };
+    const [pricingSnapshot, eveningPricingSnapshot] = await Promise.all([
+      snapshotFor(address),
+      evening ? snapshotFor(evening) : undefined,
+    ]);
+    const activated = activateApprovedOrder(withAddresses, address, now).order;
+    let remaining = 0;
+    let firstDelivery: HeldPricingQuote["firstDelivery"];
+    const breakdown = { morning: {} as Record<string, { unitPrice: number; deliveries: number }>,
+      evening: {} as Record<string, { unitPrice: number; deliveries: number }> };
+    for (const [date, day] of Object.entries(activated.deliveryStatus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+      for (const slot of ["morning", "evening"] as const) {
+        const status = day[slot];
+        if (status?.status !== "pending") continue;
+        if (slotCutoffMs(date, slot) <= now.getTime()) {
+          status.status = "not_activated";
+          continue;
+        }
+        const key = status.quantityKey ?? String(item.quantity);
+        const snapshot = slot === "evening" && eveningPricingSnapshot ? eveningPricingSnapshot : pricingSnapshot;
+        const price = snapshot.quantityPrices[key];
+        if (price === undefined) throw new AppError("Delivery is unavailable for this size.", 409, "DELIVERY_UNAVAILABLE");
+        status.unitPrice = price;
+        breakdown[slot][key] ??= { unitPrice: price, deliveries: 0 };
+        breakdown[slot][key].deliveries++;
+        remaining++;
+        firstDelivery ??= { date, slot };
+      }
+    }
+    const totalPrice = calculateScheduledItemsTotal(activated) ?? 0;
+    const unitPrice = pricingSnapshot.quantityPrices[item.quantityKey ?? String(item.quantity)];
+    const next = {
+      ...activated, pricingSnapshot, eveningPricingSnapshot, totalPrice,
+      orderItems: [{ ...item, price: unitPrice ?? item.price, totalPrice }],
+      pricingAcceptanceRequired: false,
+      scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+    };
+    return { order: withAddresses, ready: remaining > 0, next, breakdown, firstDelivery };
+  },
+
+  async acceptSubscriptionPricing(uid: string, orderId: string, quote: string) {
+    return withOrderRetry(async () => {
+      const result = await this.quoteHeldSubscription(uid, orderId);
+      if (result.order.status === "in-progress" && result.order.isRecurring) return result.order;
+      if (!result.ready || !result.next) {
+        throw new AppError("This subscription has no approved deliveries available to confirm.", 409, "SUBSCRIPTION_ON_HOLD");
+      }
+      if (quote !== this.subscriptionQuoteVersion(result)) {
+        throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED");
+      }
+      return orderRepository.saveOrder(result.next, {
+        previous: result.order,
+        requireCurrentAddresses: true,
+      });
+    });
+  },
+
+  subscriptionQuoteVersion(result: HeldPricingQuote): string {
+    return JSON.stringify([result.order.revision ?? 0, result.next?.totalPrice, result.breakdown,
+      result.next?.address.latitude, result.next?.address.longitude,
+      result.next?.eveningAddress?.latitude, result.next?.eveningAddress?.longitude]);
+  },
+
   async markAsDelivered(params: {
     orderId: string;
     delivererId: string;
@@ -528,6 +700,9 @@ export const orderService = {
       if (!order) {
         throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
       }
+      if (order.billingClosedAt || order.status === "pending" || order.status === "cancelled" || order.address?.isApproved !== "approved") {
+        throw new AppError("This order is not active.", 409, "ORDER_NOT_ACTIVE");
+      }
 
       const formattedDate = dayjs(params.dateString).format("YYYY-MM-DD");
       // A delivery moved to another day is not delivered here: that would bill it twice.
@@ -536,6 +711,12 @@ export const orderService = {
       if (requestedSlots.some((slot) => order.deliveryStatus?.[formattedDate]?.[slot]?.movedTo)) {
         throw new AppError("This delivery can no longer be modified.", 409, "SLOT_LOCKED");
       }
+      if (order.billingFromDeliveries && requestedSlots.every(
+        (slot) => order.deliveryStatus?.[formattedDate]?.[slot]?.status === "delivered",
+      )) return { order, updatedOrder: order, isFinalDelivery: false, formattedDate };
+      if (order.billingFromDeliveries && requestedSlots.some(
+        (slot) => order.deliveryStatus?.[formattedDate]?.[slot]?.status !== "pending",
+      )) throw new AppError("No pending delivery for this shift.", 409, "SLOT_LOCKED");
       const deliveredAtIso = dayjs(params.dateString).isValid()
         ? dayjs(params.dateString).toISOString()
         : new Date().toISOString();
@@ -784,6 +965,12 @@ export const orderService = {
         );
       }
 
+      if (order.eveningPricingSnapshot && eligibleSlots.every(({ slot }) => slot === "evening")) {
+        targetUnitPrice = order.eveningPricingSnapshot.quantityPrices[targetQuantityKey];
+        if (targetUnitPrice === undefined) {
+          throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
+        }
+      }
       const originalQuantityKey = String(item?.quantityKey ?? item?.quantity ?? "");
       if (
         targetUnitPrice === undefined &&
@@ -939,6 +1126,9 @@ export const orderService = {
             continue;
           }
 
+          const slotUnitPrice = slot === "evening" && order.eveningPricingSnapshot
+            ? order.eveningPricingSnapshot.quantityPrices[targetQuantityKey] : targetUnitPrice;
+          if (slotUnitPrice === undefined) throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
           const previousQuantity = delivery[slot] ?? 0;
           const previousQuantityKey = String(
             statusEntry?.quantityKey ??
@@ -968,7 +1158,7 @@ export const orderService = {
             status: status ?? "pending",
             quantity: quantityMl,
             quantityKey: targetQuantityKey,
-            unitPrice: targetUnitPrice,
+            unitPrice: slotUnitPrice,
             deliveredBy: statusEntry?.deliveredBy ?? "N/A",
             deliveredAt: statusEntry?.deliveredAt ?? null,
             note: statusEntry?.note ?? "N/A",
@@ -980,7 +1170,7 @@ export const orderService = {
                     fromQuantityKey: previousQuantityKey,
                     toQuantityKey: targetQuantityKey,
                     fromUnitPrice: previousUnitPrice,
-                    toUnitPrice: targetUnitPrice,
+                    toUnitPrice: slotUnitPrice,
                     changedAt: nowIso,
                     changedBy: params.requesterUid,
                   },
@@ -1069,10 +1259,11 @@ export const orderService = {
       }
       assertOrderAccess(order, params.requesterUid, params.requesterRole);
 
+      if (order.billingClosedAt) throw new AppError("The monthly bill is already closed.", 409, "BILL_CLOSED");
       const nowIso = new Date().toISOString();
       const delivered = Number(order.deliveredPrice ?? 0);
       const deliveredTotal = Number.isFinite(delivered) ? Math.round(delivered * 100) / 100 : 0;
-      const reduce = order.isRecurring;
+      const reduce = order.isRecurring && !order.billingFromDeliveries;
       const paid = order.paymentDetails?.success === true;
       const closePayment = reduce && !paid && deliveredTotal <= 0;
       const paymentCancelledAt = closePayment
