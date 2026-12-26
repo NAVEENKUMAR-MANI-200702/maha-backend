@@ -367,6 +367,18 @@ export interface Order {
   pendingAddressChange?: PendingAddressChange;
 }
 
+/**
+ * Why a subscription is on hold. Worked out when a customer's orders are read, never stored:
+ * the address copy in the order stays "pending" until the customer accepts the price.
+ */
+export interface OrderHold {
+  /** Address not approved yet, price to accept, address declined, or no delivery day left. */
+  state: "waiting" | "accept" | "declined" | "ended";
+  /** The declined address. */
+  addressId?: string;
+}
+export type OrderWithHold = Order & { hold?: OrderHold };
+
 export type ChangeType =
   | "skip"
   | "restore"

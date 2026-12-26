@@ -7,8 +7,10 @@ import {
   DeliveryStatusValue,
   HubLocation,
   Order,
+  OrderHold,
   OrderItem,
   OrderPricingSnapshot,
+  OrderWithHold,
   Payment,
   Product,
   RoutineType,
@@ -66,7 +68,31 @@ type HeldPricingQuote = {
   ready: boolean;
   next?: Order;
   breakdown?: Record<DeliverySlot, Record<string, { unitPrice: number; deliveries: number }>>;
+  firstDelivery?: { date: string; slot: DeliverySlot };
 };
+
+/** Adds the reason to every subscription on hold. Each address is read once; other orders stay as they are. */
+async function withHolds(orders: Order[], now = Date.now()): Promise<OrderWithHold[]> {
+  const saved = new Map<string, Promise<Address | null>>();
+  const statusOf = async (uid: string, address: Address) => {
+    const key = `${uid}#${address.id}`;
+    if (!saved.has(key)) saved.set(key, userRepository.getAddressById(uid, address.id));
+    return { id: address.id, status: (await saved.get(key))?.isApproved ?? "pending" };
+  };
+  const holdOf = async (order: Order): Promise<OrderHold> => {
+    const open = Object.entries(order.deliveryStatus ?? {}).some(([date, day]) =>
+      (["morning", "evening"] as const).some((slot) =>
+        day[slot]?.status === "pending" && slotCutoffMs(date, slot) > now));
+    if (!open) return { state: "ended" };
+    const addresses = await Promise.all([order.address, ...(order.eveningAddress ? [order.eveningAddress] : [])]
+      .map((address) => statusOf(order.userId, address)));
+    const declined = addresses.find(({ status }) => status === "declined");
+    if (declined) return { state: "declined", addressId: declined.id };
+    return { state: addresses.every(({ status }) => status === "approved") ? "accept" : "waiting" };
+  };
+  return Promise.all(orders.map(async (order) =>
+    order.status === "pending" && order.pricingAcceptanceRequired ? { ...order, hold: await holdOf(order) } : order));
+}
 
 /** Whole number above 0, else null. An empty text is not 0 and not valid. */
 function parseItemCount(value: unknown): number | null {
@@ -82,11 +108,12 @@ function slotsOf(routineType: RoutineType): DeliverySlot[] {
 
 export const orderService = {
   async listMyOrders(uid: string, limit = 20, cursor?: string | null) {
-    return orderRepository.listByUserPaginated(uid, limit, cursor);
+    const page = await orderRepository.listByUserPaginated(uid, limit, cursor);
+    return { ...page, items: await withHolds(page.items) };
   },
 
-  async listAllOrdersForUser(uid: string): Promise<Order[]> {
-    return orderRepository.listAllByUser(uid);
+  async listAllOrdersForUser(uid: string): Promise<OrderWithHold[]> {
+    return withHolds(await orderRepository.listAllByUser(uid));
   },
 
   async listAllOrders(): Promise<Order[]> {
@@ -161,7 +188,7 @@ export const orderService = {
     orderId: string,
     requesterUid: string,
     requesterRole: UserRole,
-  ): Promise<Order> {
+  ): Promise<OrderWithHold> {
     const order = await orderRepository.getById(orderId);
     if (!order) {
       throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
@@ -173,7 +200,7 @@ export const orderService = {
     ) {
       throw new AppError("Insufficient permissions", 403, "FORBIDDEN");
     }
-    return order;
+    return (await withHolds([order]))[0];
   },
 
   async placeOneTimeOrder(
@@ -606,9 +633,10 @@ export const orderService = {
     ]);
     const activated = activateApprovedOrder(withAddresses, address, now).order;
     let remaining = 0;
+    let firstDelivery: HeldPricingQuote["firstDelivery"];
     const breakdown = { morning: {} as Record<string, { unitPrice: number; deliveries: number }>,
       evening: {} as Record<string, { unitPrice: number; deliveries: number }> };
-    for (const [date, day] of Object.entries(activated.deliveryStatus ?? {})) {
+    for (const [date, day] of Object.entries(activated.deliveryStatus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
       for (const slot of ["morning", "evening"] as const) {
         const status = day[slot];
         if (status?.status !== "pending") continue;
@@ -624,6 +652,7 @@ export const orderService = {
         breakdown[slot][key] ??= { unitPrice: price, deliveries: 0 };
         breakdown[slot][key].deliveries++;
         remaining++;
+        firstDelivery ??= { date, slot };
       }
     }
     const totalPrice = calculateScheduledItemsTotal(activated) ?? 0;
@@ -634,7 +663,7 @@ export const orderService = {
       pricingAcceptanceRequired: false,
       scheduleVersion: (order.scheduleVersion ?? 0) + 1,
     };
-    return { order: withAddresses, ready: remaining > 0, next, breakdown };
+    return { order: withAddresses, ready: remaining > 0, next, breakdown, firstDelivery };
   },
 
   async acceptSubscriptionPricing(uid: string, orderId: string, quote: string) {

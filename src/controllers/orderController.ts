@@ -87,6 +87,7 @@ export const orderController = {
       const result = await orderService.quoteHeldSubscription(req.auth!.uid, String(req.params.orderId));
       res.json({ data: result.ready && result.next ? {
         ready: true, totalPrice: result.next.totalPrice, breakdown: result.breakdown,
+        firstDelivery: result.firstDelivery,
         quote: orderService.subscriptionQuoteVersion(result),
       } : {
         ready: false,
