@@ -17,7 +17,7 @@ import { routeRepository } from "../repositories/routeRepository";
 import { userRepository } from "../repositories/userRepository";
 import { toValidGeoPoint } from "../utils/routeLogistics";
 import {
-  activateApprovedOrder,
+  activateApprovedOrder,  
   ADDRESS_DECLINED_MESSAGE,
   buildQuantityPriceSnapshot,
   calculateScheduledItemsTotal,
