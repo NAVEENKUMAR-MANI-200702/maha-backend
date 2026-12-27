@@ -28,6 +28,7 @@ router.get(
     query: z.object({
       date: z.string().regex(dateRegex),
       slot: z.enum(["morning", "evening"]),
+      routeId: z.string().trim().max(128).optional(),
     }),
   }),
   deliveryController.getPackingSummary,
@@ -43,6 +44,7 @@ router.get(
       limit: z.coerce.number().int().positive().max(30).default(30),
       cursor: z.string().optional(),
       agentId: z.string().trim().max(128).optional(),
+      routeId: z.string().trim().max(128).optional(),
     }),
   }),
   deliveryController.list,

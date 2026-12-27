@@ -19,7 +19,13 @@ export const deliveryController = {
     try {
       const date = String(req.query.date);
       const slot = String(req.query.slot) as DeliverySlot;
-      res.json({ data: await deliveryService.getPackingSummary(date, slot) });
+      const routeId = typeof req.query.routeId === "string" && req.query.routeId.trim()
+        ? req.query.routeId.trim()
+        : undefined;
+      const result = routeId
+        ? await deliveryService.getPackingSummary(date, slot, routeId)
+        : await deliveryService.getPackingSummary(date, slot);
+      res.json({ data: result });
     } catch (error) {
       next(error);
     }
@@ -35,6 +41,9 @@ export const deliveryController = {
       const agentId = typeof req.query.agentId === "string" && req.query.agentId.trim()
         ? req.query.agentId.trim()
         : undefined;
+      const routeId = typeof req.query.routeId === "string" && req.query.routeId.trim()
+        ? req.query.routeId.trim()
+        : undefined;
 
       const result = await deliveryService.listDeliveries({
         date,
@@ -43,6 +52,7 @@ export const deliveryController = {
         limit,
         cursor,
         agentId,
+        routeId,
       });
       res.json({ data: result });
     } catch (error) {

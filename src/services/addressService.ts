@@ -7,12 +7,15 @@ import {
   AddressPriceOverride,
   DeclineReasonCode,
   Order,
+  Route,
 } from "../models/domain";
 import { reviewAddressTransaction } from "../repositories/addressMutationRepository";
 import { productRepository } from "../repositories/productRepository";
 import { DeliveryDistance, getDeliveryDistance } from "./pricingService";
 import { orderRepository } from "../repositories/orderRepository";
+import { routeRepository } from "../repositories/routeRepository";
 import { userRepository } from "../repositories/userRepository";
+import { toValidGeoPoint } from "../utils/routeLogistics";
 import {
   activateApprovedOrder,
   ADDRESS_DECLINED_MESSAGE,
@@ -275,6 +278,7 @@ export const addressService = {
       isDefault: shouldBeDefault,
       isApproved: "pending",
       locationKey: locationKey(addressInput),
+      geoPoint: toValidGeoPoint(addressInput.latitude, addressInput.longitude),
       ...(addressInput.latitude && addressInput.longitude ? { deliveryPricing: await getDeliveryDistance(addressInput) } : {}),
       createdAt: now,
       updatedAt: now,
@@ -328,6 +332,7 @@ export const addressService = {
       ...(area ? { city: area.city, state: area.state, country: area.country } : {}),
       id: addressId,
       locationKey: locationKey(merged),
+      geoPoint: toValidGeoPoint(merged.latitude, merged.longitude),
       isApproved: locationChanged ? "pending" : existing.isApproved,
       ...(locationChanged ? {
         deliveryPricing: merged.latitude && merged.longitude ? await getDeliveryDistance(merged) : undefined,
@@ -678,6 +683,8 @@ export const addressService = {
     litrePrices?: { productId: string; price: number }[];
     declineReasonCode?: DeclineReasonCode | null;
     declineNote?: string | null;
+    routeId?: string | null;
+    deliveryGroupId?: string | null;
     /** The admin who decided; goes into the history of orders with a waiting request. */
     reviewedBy?: { uid: string; name?: string };
   }) {
@@ -790,9 +797,33 @@ export const addressService = {
     const declineNote = isAddressDeclined ? (params.declineNote?.trim() || null) : null;
     const declinedReasonText = formatDeclineMessage(declineReasonCode, declineNote);
 
+    let assignedRoute: Route | null = null;
+    if (isAddressApproved && params.routeId) {
+      assignedRoute = await routeRepository.getRouteById(params.routeId);
+      if (!assignedRoute || !assignedRoute.isActive) {
+        throw new AppError("Selected route does not exist or is archived.", 404, "ROUTE_NOT_FOUND");
+      }
+    }
+    if (isAddressApproved && params.deliveryGroupId) {
+      const grp = await routeRepository.getGroupById(params.deliveryGroupId);
+      if (!grp || !grp.isActive) {
+        throw new AppError("Selected delivery group does not exist.", 404, "GROUP_NOT_FOUND");
+      }
+    }
+
     const updatedAddress: Address = {
       ...address,
       deliveryPricing,
+      geoPoint: toValidGeoPoint(address.latitude, address.longitude),
+      ...(assignedRoute
+        ? {
+            routeId: assignedRoute.id,
+            eveningRouteId: assignedRoute.id,
+            routeAssignedAt: reviewedAt,
+            routeEffectiveFrom: businessToday(new Date(reviewedAt)),
+          }
+        : {}),
+      ...(params.deliveryGroupId !== undefined ? { deliveryGroupId: params.deliveryGroupId } : {}),
       declineReasonCode,
       declineNote,
       approvalHistory: [...(address.approvalHistory ?? []), {
@@ -800,6 +831,7 @@ export const addressService = {
         at: reviewedAt,
         by: params.reviewedBy?.uid ?? "admin",
         pricing: deliveryPricing,
+        ...(assignedRoute ? { routeId: assignedRoute.id, routeCode: assignedRoute.code } : {}),
         ...(isAddressDeclined ? { reasonCode: declineReasonCode, note: declineNote } : {}),
       }],
       isApproved,
@@ -843,6 +875,32 @@ export const addressService = {
     // Address, orders and their agent-list rows are saved together. An order that changed
     // or stopped being pending refuses the whole approval (409).
     await reviewAddressTransaction(userId, updatedAddress, updatedOrders, address);
+
+    // Record authoritative effective-dated route assignment when assigned at approval.
+    if (assignedRoute) {
+      try {
+        const todayIst = businessToday(new Date(reviewedAt));
+        await routeRepository.endOpenAssignments(addressId, "both", todayIst);
+        await routeRepository.insertAssignment({
+          id: randomUUID(),
+          userId,
+          addressId,
+          routeId: assignedRoute.id,
+          routeCode: assignedRoute.code,
+          slotScope: "both",
+          effectiveFrom: todayIst,
+          effectiveTo: null,
+          status: "active",
+          assignedBy: params.reviewedBy?.uid ?? "admin",
+          assignedByName: params.reviewedBy?.name,
+          changeReason: "Assigned during address approval",
+          createdAt: reviewedAt,
+          updatedAt: reviewedAt,
+        });
+      } catch (error) {
+        console.warn("Approval succeeded, but recording routeAssignment failed:", error);
+      }
+    }
 
     // Running orders that wait for this address (D22): each is settled in its own save.
     const { settled: addressChangeOrderIds, results: requestResults } = await settleWaitingRequests(

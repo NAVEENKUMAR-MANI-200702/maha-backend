@@ -71,6 +71,11 @@ export const notificationService = {
     return notificationRepository.countUnread(uid);
   },
 
+  async markRead(uid: string, notificationId: string): Promise<{ updated: boolean }> {
+    const res = await notificationRepository.markRead(uid, notificationId);
+    return { updated: res.matchedCount > 0 };
+  },
+
   async markAllRead(uid: string): Promise<{ updatedCount: number }> {
     const updatedCount = await notificationRepository.markAllRead(uid);
     return { updatedCount };

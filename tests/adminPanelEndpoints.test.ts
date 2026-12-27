@@ -171,6 +171,8 @@ describe("Admin panel v2 backend endpoints", () => {
       catalog: { totalProductsCount: 8, outOfStockProductsCount: 1 },
       people: { totalCustomersCount: 40, totalAgentsCount: 3, blockedUsersCount: 0 },
       revenue: { unpaidAmount: 4200, unpaidCount: 5, paidThisMonthAmount: 18900, paidThisMonthCount: 19 },
+      routes: { totalActive: 8, overCapacityCount: 0, unassignedApprovedCount: 0, invalidCoordinatesCount: 0 },
+      alerts: { totalOpen: 0, criticalCount: 0 },
       recentAuditLogs: [],
     });
 

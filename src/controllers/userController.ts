@@ -1,7 +1,18 @@
 import { NextFunction, Request, Response } from "express";
+import { PublicUser, stripInternalAddressFields } from "../models/domain";
 import { addressService } from "../services/addressService";
 import { auditLogService } from "../services/auditLogService";
 import { userService } from "../services/userService";
+
+function sanitizeForCustomer(user: PublicUser, requesterRole?: string): PublicUser {
+  if (requesterRole === "admin" || requesterRole === "delivery-agent") return user;
+  return {
+    ...user,
+    addresses: Array.isArray(user.addresses)
+      ? user.addresses.map((addr) => stripInternalAddressFields(addr))
+      : user.addresses,
+  };
+}
 
 export const userController = {
   async bootstrap(req: Request, res: Response, next: NextFunction) {
@@ -37,7 +48,7 @@ export const userController = {
   async getMe(req: Request, res: Response, next: NextFunction) {
     try {
       const user = await userService.getMe(req.auth!.uid);
-      res.json({ data: user });
+      res.json({ data: sanitizeForCustomer(user, user.role) });
     } catch (error) {
       next(error);
     }
@@ -86,7 +97,7 @@ export const userController = {
   async getUserById(req: Request, res: Response, next: NextFunction) {
     try {
       const user = await userService.getUserById(String(req.params.userId));
-      res.json({ data: user });
+      res.json({ data: sanitizeForCustomer(user, req.auth!.user?.role) });
     } catch (error) {
       next(error);
     }
@@ -138,7 +149,7 @@ export const userController = {
         address,
         Boolean(setAsDefault),
       );
-      res.status(201).json({ data: user });
+      res.status(201).json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -153,7 +164,7 @@ export const userController = {
         updates,
         Boolean(setAsDefault),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -165,7 +176,7 @@ export const userController = {
         String(req.params.userId),
         String(req.params.addressId),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -177,7 +188,7 @@ export const userController = {
         String(req.params.userId),
         String(req.params.addressId),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -267,6 +278,8 @@ export const userController = {
         litrePrices: req.body.litrePrices,
         declineReasonCode: req.body.declineReasonCode,
         declineNote: req.body.declineNote,
+        routeId: req.body.routeId,
+        deliveryGroupId: req.body.deliveryGroupId,
         reviewedBy: { uid: req.auth!.uid, name: req.auth!.user?.name },
       });
       void auditLogService.record({

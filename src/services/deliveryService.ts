@@ -6,6 +6,8 @@ import {
   DeliverySlot,
   DeliveryStatusValue,
   Order,
+  Route,
+  RouteAssignment,
 } from "../models/domain";
 import { isEligibleScheduleRecord } from "../utils/scheduleEligibility";
 import { deliveryRepository } from "../repositories/deliveryRepository";
@@ -15,7 +17,9 @@ import {
   orderRepository,
   withOrderRetry,
 } from "../repositories/orderRepository";
+import { resolveAssignmentFromList, routeRepository } from "../repositories/routeRepository";
 import { userRepository } from "../repositories/userRepository";
+import { alertService } from "./alertService";
 import {
   calculateDeliveredMetrics,
   calculateScheduledItemsTotal,
@@ -182,17 +186,45 @@ function resolveSlotAgent(
   slotAddress: Address,
   liveAddressMap: Map<string, Address>,
   agentNameMap: Map<string, string>,
-): { assignedAgentId: string | null; assignedAgentName: string | null; isAgentOverride: boolean } {
+  routeMap: Map<string, Route>,
+  assignmentsByAddr: Map<string, RouteAssignment[]>,
+): {
+  assignedAgentId: string | null;
+  assignedAgentName: string | null;
+  isAgentOverride: boolean;
+  routeId: string | null;
+  routeCode: string | null;
+  routeName: string | null;
+  routeColor: string | null;
+} {
   const slotStatus = order.deliveryStatus?.[date]?.[slot];
   const overrideId = slotStatus?.deliveryAgentId ?? null;
   const liveAddr = liveAddressMap.get(`${order.userId}:${slotAddress.id}`);
+  const activeAssignment = resolveAssignmentFromList(assignmentsByAddr.get(slotAddress.id) ?? [], date, slot);
+  const routeId =
+    slotStatus?.routeId ??
+    activeAssignment?.routeId ??
+    (slot === "evening"
+      ? (liveAddr?.eveningRouteId ?? liveAddr?.routeId ?? slotAddress.eveningRouteId ?? slotAddress.routeId ?? null)
+      : (liveAddr?.routeId ?? slotAddress.routeId ?? null));
+  const route = routeId ? routeMap.get(routeId) ?? null : null;
+
+  // 3-level precedence: slot override > route assignedAgentId > legacy defaultDeliveryAgentId
   const defaultId = liveAddr?.defaultDeliveryAgentId ?? slotAddress.defaultDeliveryAgentId ?? null;
-  const assignedAgentId = overrideId || defaultId || null;
+  const assignedAgentId = overrideId || route?.assignedAgentId || defaultId || null;
   const isAgentOverride = Boolean(overrideId);
   const assignedAgentName = assignedAgentId
     ? (agentNameMap.get(assignedAgentId) ?? slotStatus?.deliveryAgentName ?? "Delivery Agent")
     : null;
-  return { assignedAgentId, assignedAgentName, isAgentOverride };
+  return {
+    assignedAgentId,
+    assignedAgentName,
+    isAgentOverride,
+    routeId: route?.id ?? routeId,
+    routeCode: route?.code ?? slotStatus?.routeCode ?? null,
+    routeName: route?.name ?? null,
+    routeColor: route?.color ?? null,
+  };
 }
 
 export const deliveryService = {
@@ -229,6 +261,7 @@ export const deliveryService = {
     limit?: number;
     cursor?: string | null;
     agentId?: string;
+    routeId?: string;
   }) {
     const limit = Math.min(params.limit ?? MAX_BULK_DELIVERIES, MAX_BULK_DELIVERIES);
     const page = await deliveryRepository.listPageByDateAndSlot(
@@ -254,31 +287,55 @@ export const deliveryService = {
         return outcome !== null && outcome !== "not_activated";
       });
 
-    const [liveAddresses, agents] = await Promise.all([
+    const [liveAddresses, agents, routes, assignments] = await Promise.all([
       userRepository.getAddressesByUserIds(ordered.map((o) => o.userId)),
       userRepository.listDeliveryAgents(),
+      routeRepository.listRoutes(true).catch(() => []),
+      routeRepository.listActiveAssignmentsForDate(params.date).catch(() => []),
     ]);
     const liveAddressMap = new Map(liveAddresses.map((addr) => [`${addr.userId}:${addr.id}`, addr]));
     const agentNameMap = new Map(
       agents.map((a) => [a.uid, a.fullName || a.name || a.email || a.uid]),
     );
+    const routeMap = new Map(routes.map((r) => [r.id, r]));
+    const assignmentsByAddr = new Map<string, RouteAssignment[]>();
+    for (const a of assignments) {
+      const list = assignmentsByAddr.get(a.addressId) ?? [];
+      list.push(a);
+      assignmentsByAddr.set(a.addressId, list);
+    }
 
     const enriched = ordered.map((order) => {
       // R12: each slot goes to the address that was current when it closed.
       const slotAddress = addressForSlot(order, params.date, params.slot);
-      const agent = resolveSlotAgent(order, params.date, params.slot, slotAddress, liveAddressMap, agentNameMap);
+      const meta = resolveSlotAgent(
+        order,
+        params.date,
+        params.slot,
+        slotAddress,
+        liveAddressMap,
+        agentNameMap,
+        routeMap,
+        assignmentsByAddr,
+      );
       return {
         ...order,
         address: slotAddress,
-        ...agent,
+        ...meta,
       };
     });
 
-    const filtered = params.agentId
-      ? params.agentId === "unassigned"
-        ? enriched.filter((item) => !item.assignedAgentId)
-        : enriched.filter((item) => item.assignedAgentId === params.agentId)
-      : enriched;
+    let filtered = enriched;
+    if (params.agentId) {
+      filtered = params.agentId === "unassigned"
+        ? filtered.filter((item) => !item.assignedAgentId)
+        : filtered.filter((item) => item.assignedAgentId === params.agentId);
+    }
+    if (params.routeId) {
+      filtered = params.routeId === "unassigned"
+        ? filtered.filter((item) => !item.routeId)
+        : filtered.filter((item) => item.routeId === params.routeId);
+    }
 
     return {
       items: filtered,
@@ -287,18 +344,27 @@ export const deliveryService = {
     };
   },
 
-  async getPackingSummary(date: string, slot: DeliverySlot) {
+  async getPackingSummary(date: string, slot: DeliverySlot, routeId?: string) {
     const entries = await deliveryRepository.listByDateAndSlot(date, slot);
     const eligibleIds = entries.filter(isEligibleScheduleRecord).map((e) => e.orderId);
     const orders = await orderRepository.getByIds(eligibleIds);
-    const [liveAddresses, agents] = await Promise.all([
+    const [liveAddresses, agents, routes, assignments] = await Promise.all([
       userRepository.getAddressesByUserIds(orders.map((o) => o.userId)),
       userRepository.listDeliveryAgents(),
+      routeRepository.listRoutes(true).catch(() => []),
+      routeRepository.listActiveAssignmentsForDate(date).catch(() => []),
     ]);
     const liveAddressMap = new Map(liveAddresses.map((addr) => [`${addr.userId}:${addr.id}`, addr]));
     const agentNameMap = new Map(
       agents.map((a) => [a.uid, a.fullName || a.name || a.email || a.uid]),
     );
+    const routeMap = new Map(routes.map((r) => [r.id, r]));
+    const assignmentsByAddr = new Map<string, RouteAssignment[]>();
+    for (const a of assignments) {
+      const list = assignmentsByAddr.get(a.addressId) ?? [];
+      list.push(a);
+      assignmentsByAddr.set(a.addressId, list);
+    }
 
     const productAgg = new Map<string, {
       productId: string;
@@ -329,20 +395,22 @@ export const deliveryService = {
     for (const order of orders) {
       const outcome = getDeliveryOutcome(order, date, slot);
       if (!outcome || outcome === "not_activated") continue;
-      totalOrders += 1;
-      if (outcome === "pending") totalPending += 1;
-      else if (outcome === "delivered") totalDelivered += 1;
-      else if (outcome === "skipped") totalSkipped += 1;
-
       const slotAddress = addressForSlot(order, date, slot);
-      const { assignedAgentId, assignedAgentName } = resolveSlotAgent(
+      const { assignedAgentId, assignedAgentName, routeId: resolvedRouteId } = resolveSlotAgent(
         order,
         date,
         slot,
         slotAddress,
         liveAddressMap,
         agentNameMap,
+        routeMap,
+        assignmentsByAddr,
       );
+      if (routeId && resolvedRouteId !== routeId) continue;
+      totalOrders += 1;
+      if (outcome === "pending") totalPending += 1;
+      else if (outcome === "delivered") totalDelivered += 1;
+      else if (outcome === "skipped") totalSkipped += 1;
       const agentKey = assignedAgentId ?? "__unassigned__";
       const existingAgent = agentAgg.get(agentKey) ?? {
         agentId: assignedAgentId,
@@ -498,6 +566,20 @@ export const deliveryService = {
     }
 
     const orders = await orderRepository.getByIds(ids);
+    const [liveAddresses, routes, assignments] = await Promise.all([
+      userRepository.getAddressesByUserIds(orders.map((o) => o.userId)).catch(() => []),
+      routeRepository.listRoutes(true).catch(() => []),
+      routeRepository.listActiveAssignmentsForDate(params.date).catch(() => []),
+    ]);
+    const liveAddrMap = new Map(liveAddresses.map((a) => [`${a.userId}:${a.id}`, a]));
+    const routeMap = new Map(routes.map((r) => [r.id, r]));
+    const assignByAddr = new Map<string, RouteAssignment[]>();
+    for (const a of assignments) {
+      const list = assignByAddr.get(a.addressId) ?? [];
+      list.push(a);
+      assignByAddr.set(a.addressId, list);
+    }
+
     const nowIso = new Date().toISOString();
     const updatedOrders = await updateEachOrder(orders, async (order) => {
       if (order.billingClosedAt || getDeliveryOutcome(order, params.date, params.slot) !== "pending") {
@@ -509,6 +591,13 @@ export const deliveryService = {
       const currentStatusMap = order.deliveryStatus ?? {};
       const currentDateStatuses = currentStatusMap[params.date] ?? {};
       const previousStatus = currentDateStatuses[params.slot];
+      const slotAddr = addressForSlot(order, params.date, params.slot);
+      const liveAddr = liveAddrMap.get(`${order.userId}:${slotAddr.id}`);
+      const activeAssign = resolveAssignmentFromList(assignByAddr.get(slotAddr.id) ?? [], params.date, params.slot);
+      const snapRouteId =
+        previousStatus?.routeId ?? activeAssign?.routeId ?? liveAddr?.routeId ?? slotAddr.routeId ?? null;
+      const snapRouteCode =
+        previousStatus?.routeCode ?? (snapRouteId ? routeMap.get(snapRouteId)?.code ?? null : null);
 
       const nextSlotStatus: DeliveryStatusValue = {
         ...(previousStatus?.deliveryAgentId !== undefined
@@ -526,6 +615,8 @@ export const deliveryService = {
           ? { unitPrice: previousStatus.unitPrice }
           : {}),
         deliveredBy: params.agentName || params.agentId,
+        deliveredByUid: params.agentId,
+        ...(snapRouteId ? { routeId: snapRouteId, routeCode: snapRouteCode } : {}),
         deliveredAt: nowIso,
         note:
           params.outcome === "delivered"
@@ -611,9 +702,20 @@ export const deliveryService = {
       skipReason: params.skipReason,
     });
 
+    const conflictIds = ids.filter((id) => !updatedIds.includes(id));
+    if (conflictIds.length > 0 && params.outcome === "delivered") {
+      void alertService.emit({
+        type: "delivery.duplicate_attempt",
+        severity: "info",
+        title: `${conflictIds.length} duplicate/conflicting delivery attempt(s)`,
+        body: `Slot ${params.date} (${params.slot}): orders ${conflictIds.slice(0, 5).join(", ")} were already updated or locked.`,
+        dedupeKey: `delivery.duplicate:${params.date}:${params.slot}`,
+      });
+    }
+
     return {
       updatedIds,
-      conflictIds: ids.filter((id) => !updatedIds.includes(id)),
+      conflictIds,
     };
   },
 
@@ -740,9 +842,11 @@ export const deliveryService = {
       outcome: "restored",
     });
 
+    const conflictIds = ids.filter((id) => !updatedIds.includes(id));
+
     return {
       updatedIds,
-      conflictIds: ids.filter((id) => !updatedIds.includes(id)),
+      conflictIds,
     };
   },
 
@@ -837,9 +941,11 @@ export const deliveryService = {
       outcome: "delivery-corrected",
     });
 
+    const conflictIds = ids.filter((id) => !updatedIds.includes(id));
+
     return {
       updatedIds,
-      conflictIds: ids.filter((id) => !updatedIds.includes(id)),
+      conflictIds,
     };
   },
 };

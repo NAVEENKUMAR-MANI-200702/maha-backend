@@ -20,6 +20,15 @@ export const notificationController = {
     }
   },
 
+  async markRead(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await notificationService.markRead(req.auth!.uid, String(req.params.notificationId));
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async markAllRead(req: Request, res: Response, next: NextFunction) {
     try {
       const result = await notificationService.markAllRead(req.auth!.uid);

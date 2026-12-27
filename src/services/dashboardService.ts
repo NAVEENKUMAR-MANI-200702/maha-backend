@@ -3,8 +3,10 @@ import { paymentRepository } from "../repositories/paymentRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import { businessToday } from "../utils/schedule";
+import { alertService } from "./alertService";
 import { auditLogService } from "./auditLogService";
 import { deliveryService } from "./deliveryService";
+import { routeService } from "./routeService";
 
 function toIstMonth(iso: string | undefined | null): string {
   if (!iso) return "";
@@ -32,6 +34,8 @@ export const dashboardService = {
       allUsers,
       allPayments,
       recentAuditLogs,
+      routesSummary,
+      alertCounts,
     ] = await Promise.all([
       deliveryService.getDeliveryStats(date, "morning"),
       deliveryService.getDeliveryStats(date, "evening"),
@@ -43,6 +47,12 @@ export const dashboardService = {
       userRepository.listAllUsers(),
       paymentRepository.listAll(),
       auditLogService.listRecent(6),
+      routeService.listRoutesSummary({ date }).catch(() => ({
+        routes: [],
+        unassignedApprovedCount: 0,
+        invalidCoordinatesCount: 0,
+      })),
+      alertService.countOpen().catch(() => ({ total: 0, critical: 0 })),
     ]);
 
     const activeProducts = allProducts.filter(
@@ -115,6 +125,16 @@ export const dashboardService = {
         unpaidCount: unpaidPayments.length,
         paidThisMonthAmount,
         paidThisMonthCount: paidThisMonth.length,
+      },
+      routes: {
+        totalActive: routesSummary.routes.length,
+        overCapacityCount: routesSummary.routes.filter((r) => r.workload.loadStatus === "over_capacity").length,
+        unassignedApprovedCount: routesSummary.unassignedApprovedCount,
+        invalidCoordinatesCount: routesSummary.invalidCoordinatesCount,
+      },
+      alerts: {
+        totalOpen: alertCounts.total,
+        criticalCount: alertCounts.critical,
       },
       recentAuditLogs,
     };

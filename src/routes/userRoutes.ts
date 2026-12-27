@@ -254,6 +254,8 @@ router.post(
         .enum(["outside_zone", "incomplete_address", "duplicate_request", "unreachable_location", "other"])
         .optional(),
       declineNote: z.string().trim().max(400).optional(),
+      routeId: z.string().min(1).max(128).nullable().optional(),
+      deliveryGroupId: z.string().min(1).max(128).nullable().optional(),
       litrePrices: z.array(z.object({
         productId: z.string().min(1).max(128),
         price: z.number().nonnegative().max(1000000)
