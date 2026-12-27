@@ -1,11 +1,17 @@
 import { Router } from "express";
+import auditLogRoutes from "./auditLogRoutes";
 import authRoutes from "./authRoutes";
 import configRoutes from "./configRoutes";
+import dashboardRoutes from "./dashboardRoutes";
 import deliveryRoutes from "./deliveryRoutes";
 import notificationRoutes from "./notificationRoutes";
+import { alertRoutes, deliveryGroupRoutes, dispatchRoutes } from "./logisticsRoutes";
+import { analyticsRoutes, inventoryRoutes, operationsRoutes, packagingRoutes } from "./operationsRoutes";
+import { financeRoutes, forecastRoutes, procurementRoutes, vehicleRoutes } from "./phase3Routes";
 import orderRoutes from "./orderRoutes";
 import paymentRoutes from "./paymentRoutes";
 import productRoutes from "./productRoutes";
+import routeRoutes from "./routeRoutes";
 import userRoutes from "./userRoutes";
 import webhookRoutes from "./webhookRoutes";
 
@@ -19,6 +25,20 @@ router.use("/deliveries", deliveryRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/config", configRoutes);
+router.use("/dashboard", dashboardRoutes);
+router.use("/audit-logs", auditLogRoutes);
+router.use("/routes", routeRoutes);
+router.use("/delivery-groups", deliveryGroupRoutes);
+router.use("/dispatches", dispatchRoutes);
+router.use("/alerts", alertRoutes);
+router.use("/operations", operationsRoutes);
+router.use("/inventory", inventoryRoutes);
+router.use("/packaging", packagingRoutes);
+router.use("/analytics", analyticsRoutes);
+router.use("/forecast", forecastRoutes);
+router.use("/vehicles", vehicleRoutes);
+router.use("/procurement", procurementRoutes);
+router.use("/finance", financeRoutes);
 router.use("/webhooks", webhookRoutes);
 
 export default router;

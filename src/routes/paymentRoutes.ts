@@ -24,6 +24,8 @@ router.post(
     body: z.object({
       orderId: z.string().min(1),
       userId: z.string().min(1),
+      method: z.enum(["cash", "upi", "bank", "card", "cod", "other"]).optional(),
+      referenceNote: z.string().trim().max(300).optional(),
     }),
   }),
   paymentController.markAsPaid,

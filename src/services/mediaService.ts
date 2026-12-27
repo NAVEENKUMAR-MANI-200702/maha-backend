@@ -19,6 +19,12 @@ function getMediaBucket(): string {
   return (process.env.MEDIA_S3_BUCKET ?? env.MEDIA_S3_BUCKET ?? "").trim();
 }
 
+function getMediaPublicBaseUrl(): string {
+  return (process.env.MEDIA_PUBLIC_BASE_URL ?? env.MEDIA_PUBLIC_BASE_URL ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+}
+
 function getS3Client(): S3Client {
   const region = (process.env.AWS_REGION ?? env.AWS_REGION).trim() || "ap-south-1";
   if (!cachedClient || cachedRegion !== region) {
@@ -176,6 +182,50 @@ export const mediaService = {
         error instanceof Error ? error.message : String(error),
       );
     }
+  },
+
+  async uploadProductImage(imageDataUri: string): Promise<{
+    key: string;
+    url: string;
+    previewUrl: string;
+  }> {
+    const bucket = getMediaBucket();
+    if (!bucket) {
+      throw new AppError(
+        "Media storage is not configured on this server. Paste an image URL instead.",
+        503,
+        "MEDIA_STORAGE_UNAVAILABLE",
+      );
+    }
+
+    const { buffer, contentType, ext } = parseImageDataUri(imageDataUri);
+    const region = (process.env.AWS_REGION ?? env.AWS_REGION).trim() || "ap-south-1";
+    const key = `products/${randomUUID()}.${ext}`;
+
+    await getS3Client().send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: buffer,
+        ContentType: contentType,
+        ServerSideEncryption: "AES256",
+        CacheControl: "public, max-age=31536000, immutable",
+      }),
+    );
+
+    const publicBase = getMediaPublicBaseUrl();
+    const publicUrl = publicBase
+      ? `${publicBase}/${key}`
+      : `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+    const previewUrl = publicBase
+      ? publicUrl
+      : await getSignedUrl(
+          getS3Client(),
+          new GetObjectCommand({ Bucket: bucket, Key: key }),
+          { expiresIn: SIGNED_URL_EXPIRES_SECONDS },
+        );
+
+    return { key, url: publicUrl, previewUrl };
   },
 
   isSignedUrlForKey(url: string, key?: string | null): boolean {

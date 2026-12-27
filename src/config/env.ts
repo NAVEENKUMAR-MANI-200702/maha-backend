@@ -35,6 +35,11 @@ const envSchema = z.object({
   OTP_HMAC_SECRET: z.string().optional(),
   AUTH_TOKEN_SECRET: z.string().optional(),
   MEDIA_S3_BUCKET: z.string().trim().optional(),
+  MEDIA_PUBLIC_BASE_URL: z.string().trim().optional(),
+  // Optional self-hosted routing adapters (disabled by default; never auto-calls public demo servers).
+  OSRM_BASE_URL: z.string().trim().optional(),
+  VROOM_BASE_URL: z.string().trim().optional(),
+  ALLOW_PUBLIC_ROUTING_SERVERS: z.enum(["true", "false"]).default("false"),
 });
 
 const parsed = envSchema.safeParse(process.env);

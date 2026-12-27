@@ -1,6 +1,18 @@
 import { NextFunction, Request, Response } from "express";
+import { PublicUser, stripInternalAddressFields } from "../models/domain";
 import { addressService } from "../services/addressService";
+import { auditLogService } from "../services/auditLogService";
 import { userService } from "../services/userService";
+
+function sanitizeForCustomer(user: PublicUser, requesterRole?: string): PublicUser {
+  if (requesterRole === "admin" || requesterRole === "delivery-agent") return user;
+  return {
+    ...user,
+    addresses: Array.isArray(user.addresses)
+      ? user.addresses.map((addr) => stripInternalAddressFields(addr))
+      : user.addresses,
+  };
+}
 
 export const userController = {
   async bootstrap(req: Request, res: Response, next: NextFunction) {
@@ -36,7 +48,7 @@ export const userController = {
   async getMe(req: Request, res: Response, next: NextFunction) {
     try {
       const user = await userService.getMe(req.auth!.uid);
-      res.json({ data: user });
+      res.json({ data: sanitizeForCustomer(user, user.role) });
     } catch (error) {
       next(error);
     }
@@ -85,7 +97,7 @@ export const userController = {
   async getUserById(req: Request, res: Response, next: NextFunction) {
     try {
       const user = await userService.getUserById(String(req.params.userId));
-      res.json({ data: user });
+      res.json({ data: sanitizeForCustomer(user, req.auth!.user?.role) });
     } catch (error) {
       next(error);
     }
@@ -93,10 +105,17 @@ export const userController = {
 
   async updateRole(req: Request, res: Response, next: NextFunction) {
     try {
-      const user = await userService.updateUserRole(
-        String(req.params.userId),
-        req.body.role,
-      );
+      const userId = String(req.params.userId);
+      const user = await userService.updateUserRole(userId, req.body.role);
+      void auditLogService.record({
+        action: "user.role_updated",
+        entityType: "user",
+        entityId: userId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Changed role of ${user.fullName || user.name || userId} to "${req.body.role}"`,
+        meta: { role: req.body.role },
+      });
       res.json({ data: user });
     } catch (error) {
       next(error);
@@ -105,10 +124,17 @@ export const userController = {
 
   async blockUser(req: Request, res: Response, next: NextFunction) {
     try {
-      const user = await userService.blockUser(
-        String(req.params.userId),
-        req.body.block,
-      );
+      const userId = String(req.params.userId);
+      const user = await userService.blockUser(userId, req.body.block);
+      void auditLogService.record({
+        action: req.body.block ? "user.blocked" : "user.unblocked",
+        entityType: "user",
+        entityId: userId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `${req.body.block ? "Blocked" : "Unblocked"} user ${user.fullName || user.name || userId}`,
+        meta: { isBlocked: Boolean(req.body.block) },
+      });
       res.json({ data: user });
     } catch (error) {
       next(error);
@@ -123,7 +149,7 @@ export const userController = {
         address,
         Boolean(setAsDefault),
       );
-      res.status(201).json({ data: user });
+      res.status(201).json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -138,7 +164,7 @@ export const userController = {
         updates,
         Boolean(setAsDefault),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -150,7 +176,7 @@ export const userController = {
         String(req.params.userId),
         String(req.params.addressId),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -162,7 +188,7 @@ export const userController = {
         String(req.params.userId),
         String(req.params.addressId),
       );
-      res.json({ data: user });
+      res.json({ data: user ? sanitizeForCustomer(user, req.auth!.user?.role) : user });
     } catch (error) {
       next(error);
     }
@@ -182,16 +208,94 @@ export const userController = {
     }
   },
 
+  async updateAddressPricing(req: Request, res: Response, next: NextFunction) {
+    try {
+      const userId = String(req.params.userId);
+      const addressId = String(req.params.addressId);
+      const result = await addressService.updateApprovedAddressPricing({
+        userId,
+        addressId,
+        litrePrices: req.body.litrePrices,
+        effectiveDate: req.body.effectiveDate,
+        reviewedBy: { uid: req.auth!.uid, name: req.auth!.user?.name },
+      });
+      void auditLogService.record({
+        action: "address.pricing_updated",
+        entityType: "address",
+        entityId: addressId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `Updated future-only pricing for address "${result.address.customName}" from ${result.effectiveDate} (${result.updatedOrderCount} orders, ${result.updatedSlotCount} slots)`,
+        meta: {
+          userId,
+          effectiveDate: result.effectiveDate,
+          updatedOrderCount: result.updatedOrderCount,
+          updatedSlotCount: result.updatedSlotCount,
+        },
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async assignAddressAgent(req: Request, res: Response, next: NextFunction) {
+    try {
+      const userId = String(req.params.userId);
+      const addressId = String(req.params.addressId);
+      const result = await addressService.assignDefaultAgent({
+        userId,
+        addressId,
+        agentId: req.body.agentId,
+      });
+      void auditLogService.record({
+        action: "address.agent_assigned",
+        entityType: "address",
+        entityId: addressId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: result.agentName
+          ? `Assigned default agent "${result.agentName}" to address "${result.address.customName}"`
+          : `Cleared default delivery agent for address "${result.address.customName}"`,
+        meta: { userId, agentId: req.body.agentId },
+      });
+      res.json({ data: result });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   async reviewAddressApproval(req: Request, res: Response, next: NextFunction) {
     try {
+      const userId = String(req.params.userId);
+      const addressId = String(req.params.addressId);
       const result = await addressService.reviewAddressApproval({
-        userId: String(req.params.userId),
-        addressId: String(req.params.addressId),
+        userId,
+        addressId,
         isApproved: req.body.isApproved,
         orderIds: req.body.orderIds ?? [],
         overrides: req.body.overrides,
         litrePrices: req.body.litrePrices,
+        declineReasonCode: req.body.declineReasonCode,
+        declineNote: req.body.declineNote,
+        routeId: req.body.routeId,
+        deliveryGroupId: req.body.deliveryGroupId,
         reviewedBy: { uid: req.auth!.uid, name: req.auth!.user?.name },
+      });
+      void auditLogService.record({
+        action: `address.${req.body.isApproved}`,
+        entityType: "address",
+        entityId: addressId,
+        actorUid: req.auth!.uid,
+        actorName: req.auth!.user?.name || req.auth!.email || req.auth!.uid,
+        summary: `${req.body.isApproved === "approved" ? "Approved" : req.body.isApproved === "declined" ? "Declined" : "Updated"} address "${result.address.customName}" (${result.processedOrderIds.length} orders)`,
+        meta: {
+          userId,
+          status: req.body.isApproved,
+          processedOrderIds: result.processedOrderIds,
+          addressChangeOrderIds: result.addressChangeOrderIds,
+          ...(req.body.declineReasonCode ? { declineReasonCode: req.body.declineReasonCode } : {}),
+        },
       });
       res.json({ data: result });
     } catch (error) {
