@@ -5,7 +5,6 @@ import {
   Address,
   DeliverySlot,
   DeliveryStatusValue,
-  HubLocation,
   Order,
   OrderHold,
   OrderItem,
@@ -17,22 +16,19 @@ import {
   ScheduleFrequency,
   UserRole,
 } from "../models/domain";
-import { configRepository } from "../repositories/configRepository";
 import { orderRepository, withOrderRetry } from "../repositories/orderRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
-  buildBasePriceSnapshot,
   buildDefaultSlotStatus,
   activateApprovedOrder,
-  buildQuantityPriceSnapshot,
   calculateDeliveredMetrics,
   calculateScheduledItemsTotal,
   deliveryFieldsOf,
   generateAvailableDates,
   isDeliveryPlanComplete,
   parseQuantityToMl,
-  resolveProductQuantityPrice,
+  priceFromList,
 } from "../utils/pricing";
 import {
   buildSchedule,
@@ -59,12 +55,23 @@ import {
   buildOrderPricingSnapshot,
   getDeliveryDistance,
   priceOrder,
+  priceSizeForOrder,
   snapshotCenter,
 } from "./pricingService";
 import { subscriptionChangeService } from "./subscriptionChangeService";
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 const TOTAL_TOLERANCE = 0.01;
+
+/** Every size an order uses: its own, that of the evening and those of single deliveries. */
+const sizesOfOrder = (order: Order): string[] => {
+  const item = order.orderItems[0];
+  return [...new Set([
+    item.quantityKey ?? String(item.quantity),
+    order.eveningQuantityKey,
+    ...Object.values(order.deliveryStatus ?? {}).flatMap((day) => [day.morning?.quantityKey, day.evening?.quantityKey]),
+  ].filter((size): size is string => Boolean(size)))];
+};
 type HeldPricingQuote = {
   order: Order;
   ready: boolean;
@@ -157,7 +164,7 @@ export const orderService = {
           deliveries: open.length,
           sizes: countBySize(order, open).map((line) => ({
             ...line,
-            unitPrice: waiting.pricingSnapshot?.quantityPrices[line.quantityKey] ??
+            unitPrice: priceFromList(waiting.pricingSnapshot?.quantityPrices, line.quantityKey) ??
               orderUnitPrice(order, line.quantityKey, waiting.slot),
           })),
         };
@@ -175,7 +182,9 @@ export const orderService = {
         const item = order.orderItems[0];
         const pricing = address.deliveryPricing ?? await getDeliveryDistance(address);
         const product = (await productRepository.getByIds([item.productId]))[0];
-        const snapshot = product && buildOrderPricingSnapshot(product, pricing.distanceKm, pricing.center);
+        const snapshot = product && buildOrderPricingSnapshot(
+          product, pricing.distanceKm, pricing.center, undefined, false, sizesOfOrder(order),
+        );
         const quantityKey = item.quantityKey ?? String(item.quantity);
         const price = snapshot?.quantityPrices[quantityKey];
         const slots = Object.entries(order.deliveryStatus ?? {}).flatMap(([date, day]) =>
@@ -432,9 +441,10 @@ export const orderService = {
       priced.center,
       address,
       !approved,
+      evening || !eveningQuantityKey ? [quantityKey] : [quantityKey, eveningQuantityKey],
     );
     const eveningPricingSnapshot = evening ? buildOrderPricingSnapshot(
-      snapshotProduct, evening.distanceKm, evening.center, evening.address, !approved,
+      snapshotProduct, evening.distanceKm, evening.center, evening.address, !approved, [eveningQuantityKey ?? quantityKey],
     ) : undefined;
 
     const order: Order = {
@@ -650,7 +660,7 @@ export const orderService = {
     }
     const snapshotFor = async (saved: Address) => {
       const { distanceKm, center } = saved.deliveryPricing ?? await getDeliveryDistance(saved);
-      return buildOrderPricingSnapshot(product, distanceKm, center, saved);
+      return buildOrderPricingSnapshot(product, distanceKm, center, saved, false, sizesOfOrder(order));
     };
     const [pricingSnapshot, eveningPricingSnapshot] = await Promise.all([
       snapshotFor(address),
@@ -991,7 +1001,7 @@ export const orderService = {
       }
 
       if (order.eveningPricingSnapshot && eligibleSlots.every(({ slot }) => slot === "evening")) {
-        targetUnitPrice = order.eveningPricingSnapshot.quantityPrices[targetQuantityKey];
+        targetUnitPrice = priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey);
         if (targetUnitPrice === undefined) {
           throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
         }
@@ -1006,109 +1016,9 @@ export const orderService = {
       }
 
       if (targetUnitPrice === undefined) {
-        const productId = item?.productId;
-        if (!productId) {
-          throw new AppError(
-            "The product for this subscription could not be found.",
-            404,
-            "PRODUCT_NOT_FOUND",
-          );
-        }
-
-        const productData = await productRepository.getById(productId);
-        if (!productData?.quantities?.[targetQuantityKey]) {
-          throw new AppError(
-            `The ${targetQuantityKey} size is no longer available for this product.`,
-            400,
-            "QUANTITY_UNAVAILABLE",
-          );
-        }
-
-        // The stored distance is used when there is one. Otherwise it is worked out
-        // from the address in the same place as for new orders.
-        let pricingDistanceKm = updatedPricingSnapshot?.distanceKm ?? null;
-        let currentCenter: HubLocation | null = null;
-        if (pricingDistanceKm === null) {
-          try {
-            const located = await getDeliveryDistance(order.address);
-            pricingDistanceKm = located.distanceKm;
-            currentCenter = located.center;
-          } catch (error) {
-            if (error instanceof AppError && error.code === "ADDRESS_LOCATION_REQUIRED") {
-              throw new AppError(
-                "This older subscription has no saved delivery distance. Update its address location before changing quantity.",
-                400,
-                "MISSING_LOCATION",
-              );
-            }
-            throw error;
-          }
-        } else {
-          // A missing center must not break a size change when the distance is stored.
-          currentCenter = await configRepository.getHubLocation();
-        }
-        const highestPriceKm = currentCenter?.highestPriceKm ?? null;
-
-        const resolvedPrice = resolveProductQuantityPrice(
-          productData,
-          targetQuantityKey,
-          pricingDistanceKm,
-          highestPriceKm,
-        );
-        if (resolvedPrice.price === null) {
-          throw new AppError(
-            `No ${targetQuantityKey} price is configured for this delivery distance.`,
-            400,
-            "PRICE_NOT_CONFIGURED",
-          );
-        }
-
-        const currentCatalogPrices = buildQuantityPriceSnapshot(
-          productData,
-          pricingDistanceKm,
-          highestPriceKm,
-        );
-        const currentBasePrices = buildBasePriceSnapshot(
-          productData,
-          pricingDistanceKm,
-          highestPriceKm,
-        );
-        const savedPrices = updatedPricingSnapshot?.quantityPrices ?? {};
-        const originalPriceStored =
-          Boolean(originalQuantityKey) && Number.isFinite(Number(item?.price));
-        // A base price is written only for sizes priced now, never for a size whose price was already stored.
-        const basePricesPricedNow = Object.fromEntries(
-          Object.entries(currentBasePrices).filter(
-            ([key]) =>
-              !(key in savedPrices) && !(originalPriceStored && key === originalQuantityKey),
-          ),
-        );
-        const mergedBasePrices = {
-          ...(updatedPricingSnapshot?.basePrices ?? {}),
-          ...basePricesPricedNow,
-        };
-        updatedPricingSnapshot = {
-          ...updatedPricingSnapshot,
-          distanceKm: pricingDistanceKm,
-          quantityPrices: {
-            ...currentCatalogPrices,
-            ...savedPrices,
-            ...(originalPriceStored
-              ? { [originalQuantityKey]: Number(item?.price ?? 0) }
-              : {}),
-            [targetQuantityKey]: resolvedPrice.price,
-          },
-          ...(Object.keys(mergedBasePrices).length > 0
-            ? { basePrices: mergedBasePrices }
-            : {}),
-          highestPriceKm: updatedPricingSnapshot?.highestPriceKm ?? highestPriceKm,
-          ...(updatedPricingSnapshot?.center
-            ? { center: updatedPricingSnapshot.center }
-            : currentCenter
-              ? { center: snapshotCenter(currentCenter) }
-              : {}),
-        };
-        targetUnitPrice = resolvedPrice.price;
+        const priced = await priceSizeForOrder(order, targetQuantityKey);
+        updatedPricingSnapshot = priced.pricingSnapshot;
+        targetUnitPrice = priced.unitPrice;
       }
 
       if (!Number.isFinite(targetUnitPrice) || quantityMl <= 0) {
@@ -1152,7 +1062,7 @@ export const orderService = {
           }
 
           const slotUnitPrice = slot === "evening" && order.eveningPricingSnapshot
-            ? order.eveningPricingSnapshot.quantityPrices[targetQuantityKey] : targetUnitPrice;
+            ? priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey) : targetUnitPrice;
           if (slotUnitPrice === undefined) throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
           const previousQuantity = delivery[slot] ?? 0;
           const previousQuantityKey = String(

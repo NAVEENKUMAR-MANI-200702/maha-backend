@@ -220,6 +220,7 @@ const slotList = z
   .min(1)
   .max(2)
   .refine((list) => new Set(list).size === list.length);
+const sizeText = z.string().min(1).max(64);
 const planChangeSchema = z
   .object({
     type: z.literal("plan"),
@@ -233,8 +234,14 @@ const planChangeSchema = z
       .optional(),
     dates: z.array(dateText).min(1).max(31).optional(),
     routineType: z.enum(["morning", "evening", "both"]).optional(),
+    // The size of all remaining deliveries, for each time of day that gets another one.
+    quantities: z
+      .object({ morning: sizeText.optional(), evening: sizeText.optional() })
+      .refine((sizes) => sizes.morning !== undefined || sizes.evening !== undefined)
+      .optional(),
   })
-  .refine((change) => change.frequency !== undefined || change.routineType !== undefined);
+  .refine((change) =>
+    change.frequency !== undefined || change.routineType !== undefined || change.quantities !== undefined);
 const dayChangeSchema = z.union([
   planChangeSchema,
   z.object({ type: z.literal("address"), addressId: z.string().min(1).max(128) }),

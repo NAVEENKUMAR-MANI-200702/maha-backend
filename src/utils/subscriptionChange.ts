@@ -44,7 +44,7 @@ export type SingleDayChange =
   | { type: "add"; date: string; slots: DeliverySlot[] }
   | { type: "move"; fromDate: string; toDate: string; slots: DeliverySlot[] };
 
-/** Frequency and/or time slot from `fromDate` to the end of the month (R10). One of the two is needed. */
+/** Frequency, time slot and/or size from `fromDate` to the end of the month (R10). One of them is needed. */
 export interface PlanChange {
   type: "plan";
   fromDate: string;
@@ -52,6 +52,8 @@ export interface PlanChange {
   weekdays?: number[];
   dates?: string[];
   routineType?: RoutineType;
+  /** The new size of all remaining deliveries, for each time of day that gets another one. */
+  quantities?: Partial<Record<DeliverySlot, string>>;
 }
 
 /** The delivery address of the order changes to one of the customer's saved addresses (R11-R14). */
@@ -85,6 +87,20 @@ export interface ChangeSummary {
   firstSlot?: DeliverySlot;
   /** Address change: the address waits for an admin; nothing is applied yet. */
   needsApproval?: boolean;
+  /** Plan change with a new size: what changes for each time of day. */
+  quantities?: SlotQuantityChange[];
+}
+
+export interface SlotQuantityChange {
+  slot: DeliverySlot;
+  /** The size until now, several ones as "500 ml / 1 litre". Missing for a new time of day. */
+  before?: string;
+  after: string;
+  /** The price of one delivery; missing when the deliveries had different ones. */
+  priceBefore?: number;
+  priceAfter?: number;
+  /** How many deliveries to come have the new size. */
+  deliveries: number;
 }
 
 export interface ApplyOptions {
@@ -585,9 +601,128 @@ export interface PlanResult {
   order: Order;
   summary: ChangeSummary;
   changed: boolean;
-  /** Short texts for the history, like "daily, morning". */
+  /** Short texts for the history, like "daily, morning" or "evening 500 ml". */
   planBefore: string;
   planAfter: string;
+}
+
+/**
+ * The order with the chosen sizes: as the plan for deliveries created later, and in every
+ * delivery of that time of day from `fromDate` that is not fixed, also a skipped one (it may
+ * be restored). Which days are delivered does not change. Everything else first gets its size
+ * and price written down, so that nothing follows the new plan by accident.
+ */
+function withNewSizes(
+  order: Order,
+  change: PlanChange,
+  now: Date,
+  routineBefore: RoutineType,
+  routineAfter: RoutineType,
+  pricingSnapshot?: OrderPricingSnapshot,
+): { order: Order; changed: boolean } {
+  const sizes = change.quantities ?? {};
+  const next: Order = structuredClone(order);
+  for (const date of slotDates(order)) {
+    for (const slot of SLOTS) {
+      const saved = order.deliveryStatus?.[date]?.[slot];
+      const quantity = Math.max(Number(order.deliveryDates?.[date]?.[slot] ?? 0), Number(saved?.quantity ?? 0));
+      const size = slotQuantityKey(order, slot);
+      // An old delivery of another quantity keeps showing that quantity.
+      if (!saved?.quantityKey && quantity > 0 && parseQuantityToMl(size) === quantity) {
+        ensureStatus(next, date, slot).quantityKey = size;
+      }
+    }
+  }
+  fillMissingPrices(order, next);
+  if (pricingSnapshot) next.pricingSnapshot = structuredClone(pricingSnapshot);
+
+  // A subscription for evenings only has one size, and that is the order's own.
+  const eveningIsOwn = routineBefore === "evening" && routineAfter === "evening" &&
+    !order.eveningQuantityKey && !order.eveningAddress;
+  const ownBefore = ownQuantityKey(order);
+  const own = (eveningIsOwn ? sizes.evening : sizes.morning) ?? ownBefore;
+  const evening = sizes.evening ?? slotQuantityKey(order, "evening");
+  if (own !== ownBefore) {
+    const price = orderUnitPrice(next, own);
+    if (price === null) {
+      throw refuse("QUANTITY_UNAVAILABLE", 400, `The ${own} size is no longer available for this product.`);
+    }
+    const oldPrice = orderUnitPrice(order, ownBefore);
+    if (next.pricingSnapshot && oldPrice !== null) {
+      next.pricingSnapshot.quantityPrices = { [ownBefore]: oldPrice, ...next.pricingSnapshot.quantityPrices };
+    }
+    const basePrice = next.pricingSnapshot?.basePrices?.[own];
+    next.orderItems = withItemPrice(next, { price, ...(basePrice !== undefined ? { basePrice } : {}) })
+      .map((item, index) => (index === 0 ? { ...item, quantityKey: own, quantity: own } : item));
+    next.quantity = own;
+  }
+  if (order.eveningQuantityKey || routineAfter !== "morning") {
+    if (evening !== own) next.eveningQuantityKey = evening;
+    else delete next.eveningQuantityKey;
+  }
+
+  // A waiting address request shows and applies the price of the size of now.
+  const waiting = next.pendingAddressChange;
+  const waitingSlot = waiting?.slot ?? "morning";
+  const waitingSize = slotQuantityKey(next, waitingSlot);
+  if (waiting && waitingSize !== slotQuantityKey(order, waitingSlot)) {
+    const saved = waiting.pricingSnapshot;
+    // A size the request has no price for keeps the price it has now, as at the approval.
+    waiting.price = saved?.quantityPrices[waitingSize] ?? orderUnitPrice(next, waitingSize, waitingSlot) ?? waiting.price;
+    const basePrice = (saved ?? next.pricingSnapshot)?.basePrices?.[waitingSize];
+    if (basePrice !== undefined) waiting.basePrice = basePrice;
+    else delete waiting.basePrice;
+  }
+
+  let changed = own !== ownBefore || evening !== slotQuantityKey(order, "evening");
+  for (const slot of SLOTS) {
+    const size = sizes[slot];
+    if (!size) continue;
+    const { quantity, status: planned } = plannedDelivery(next, slot);
+    for (const { date } of repriceableSlots(order, now, false).filter((ref) => ref.slot === slot && ref.date >= change.fromDate)) {
+      const status = ensureStatus(next, date, slot);
+      const scheduled = Number(next.deliveryDates?.[date]?.[slot] ?? 0);
+      if (status.movedTo || (status.quantityKey === size && (scheduled || status.quantity) === quantity)) continue;
+      changed = true;
+      delete status.quantityChange;
+      Object.assign(status, { quantity, quantityKey: size, unitPrice: planned.unitPrice });
+      if (scheduled > 0) next.deliveryDates![date][slot] = quantity;
+    }
+  }
+  return { order: next, changed };
+}
+
+/** What a new size changes for each time of day, for the confirmation, the message and the history. */
+function quantityChanges(order: Order, next: Order, change: PlanChange, now: Date): SlotQuantityChange[] {
+  const before = comingSlots(order, change.fromDate, now);
+  const after = comingSlots(next, change.fromDate, now);
+  return SLOTS.flatMap((slot) => {
+    const size = change.quantities?.[slot];
+    if (!size) return [];
+    // 0 when all of them are skipped: still named, because a restored one has the new size.
+    const deliveries = after.filter((ref) => ref.slot === slot).length;
+    const earlier = before.filter((ref) => ref.slot === slot);
+    const planned = slotQuantityKey(order, slot);
+    const sizesBefore = [...new Set(earlier.map((ref) => sizeOfSlot(order, ref.date, slot)))]
+      .sort((a, b) => Number(b === planned) - Number(a === planned) || a.localeCompare(b));
+    const pricesBefore = [...new Set(earlier.map((ref) => slotUnitPrice(order, ref.date, slot)))];
+    if (sizesBefore.length === 0 && ROUTINE_SLOTS[routineOf(order)].includes(slot)) sizesBefore.push(planned);
+    if (sizesBefore.length === 1 && sizesBefore[0] === size) {
+      // Every delivery had the size already, changed one by one: only the plan can still differ.
+      if (planned === size) return [];
+      sizesBefore[0] = planned;
+      pricesBefore.length = 0;
+    }
+    const priceAfter = orderUnitPrice(next, size, slot);
+    return [{
+      slot,
+      ...(sizesBefore.length > 0 ? { before: sizesBefore.join(" / ") } : {}),
+      after: size,
+      ...(pricesBefore.length === 1 && pricesBefore[0] !== null ? { priceBefore: pricesBefore[0] } : {}),
+      ...(priceAfter !== null ? { priceAfter } : {}),
+      deliveries,
+    }];
+  });
 }
 
 /**
@@ -598,8 +733,15 @@ export interface PlanResult {
  * A new frequency starts its rule on `fromDate`; only a new time slot keeps the old rule
  * ("alternate" counts from where it started). With Custom and only a new time slot there
  * is no rule: dates with an open delivery are kept, other dates stay as they are.
+ * Only a new size removes nothing: skips, extras and moves stay (see `withNewSizes`).
+ * `pricingSnapshot` is the order's own one with a price for a size it did not have yet.
  */
-export function applyPlanChange(order: Order, change: PlanChange, now: Date): PlanResult {
+export function applyPlanChange(
+  order: Order,
+  change: PlanChange,
+  now: Date,
+  pricingSnapshot?: OrderPricingSnapshot,
+): PlanResult {
   const period = periodOf(order);
   const today = businessToday(now);
   const { fromDate } = change;
@@ -616,12 +758,16 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
       "Please choose a date inside your subscription month.",
     );
   }
-  if (change.frequency === undefined && change.routineType === undefined) {
+  const newSizes = SLOTS.filter((slot) => change.quantities?.[slot]);
+  if (change.frequency === undefined && change.routineType === undefined && newSizes.length === 0) {
     throw refuse("INVALID_SCHEDULE", 400, "Invalid delivery schedule", { reason: "NO_CHANGE" });
   }
 
   const routineBefore = routineOf(order);
   const routineAfter = change.routineType ?? routineBefore;
+  if (newSizes.some((slot) => !ROUTINE_SLOTS[routineAfter].includes(slot))) {
+    throw refuse("INVALID_SCHEDULE", 400, "Invalid delivery schedule", { reason: "QUANTITY_TIME" });
+  }
   const scheduleBefore: OrderSchedule = order.schedule ?? {
     frequency: "daily",
     startDate: period.start,
@@ -630,22 +776,40 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
   const frequencyChanged = change.frequency !== undefined;
   const planBefore = `${scheduleBefore.frequency}, ${routineBefore}`;
   const planAfter = `${change.frequency ?? scheduleBefore.frequency}, ${routineAfter}`;
+  const sizesText = (quantities: SlotQuantityChange[], when: "before" | "after") =>
+    quantities.filter((entry) => entry[when]).map((entry) => `${entry.slot} ${entry[when]}`);
 
   const deliveriesBefore = countDeliveries(order);
   const totalBefore = scheduledTotalOf(order) ?? order.totalPrice;
+  const sized = newSizes.length > 0
+    ? withNewSizes(order, change, now, routineBefore, routineAfter, pricingSnapshot)
+    : { order, changed: false };
   if (!frequencyChanged && routineAfter === routineBefore) {
+    if (newSizes.length > 0 && !repriceableSlots(order, now, false)
+      .some((ref) => newSizes.includes(ref.slot) && ref.date >= fromDate)) {
+      throw noDeliveryLeft();
+    }
+    const result: Order = sized.changed
+      ? {
+          ...withScheduledTotal(sized.order),
+          scheduleVersion: (order.scheduleVersion ?? 0) + 1,
+          updatedAt: now.toISOString(),
+        }
+      : order;
+    const quantities = sized.changed ? quantityChanges(order, result, change, now) : [];
     return {
-      order,
-      changed: false,
-      planBefore,
-      planAfter,
+      order: result,
+      changed: sized.changed,
+      planBefore: quantities.length > 0 ? sizesText(quantities, "before").join(", ") : planBefore,
+      planAfter: quantities.length > 0 ? sizesText(quantities, "after").join(", ") : planAfter,
       summary: {
         removed: [],
         added: [],
         deliveriesBefore,
         deliveriesAfter: deliveriesBefore,
         totalBefore,
-        totalAfter: totalBefore,
+        totalAfter: sized.changed ? result.totalPrice : totalBefore,
+        ...(newSizes.length > 0 ? { quantities } : {}),
       },
     };
   }
@@ -692,11 +856,11 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
     datesToRebuild = (existing) => [...new Set([...existing, ...rule.dates])];
   }
 
-  const next: Order = structuredClone(order);
+  const next: Order = structuredClone(sized.order);
   next.deliveryDates ??= {};
   next.deliveryStatus ??= {};
   const slotsAfter = ROUTINE_SLOTS[routineAfter];
-  const sizes = new Map(slotsAfter.map((slot) => [slot, plannedDelivery(order, slot)]));
+  const sizes = new Map(slotsAfter.map((slot) => [slot, plannedDelivery(sized.order, slot)]));
 
   const existingDates = [
     ...new Set([
@@ -768,11 +932,12 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
     scheduleVersion: (order.scheduleVersion ?? 0) + 1,
     updatedAt: now.toISOString(),
   };
+  const quantities = newSizes.length > 0 ? quantityChanges(order, result, change, now) : undefined;
   return {
     order: result,
     changed: true,
-    planBefore,
-    planAfter,
+    planBefore: [planBefore, ...sizesText(quantities ?? [], "before")].join(", "),
+    planAfter: [planAfter, ...sizesText(quantities ?? [], "after")].join(", "),
     summary: {
       removed,
       added,
@@ -780,6 +945,7 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
       deliveriesAfter: countDeliveries(result),
       totalBefore,
       totalAfter: result.totalPrice,
+      ...(quantities ? { quantities } : {}),
     },
   };
 }
@@ -977,7 +1143,7 @@ export interface AddressResult {
   record: AddressRecordFields;
 }
 
-function withItemPrice(order: Order, pricing: NonNullable<AddressQuote["pricing"]>): Order["orderItems"] {
+function withItemPrice(order: Order, pricing: { price: number; basePrice?: number }): Order["orderItems"] {
   return order.orderItems.map((item, index) => {
     if (index !== 0) return item;
     const { basePrice: _basePrice, ...rest } = item;
