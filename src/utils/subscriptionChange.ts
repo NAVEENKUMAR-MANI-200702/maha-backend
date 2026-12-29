@@ -194,6 +194,10 @@ const ownQuantityKey = (order: Order) => {
   return String(item?.quantityKey ?? item?.quantity ?? "");
 };
 
+/** The size planned for a time of day: the evening may have its own, else it is the order's size. */
+export const slotQuantityKey = (order: Order, slot: DeliverySlot): string =>
+  (slot === "evening" ? order.eveningQuantityKey : undefined) ?? ownQuantityKey(order);
+
 /**
  * R6: the order's price for a size. The price snapshot first, then the item's price for
  * the order's own size. Null when the order has no price for that size.
@@ -213,10 +217,21 @@ export function orderUnitPrice(order: Order, quantityKey: string, slot?: Deliver
   return null;
 }
 
-function requireOrderUnitPrice(order: Order, quantityKey: string, slot: DeliverySlot): number {
-  const price = orderUnitPrice(order, quantityKey, slot);
-  if (price === null) throw refuse("QUANTITY_UNAVAILABLE", 400, "This item or size is no longer available.");
-  return price;
+/** Quantity and status of a new planned delivery, at the size and price of its time of day. */
+function plannedDelivery(order: Order, slot: DeliverySlot) {
+  const quantityKey = slotQuantityKey(order, slot);
+  const unitPrice = orderUnitPrice(order, quantityKey, slot);
+  const quantity = parseQuantityToMl(
+    quantityKey === ownQuantityKey(order) ? order.orderItems?.[0]?.quantity : quantityKey,
+  );
+  if (unitPrice === null || !(quantity > 0)) {
+    throw refuse(
+      "QUANTITY_UNAVAILABLE",
+      400,
+      `The ${quantityKey} size is no longer available for this product.`,
+    );
+  }
+  return { quantity, status: buildDefaultSlotStatus(quantity, quantityKey || undefined, unitPrice) };
 }
 
 /** R7: the total of the scheduled deliveries, or null when it cannot be worked out. */
@@ -404,7 +419,9 @@ export function applyDayChange(
           ? saved
           : planned > 0
             ? planned
-            : parseQuantityToMl(order.orderItems?.[0]?.quantity);
+            : parseQuantityToMl(
+                (slot === "evening" ? order.eveningQuantityKey : undefined) ?? order.orderItems?.[0]?.quantity,
+              );
       if (!Number.isFinite(quantity) || quantity <= 0) continue;
       const target = day(change.date);
       target.quantities[slot] = quantity;
@@ -421,17 +438,9 @@ export function applyDayChange(
     }
   } else if (change.type === "add") {
     assertInPeriod(order, change.date);
-    const quantityKey = ownQuantityKey(order);
-    const unitPrice = orderUnitPrice(order, quantityKey);
-    const quantity = parseQuantityToMl(order.orderItems?.[0]?.quantity);
-    if (unitPrice === null || !(quantity > 0)) {
-      throw refuse(
-        "QUANTITY_UNAVAILABLE",
-        400,
-        `The ${quantityKey} size is no longer available for this product.`,
-      );
-    }
+    const sizes = new Map(slots.map((slot) => [slot, plannedDelivery(order, slot)]));
     for (const slot of slots) {
+      const { quantity, status } = sizes.get(slot)!;
       if (cutoffPassed(change.date, slot)) throw slotLocked();
       const state = slotState(order, change.date, slot);
       if (state === "delivered" || state === "agent_skipped") throw slotLocked();
@@ -439,8 +448,7 @@ export function applyDayChange(
       const target = day(change.date);
       target.quantities[slot] = quantity;
       target.states[slot] = {
-        ...buildDefaultSlotStatus(quantity, quantityKey || undefined,
-          requireOrderUnitPrice(order, quantityKey, slot)),
+        ...status,
         status: startStatus(order, change.date),
       };
       clearCancelledFlag(next, change.date, slot);
@@ -687,16 +695,8 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
   const next: Order = structuredClone(order);
   next.deliveryDates ??= {};
   next.deliveryStatus ??= {};
-  const quantityKey = ownQuantityKey(order);
-  const unitPrice = orderUnitPrice(order, quantityKey);
-  const quantity = parseQuantityToMl(order.orderItems?.[0]?.quantity);
-  if (unitPrice === null || !(quantity > 0)) {
-    throw refuse(
-      "QUANTITY_UNAVAILABLE",
-      400,
-      `The ${quantityKey} size is no longer available for this product.`,
-    );
-  }
+  const slotsAfter = ROUTINE_SLOTS[routineAfter];
+  const sizes = new Map(slotsAfter.map((slot) => [slot, plannedDelivery(order, slot)]));
 
   const existingDates = [
     ...new Set([
@@ -705,7 +705,6 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
       ...Object.keys(next.cancelledDates ?? {}),
     ]),
   ].filter((date) => date >= fromDate);
-  const slotsAfter = ROUTINE_SLOTS[routineAfter];
 
   for (const date of datesToRebuild(existingDates)) {
     if (keepsCustomDates && !targetDates.has(date)) continue;
@@ -723,10 +722,10 @@ export function applyPlanChange(order: Order, change: PlanChange, now: Date): Pl
       if (!targetDates.has(date) || !slotsAfter.includes(slot)) continue;
       next.deliveryDates[date] ??= {};
       next.deliveryStatus[date] ??= {};
+      const { quantity, status } = sizes.get(slot)!;
       next.deliveryDates[date][slot] = quantity;
       next.deliveryStatus[date][slot] = {
-        ...buildDefaultSlotStatus(quantity, quantityKey || undefined,
-          requireOrderUnitPrice(order, quantityKey, slot)),
+        ...status,
         status: startStatus(order, date),
       };
     }
@@ -856,7 +855,7 @@ function slotUnitPrice(order: Order, date: string, slot: DeliverySlot): number |
   const quantity = planned > 0 ? planned : Number(status?.quantity ?? 0);
   if (!(quantity > 0)) return null;
   const item = order.orderItems?.[0];
-  const key = status?.quantityKey ?? ownQuantityKey(order);
+  const key = status?.quantityKey ?? slotQuantityKey(order, slot);
   const snapshot = order.pricingSnapshot?.quantityPrices?.[key];
   if (snapshot !== undefined && snapshot !== null && Number.isFinite(Number(snapshot))) {
     return Number(snapshot);
@@ -922,16 +921,34 @@ function repriceableSlots(order: Order, now: Date, all: boolean): SlotRef[] {
 }
 
 const sizeOfSlot = (order: Order, date: string, slot: DeliverySlot) =>
-  order.deliveryStatus?.[date]?.[slot]?.quantityKey ?? ownQuantityKey(order);
+  order.deliveryStatus?.[date]?.[slot]?.quantityKey ?? slotQuantityKey(order, slot);
 
-/** The sizes the server must price for an address change: the order's own and those of the deliveries that change. */
-export function sizesForAddressChange(order: Order, now: Date): string[] {
+/** How many of these deliveries there are of each size, the order's own size first. */
+export function countBySize(order: Order, refs: SlotRef[]): { quantityKey: string; deliveries: number }[] {
+  const counts = new Map<string, number>();
+  for (const { date, slot } of refs) {
+    const size = sizeOfSlot(order, date, slot);
+    counts.set(size, (counts.get(size) ?? 0) + 1);
+  }
+  const own = ownQuantityKey(order);
+  return [...counts]
+    .map(([quantityKey, deliveries]) => ({ quantityKey, deliveries }))
+    .sort((a, b) => Number(b.quantityKey === own) - Number(a.quantityKey === own) ||
+      a.quantityKey.localeCompare(b.quantityKey));
+}
+
+/**
+ * The sizes the server must price for an address change: the planned size of the time of day
+ * the request is about, the order's own and those of the deliveries that change.
+ */
+export function sizesForAddressChange(order: Order, now: Date, slot?: "evening"): string[] {
   const sizes = new Set(
     repriceableSlots(order, now, order.status === "pending").map((ref) =>
       sizeOfSlot(order, ref.date, ref.slot),
     ),
   );
   sizes.add(ownQuantityKey(order));
+  if (slot) sizes.add(slotQuantityKey(order, slot));
   return [...sizes].filter(Boolean).sort();
 }
 
@@ -972,9 +989,9 @@ function withItemPrice(order: Order, pricing: NonNullable<AddressQuote["pricing"
   });
 }
 
-/** The price of the order's own size now, at the address the request is about. */
+/** The price of the planned size now, at the address (and for the time of day) the request is about. */
 const currentPrice = (order: Order, slot?: "evening"): number =>
-  (slot ? orderUnitPrice(order, ownQuantityKey(order), slot) : null) ?? Number(order.orderItems[0]?.price);
+  (slot ? orderUnitPrice(order, slotQuantityKey(order, slot), slot) : null) ?? Number(order.orderItems[0]?.price);
 
 /** Morning and evening already use the same saved address, and it is the one that changes: both change together. */
 const changesBoth = (order: Order, addressId: string) =>
@@ -998,11 +1015,11 @@ export function isRequestOfOwnAddress(order: Order): boolean {
   return Boolean(waiting) && addressToReplace(order, waiting).id === waiting!.address.id;
 }
 
-/** How many deliveries would still go to the address of the waiting request. */
-export function openDeliveriesForRequest(order: Order, now: Date): number {
-  if (!order.pendingAddressChange) return 0;
+/** The deliveries that would still go to the address of the waiting request. */
+export function openDeliveriesForRequest(order: Order, now: Date): SlotRef[] {
+  if (!order.pendingAddressChange) return [];
   return slotsForAddress(order, now, order.pendingAddressChange)
-    .filter((ref) => slotState(order, ref.date, ref.slot) === "open").length;
+    .filter((ref) => slotState(order, ref.date, ref.slot) === "open");
 }
 
 function addressSummary(
@@ -1013,7 +1030,12 @@ function addressSummary(
   first: SlotRef | undefined,
 ): ChangeSummary {
   const deliveries = countDeliveries(order);
-  const priceBefore = currentPrice(order, quote.slot);
+  // With only evenings left, the price that counts is that of the evening's own size.
+  const shownSlot = quote.slot ?? (order.routineType === "evening" ? "evening" : undefined);
+  const priceBefore = currentPrice(order, shownSlot);
+  const priceAfter = shownSlot && !quote.slot
+    ? quote.pricing?.snapshot.quantityPrices?.[slotQuantityKey(order, shownSlot)]
+    : undefined;
   return {
     removed: [],
     added: [],
@@ -1022,7 +1044,7 @@ function addressSummary(
     totalBefore: scheduledTotalOf(order) ?? order.totalPrice,
     totalAfter: result.totalPrice,
     priceBefore,
-    priceAfter: quote.pricing?.price ?? priceBefore,
+    priceAfter: priceAfter ?? quote.pricing?.price ?? priceBefore,
     priceChangedDeliveries: changedCount,
     ...(first ? { firstDate: first.date, firstSlot: first.slot } : {}),
   };
@@ -1057,7 +1079,7 @@ function applyApprovedAddress(order: Order, quote: AddressQuote, now: Date): Add
     fillMissingPrices(order, next);
     for (const ref of slots) {
       const status = ensureStatus(next, ref.date, ref.slot);
-      const size = status.quantityKey ?? ownQuantityKey(order);
+      const size = status.quantityKey ?? slotQuantityKey(order, ref.slot);
       const price = quote.pricing.snapshot.quantityPrices?.[size];
       if (price === undefined || price === null || !Number.isFinite(Number(price))) {
         // A size the request has no price for keeps the price it has.
@@ -1122,7 +1144,7 @@ function applyToWaitingOrder(order: Order, quote: AddressQuote, now: Date): Addr
   if (quote.pricing) {
     for (const ref of slots) {
       const status = ensureStatus(next, ref.date, ref.slot);
-      const price = quote.pricing.snapshot.quantityPrices?.[status.quantityKey ?? ownQuantityKey(order)];
+      const price = quote.pricing.snapshot.quantityPrices?.[status.quantityKey ?? slotQuantityKey(order, ref.slot)];
       if (price === undefined || price === null || !Number.isFinite(Number(price))) continue;
       if (
         slotState(order, ref.date, ref.slot) === "open" &&
@@ -1234,7 +1256,7 @@ function approvedPricing(order: Order, waiting: PendingAddressChange, address: A
     ? (order.eveningPricingSnapshot ?? order.pricingSnapshot)
     : order.pricingSnapshot;
   const prices = Object.fromEntries(typed.map((entry) => [entry.quantityKey, entry.price]));
-  const ownPrice = prices[ownQuantityKey(order)];
+  const ownPrice = prices[slotQuantityKey(order, waiting.slot ?? "morning")];
   const { basePrices, ...snapshot } = { ...(waiting.pricingSnapshot ?? before) };
   // A typed price has no split into base price and distance amount.
   const otherBasePrices = Object.fromEntries(Object.entries(basePrices ?? {}).filter(([size]) => !(size in prices)));

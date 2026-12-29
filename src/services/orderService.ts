@@ -45,9 +45,11 @@ import {
   assertOrderAccess,
   assertOrderOpen,
   buildChangeRecord,
+  countBySize,
   countDeliveries,
   isSlotFixed,
   openDeliveriesForRequest,
+  orderUnitPrice,
   scheduledTotalOf,
   withScheduledTotal,
 } from "../utils/subscriptionChange";
@@ -149,9 +151,15 @@ export const orderService = {
         const waiting = order.pendingAddressChange!;
         const current = await fresh(order.userId, waiting.address.id);
         // The admin can type another price for this address, as for a subscription on hold.
+        const open = openDeliveriesForRequest(order, new Date());
         const adminPricingSuggestion = {
           unitPrice: waiting.price,
-          deliveries: openDeliveriesForRequest(order, new Date()),
+          deliveries: open.length,
+          sizes: countBySize(order, open).map((line) => ({
+            ...line,
+            unitPrice: waiting.pricingSnapshot?.quantityPrices[line.quantityKey] ??
+              orderUnitPrice(order, line.quantityKey, waiting.slot),
+          })),
         };
         return current
           ? { ...order, adminPricingSuggestion,
@@ -170,15 +178,21 @@ export const orderService = {
         const snapshot = product && buildOrderPricingSnapshot(product, pricing.distanceKm, pricing.center);
         const quantityKey = item.quantityKey ?? String(item.quantity);
         const price = snapshot?.quantityPrices[quantityKey];
-        const slots = Object.values(order.deliveryStatus ?? {}).reduce((count, day) => count +
+        const slots = Object.entries(order.deliveryStatus ?? {}).flatMap(([date, day]) =>
           (["morning", "evening"] as const).filter((slot) =>
             day[slot]?.status === "pending" &&
             (slot === "evening" ? (order.eveningAddress ?? order.address) : order.address).id === address.id,
-          ).length, 0);
+          ).map((slot) => ({ date, slot })));
         return {
           ...order,
           address: { ...address, isApproved: "pending" as const, deliveryPricing: pricing },
-          adminPricingSuggestion: { unitPrice: price ?? null, deliveries: slots },
+          adminPricingSuggestion: {
+            unitPrice: price ?? null,
+            deliveries: slots.length,
+            sizes: countBySize(order, slots).map((line) => ({
+              ...line, unitPrice: snapshot?.quantityPrices[line.quantityKey] ?? null,
+            })),
+          },
         };
       }));
     return [...newOrders, ...requests, ...holds.flatMap((order) => order ? [order] : [])];
@@ -339,6 +353,7 @@ export const orderService = {
       paymentDetails: Omit<Payment, "id" | "paidAt">;
       pricingSnapshot?: OrderPricingSnapshot;
       eveningAddressId?: string;
+      eveningQuantityKey?: string;
       eveningUnitPrice?: number;
       approvedPricingAccepted?: boolean;
       schedule?: {
@@ -361,13 +376,15 @@ export const orderService = {
     const requestedItem = { ...sentItem, quantityKey: sentItem.quantityKey ?? String(sentItem.quantity) };
     const quote = await this.quoteSubscriptionPrices(uid, payload.address.id, requestedItem,
       payload.routineType === "both" ? payload.eveningAddressId : undefined,
-      payload.approvedPricingAccepted === false);
-    const { priced, evening, approved, unitPrice, eveningUnitPrice } = quote;
+      payload.approvedPricingAccepted === false,
+      payload.routineType === "both" ? payload.eveningQuantityKey : undefined);
+    // eveningQuantityKey is only set when the evening size differs from the morning size.
+    const { priced, evening, approved, unitPrice, eveningUnitPrice, eveningQuantityKey } = quote;
     const address = priced.address;
     const pricedItem = { ...priced.items[0], price: unitPrice };
     const quantityKey = pricedItem.quantityKey as string;
     if (approved && (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE ||
-        (evening && (payload.eveningUnitPrice === undefined ||
+        ((evening || eveningQuantityKey) && (payload.eveningUnitPrice === undefined ||
           Math.abs(eveningUnitPrice - payload.eveningUnitPrice) > TOTAL_TOLERANCE)))) {
       throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED");
     }
@@ -442,6 +459,7 @@ export const orderService = {
         ? (`${durationDays}days` as Order["recurrenceType"])
         : payload.recurrenceType,
       quantity: quantityKey,
+      ...(eveningQuantityKey ? { eveningQuantityKey } : {}),
       routineType: payload.routineType,
       completedAt: null,
       assignedTo: null,
@@ -481,6 +499,11 @@ export const orderService = {
         ? generated.dates.map((value) => ({ value }))
         : generateAvailableDates(startMs, durationDays);
       const qty = parseQuantityToMl(order.orderItems?.[0]?.quantity);
+      const eveningQty = eveningQuantityKey ? parseQuantityToMl(eveningQuantityKey) : qty;
+      // Without an amount the evening deliveries would be left out of the bill.
+      if (eveningQuantityKey && !(eveningQty > 0)) {
+        throw new AppError("This item or size is no longer available.", 400, "INVALID_QUANTITY");
+      }
       const deliveryDates: NonNullable<Order["deliveryDates"]> = {};
       const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {};
       const initialUnitPrice = unitPrice;
@@ -500,10 +523,10 @@ export const orderService = {
           );
         }
         if (order.routineType === "evening" || order.routineType === "both") {
-          entry.evening = qty;
+          entry.evening = eveningQty;
           statusEntry.evening = buildDefaultSlotStatus(
-            qty,
-            initialQuantityKey || undefined,
+            eveningQty,
+            (eveningQuantityKey ?? initialQuantityKey) || undefined,
             eveningUnitPrice,
           );
         }
@@ -578,7 +601,9 @@ export const orderService = {
     return order;
   },
 
-  async quoteSubscriptionPrices(uid: string, addressId: string, item: OrderItem, eveningAddressId?: string, estimateOnly = false) {
+  async quoteSubscriptionPrices(uid: string, addressId: string, item: OrderItem, eveningAddressId?: string, estimateOnly = false, eveningSize?: string) {
+    const eveningQuantityKey = eveningSize && eveningSize !== (item.quantityKey ?? String(item.quantity)) ? eveningSize : undefined;
+    const eveningItem = eveningQuantityKey ? { ...item, quantityKey: eveningQuantityKey, quantity: eveningQuantityKey } : item;
     const [address, eveningAddress] = await Promise.all([
       userRepository.getAddressById(uid, addressId),
       eveningAddressId && eveningAddressId !== addressId
@@ -590,16 +615,16 @@ export const orderService = {
     const approved = !estimateOnly && address.isApproved === "approved" && (!eveningAddress || eveningAddress.isApproved === "approved");
     const mode = approved ? "subscription" : "estimate";
     const [priced, evening] = await Promise.all([
-      priceOrder(uid, addressId, [item], mode),
-      eveningAddress ? priceOrder(uid, eveningAddress.id, [item], mode) : null,
+      priceOrder(uid, addressId, eveningAddress || !eveningQuantityKey ? [item] : [item, eveningItem], mode),
+      eveningAddress ? priceOrder(uid, eveningAddress.id, [eveningItem], mode) : null,
     ]);
     if (approved && (priced.address.isApproved !== "approved" || (evening && evening.address.isApproved !== "approved"))) {
       throw new AppError("The delivery address changed. Review the subscription again.", 409, "ADDRESS_CHANGED");
     }
     return {
-      priced, evening, approved,
+      priced, evening, approved, eveningQuantityKey,
       unitPrice: priced.items[0].price,
-      eveningUnitPrice: evening?.items[0].price ?? priced.items[0].price,
+      eveningUnitPrice: (evening?.items[0] ?? priced.items[1] ?? priced.items[0]).price,
     };
   },
 

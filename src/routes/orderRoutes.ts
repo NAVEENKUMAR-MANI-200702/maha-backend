@@ -109,6 +109,7 @@ router.post(
       totalPrice: z.number().nonnegative(),
       recurrenceType: z.string(),
       eveningAddressId: z.string().min(1).max(128).optional(),
+      eveningQuantityKey: z.string().min(1).max(128).optional(),
       eveningUnitPrice: z.number().nonnegative().optional(),
       approvedPricingAccepted: z.boolean().optional(),
       quantity: z.string().optional(),
@@ -138,6 +139,7 @@ router.post(
   validate({ body: z.object({
     addressId: z.string().min(1),
     eveningAddressId: z.string().min(1).optional(),
+    eveningQuantityKey: z.string().min(1).max(128).optional(),
     item: orderItemSchema,
   }) }),
   orderController.quoteSubscriptionPrices,

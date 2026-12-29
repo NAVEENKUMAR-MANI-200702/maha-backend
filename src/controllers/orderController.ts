@@ -74,9 +74,9 @@ export const orderController = {
 
   async quoteSubscriptionPrices(req: Request, res: Response, next: NextFunction) {
     try {
-      const { addressId, item, eveningAddressId } = req.body;
+      const { addressId, item, eveningAddressId, eveningQuantityKey } = req.body;
       const { approved, unitPrice, eveningUnitPrice } = await orderService.quoteSubscriptionPrices(
-        req.auth!.uid, addressId, item, eveningAddressId,
+        req.auth!.uid, addressId, item, eveningAddressId, false, eveningQuantityKey,
       );
       res.json({ data: { approved, unitPrice, eveningUnitPrice } });
     } catch (error) { next(error); }

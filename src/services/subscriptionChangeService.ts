@@ -32,6 +32,7 @@ import {
   settleAddressRequest,
   SettleOutcome,
   sizesForAddressChange,
+  slotQuantityKey,
 } from "../utils/subscriptionChange";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
@@ -346,13 +347,13 @@ async function quoteAddress(
   }
 
   const item = order.orderItems[0];
-  const ownSize = String(item.quantityKey ?? item.quantity);
+  const ownSize = slotQuantityKey(order, edited?.slot ?? "morning");
   let priced;
   try {
     priced = await priceOrder(
       order.userId,
       address.id,
-      sizesForAddressChange(order, now).map((size) => ({
+      sizesForAddressChange(order, now, edited?.slot).map((size) => ({
         productId: item.productId,
         quantityKey: size,
         quantity: size,
