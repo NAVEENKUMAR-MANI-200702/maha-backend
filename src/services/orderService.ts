@@ -3,6 +3,7 @@ import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
 import {
   Address,
+  DeliveryBottlePlan,
   DeliverySlot,
   DeliveryStatusValue,
   HubLocation,
@@ -53,9 +54,16 @@ import {
 } from "../utils/subscriptionChange";
 import { notificationService } from "./notificationService";
 import {
+  buildDeliveryBottlePlan,
+  formatBottleSummary,
+  priceSlotBottlePlan,
+  resolveBottlePriceFromMap,
+} from "../utils/milkBottles";
+import {
   PRICE_CHANGED_MESSAGE,
   buildOrderPricingSnapshot,
   getDeliveryDistance,
+  priceBottleSlot,
   priceOrder,
   snapshotCenter,
 } from "./pricingService";
@@ -331,6 +339,8 @@ export const orderService = {
       totalPrice: number;
       recurrenceType: Order["recurrenceType"];
       quantity?: string;
+      eveningQuantityKey?: string;
+      bottlePlan?: DeliveryBottlePlan;
       routineType?: RoutineType;
       activationDate: number | null;
       endDate?: number | null;
@@ -359,16 +369,70 @@ export const orderService = {
     }
     const sentItem = payload.orderItems[0];
     const requestedItem = { ...sentItem, quantityKey: sentItem.quantityKey ?? String(sentItem.quantity) };
-    const quote = await this.quoteSubscriptionPrices(uid, payload.address.id, requestedItem,
-      payload.routineType === "both" ? payload.eveningAddressId : undefined,
-      payload.approvedPricingAccepted === false);
+    const normalizedBottlePlan = payload.bottlePlan
+      ? (() => {
+          try {
+            return buildDeliveryBottlePlan(
+              payload.bottlePlan.morning.bottles,
+              payload.bottlePlan.evening.bottles,
+            );
+          } catch (error) {
+            throw new AppError(
+              error instanceof Error ? error.message : "Invalid bottle selection.",
+              400,
+              "INVALID_QUANTITY",
+            );
+          }
+        })()
+      : undefined;
+    const derivedRoutine: RoutineType | undefined = normalizedBottlePlan
+      ? normalizedBottlePlan.morning.totalBottles > 0 &&
+        normalizedBottlePlan.evening.totalBottles > 0
+        ? "both"
+        : normalizedBottlePlan.morning.totalBottles > 0
+          ? "morning"
+          : normalizedBottlePlan.evening.totalBottles > 0
+            ? "evening"
+            : (() => {
+                throw new AppError(
+                  "Select at least one bottle for morning or evening delivery.",
+                  400,
+                  "INVALID_QUANTITY",
+                );
+              })()
+      : payload.routineType;
+    const effectiveRoutine = derivedRoutine ?? payload.routineType;
+    const quote = await this.quoteSubscriptionPrices(
+      uid,
+      payload.address.id,
+      requestedItem,
+      effectiveRoutine === "both" ? payload.eveningAddressId : undefined,
+      payload.approvedPricingAccepted === false,
+      normalizedBottlePlan,
+      payload.eveningQuantityKey,
+    );
     const { priced, evening, approved, unitPrice, eveningUnitPrice } = quote;
     const address = priced.address;
     const pricedItem = { ...priced.items[0], price: unitPrice };
-    const quantityKey = pricedItem.quantityKey as string;
-    if (approved && (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE ||
-        (evening && (payload.eveningUnitPrice === undefined ||
-          Math.abs(eveningUnitPrice - payload.eveningUnitPrice) > TOTAL_TOLERANCE)))) {
+    const morningSummary = normalizedBottlePlan
+      ? formatBottleSummary(normalizedBottlePlan.morning)
+      : undefined;
+    const eveningSummary = normalizedBottlePlan
+      ? formatBottleSummary(normalizedBottlePlan.evening)
+      : undefined;
+    const quantityKey = normalizedBottlePlan
+      ? normalizedBottlePlan.morning.totalBottles > 0
+        ? morningSummary!
+        : eveningSummary!
+      : (pricedItem.quantityKey as string);
+    if (
+      approved &&
+      (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE ||
+        ((evening || (normalizedBottlePlan && effectiveRoutine === "both")) &&
+          payload.eveningUnitPrice !== undefined &&
+          Math.abs(eveningUnitPrice - payload.eveningUnitPrice) > TOTAL_TOLERANCE) ||
+        (evening && payload.eveningUnitPrice === undefined))
+    ) {
       throw new AppError(PRICE_CHANGED_MESSAGE, 409, "PRICE_CHANGED");
     }
 
@@ -442,7 +506,15 @@ export const orderService = {
         ? (`${durationDays}days` as Order["recurrenceType"])
         : payload.recurrenceType,
       quantity: quantityKey,
-      routineType: payload.routineType,
+      ...(normalizedBottlePlan ? { bottlePlan: normalizedBottlePlan } : {}),
+      ...(normalizedBottlePlan &&
+      effectiveRoutine === "both" &&
+      eveningSummary !== morningSummary
+        ? { eveningQuantityKey: eveningSummary }
+        : payload.eveningQuantityKey && effectiveRoutine === "both"
+          ? { eveningQuantityKey: payload.eveningQuantityKey }
+          : {}),
+      routineType: effectiveRoutine,
       completedAt: null,
       assignedTo: null,
       deliveredBy: null,
@@ -492,19 +564,35 @@ export const orderService = {
           evening?: DeliveryStatusValue;
         } = {};
         if (order.routineType === "morning" || order.routineType === "both") {
-          entry.morning = qty;
+          const slotQty = normalizedBottlePlan
+            ? normalizedBottlePlan.morning.totalVolumeMl
+            : qty;
+          const slotKey = normalizedBottlePlan
+            ? morningSummary
+            : initialQuantityKey || undefined;
+          entry.morning = slotQty;
           statusEntry.morning = buildDefaultSlotStatus(
-            qty,
-            initialQuantityKey || undefined,
+            slotQty,
+            slotKey,
             initialUnitPrice,
+            normalizedBottlePlan?.morning.bottles,
+            normalizedBottlePlan?.morning.totalBottles,
           );
         }
         if (order.routineType === "evening" || order.routineType === "both") {
-          entry.evening = qty;
+          const slotQty = normalizedBottlePlan
+            ? normalizedBottlePlan.evening.totalVolumeMl
+            : qty;
+          const slotKey = normalizedBottlePlan
+            ? eveningSummary
+            : payload.eveningQuantityKey || initialQuantityKey || undefined;
+          entry.evening = slotQty;
           statusEntry.evening = buildDefaultSlotStatus(
-            qty,
-            initialQuantityKey || undefined,
+            slotQty,
+            slotKey,
             eveningUnitPrice,
+            normalizedBottlePlan?.evening.bottles,
+            normalizedBottlePlan?.evening.totalBottles,
           );
         }
         if (Object.keys(entry).length > 0) {
@@ -578,7 +666,15 @@ export const orderService = {
     return order;
   },
 
-  async quoteSubscriptionPrices(uid: string, addressId: string, item: OrderItem, eveningAddressId?: string, estimateOnly = false) {
+  async quoteSubscriptionPrices(
+    uid: string,
+    addressId: string,
+    item: OrderItem,
+    eveningAddressId?: string,
+    estimateOnly = false,
+    bottlePlan?: DeliveryBottlePlan,
+    eveningQuantityKey?: string,
+  ) {
     const [address, eveningAddress] = await Promise.all([
       userRepository.getAddressById(uid, addressId),
       eveningAddressId && eveningAddressId !== addressId
@@ -589,9 +685,87 @@ export const orderService = {
     }
     const approved = !estimateOnly && address.isApproved === "approved" && (!eveningAddress || eveningAddress.isApproved === "approved");
     const mode = approved ? "subscription" : "estimate";
+
+    if (bottlePlan) {
+      let normalized: DeliveryBottlePlan;
+      try {
+        normalized = buildDeliveryBottlePlan(
+          bottlePlan.morning.bottles,
+          bottlePlan.evening.bottles,
+        );
+      } catch (error) {
+        throw new AppError(
+          error instanceof Error ? error.message : "Invalid bottle selection.",
+          400,
+          "INVALID_QUANTITY",
+        );
+      }
+      if (normalized.morning.totalBottles === 0 && normalized.evening.totalBottles === 0) {
+        throw new AppError(
+          "Select at least one bottle for morning or evening delivery.",
+          400,
+          "INVALID_QUANTITY",
+        );
+      }
+      const product = (await productRepository.getByIds([item.productId]))[0];
+      const now = new Date();
+      if (!product || product.isOutOfStock || (product.deletedAt && new Date(product.deletedAt) <= now)) {
+        throw new AppError("This item or size is no longer available.", 404, "PRODUCT_NOT_FOUND");
+      }
+      const fallbackKey = Object.keys(product.quantities ?? {})[0] ?? "";
+      const probeItem = { ...item, quantityKey: fallbackKey };
+      const [priced, evening] = await Promise.all([
+        priceOrder(uid, addressId, [probeItem], mode),
+        eveningAddress ? priceOrder(uid, eveningAddress.id, [probeItem], mode) : null,
+      ]);
+      if (approved && (priced.address.isApproved !== "approved" || (evening && evening.address.isApproved !== "approved"))) {
+        throw new AppError("The delivery address changed. Review the subscription again.", 409, "ADDRESS_CHANGED");
+      }
+      const morningPrice =
+        normalized.morning.totalBottles > 0
+          ? priceBottleSlot(
+              product,
+              normalized.morning.bottles,
+              priced.address,
+              priced.distanceKm,
+              priced.center,
+              !approved,
+            )
+          : 0;
+      const eveningPrice =
+        normalized.evening.totalBottles > 0
+          ? priceBottleSlot(
+              product,
+              normalized.evening.bottles,
+              evening?.address ?? priced.address,
+              evening?.distanceKm ?? priced.distanceKm,
+              evening?.center ?? priced.center,
+              !approved,
+            )
+          : 0;
+      if (morningPrice === null || eveningPrice === null) {
+        throw new AppError("Delivery is unavailable for one or more selected bottle sizes.", 400, "DELIVERY_UNAVAILABLE");
+      }
+      return {
+        priced,
+        evening,
+        approved,
+        unitPrice: normalized.morning.totalBottles > 0 ? morningPrice : eveningPrice,
+        eveningUnitPrice: normalized.evening.totalBottles > 0 ? eveningPrice : morningPrice,
+        bottlePlan: normalized,
+      };
+    }
+
+    const eveningItem = eveningQuantityKey
+      ? { ...item, quantityKey: eveningQuantityKey }
+      : item;
     const [priced, evening] = await Promise.all([
       priceOrder(uid, addressId, [item], mode),
-      eveningAddress ? priceOrder(uid, eveningAddress.id, [item], mode) : null,
+      eveningAddress
+        ? priceOrder(uid, eveningAddress.id, [eveningItem], mode)
+        : eveningQuantityKey && eveningQuantityKey !== item.quantityKey
+          ? priceOrder(uid, addressId, [eveningItem], mode)
+          : null,
     ]);
     if (approved && (priced.address.isApproved !== "approved" || (evening && evening.address.isApproved !== "approved"))) {
       throw new AppError("The delivery address changed. Review the subscription again.", 409, "ADDRESS_CHANGED");
@@ -600,6 +774,7 @@ export const orderService = {
       priced, evening, approved,
       unitPrice: priced.items[0].price,
       eveningUnitPrice: evening?.items[0].price ?? priced.items[0].price,
+      bottlePlan: undefined,
     };
   },
 
@@ -646,8 +821,12 @@ export const orderService = {
         }
         const key = status.quantityKey ?? String(item.quantity);
         const snapshot = slot === "evening" && eveningPricingSnapshot ? eveningPricingSnapshot : pricingSnapshot;
-        const price = snapshot.quantityPrices[key];
-        if (price === undefined) throw new AppError("Delivery is unavailable for this size.", 409, "DELIVERY_UNAVAILABLE");
+        const price = status.bottles
+          ? priceSlotBottlePlan(status.bottles, (sizeMl) =>
+              resolveBottlePriceFromMap(snapshot.quantityPrices, sizeMl),
+            )
+          : (snapshot.quantityPrices[key] ?? null);
+        if (price === null || price === undefined) throw new AppError("Delivery is unavailable for this size.", 409, "DELIVERY_UNAVAILABLE");
         status.unitPrice = price;
         breakdown[slot][key] ??= { unitPrice: price, deliveries: 0 };
         breakdown[slot][key].deliveries++;
@@ -656,7 +835,16 @@ export const orderService = {
       }
     }
     const totalPrice = calculateScheduledItemsTotal(activated) ?? 0;
-    const unitPrice = pricingSnapshot.quantityPrices[item.quantityKey ?? String(item.quantity)];
+    const morningRef = order.bottlePlan?.morning.totalBottles
+      ? order.bottlePlan.morning
+      : order.bottlePlan?.evening.totalBottles
+        ? order.bottlePlan.evening
+        : null;
+    const unitPrice = morningRef
+      ? priceSlotBottlePlan(morningRef.bottles, (sizeMl) =>
+          resolveBottlePriceFromMap(pricingSnapshot.quantityPrices, sizeMl),
+        )
+      : pricingSnapshot.quantityPrices[item.quantityKey ?? String(item.quantity)];
     const next = {
       ...activated, pricingSnapshot, eveningPricingSnapshot, totalPrice,
       orderItems: [{ ...item, price: unitPrice ?? item.price, totalPrice }],

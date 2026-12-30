@@ -5,6 +5,21 @@ export type AddressType = "Home" | "Work" | "Other";
 export type AddressApprovalStatus = "pending" | "approved" | "declined";
 export type RoutineType = "morning" | "evening" | "both";
 export type DeliverySlot = "morning" | "evening";
+export type BottleSizeKey = "500" | "750" | "1000";
+export interface BottleCounts {
+  "500": number;
+  "750": number;
+  "1000": number;
+}
+export interface SlotBottlePlan {
+  bottles: BottleCounts;
+  totalVolumeMl: number;
+  totalBottles: number;
+}
+export interface DeliveryBottlePlan {
+  morning: SlotBottlePlan;
+  evening: SlotBottlePlan;
+}
 export type RecurrenceType = "none" | "custom" | `${number}days`;
 export type OrderStatus = "pending" | "in-progress" | "delivered" | "cancelled";
 export type PaymentType = "card" | "upi" | "cod" | "cash" | "bank" | "other";
@@ -489,6 +504,8 @@ export interface DeliveryStatusValue {
   };
   quantityKey?: string;
   unitPrice?: number;
+  bottles?: BottleCounts;
+  totalBottles?: number;
   deliveredBy: string | null;
   deliveredAt: string | null;
   note: string | null;
@@ -573,6 +590,8 @@ export interface Order {
   isRecurring: boolean;
   recurrenceType: RecurrenceType;
   quantity?: string;
+  eveningQuantityKey?: string;
+  bottlePlan?: DeliveryBottlePlan;
   routineType?: RoutineType;
   assignedTo: string | null;
   deliveredBy: string | null;

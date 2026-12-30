@@ -468,11 +468,15 @@ export function buildDefaultSlotStatus(
   quantity: number,
   quantityKey: string | undefined,
   unitPrice: number,
+  bottles?: { "500": number; "750": number; "1000": number },
+  totalBottles?: number,
 ): DeliveryStatusValue {
   return {
     status: "pending",
     quantity,
     ...(quantityKey ? { quantityKey } : {}),
+    ...(bottles ? { bottles: { ...bottles } } : {}),
+    ...(totalBottles !== undefined ? { totalBottles } : {}),
     unitPrice,
     deliveredBy: "N/A",
     deliveredAt: null,

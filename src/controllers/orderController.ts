@@ -74,11 +74,24 @@ export const orderController = {
 
   async quoteSubscriptionPrices(req: Request, res: Response, next: NextFunction) {
     try {
-      const { addressId, item, eveningAddressId } = req.body;
-      const { approved, unitPrice, eveningUnitPrice } = await orderService.quoteSubscriptionPrices(
-        req.auth!.uid, addressId, item, eveningAddressId,
+      const { addressId, item, eveningAddressId, eveningQuantityKey, bottlePlan } = req.body;
+      const result = await orderService.quoteSubscriptionPrices(
+        req.auth!.uid,
+        addressId,
+        item,
+        eveningAddressId,
+        false,
+        bottlePlan,
+        eveningQuantityKey,
       );
-      res.json({ data: { approved, unitPrice, eveningUnitPrice } });
+      res.json({
+        data: {
+          approved: result.approved,
+          unitPrice: result.unitPrice,
+          eveningUnitPrice: result.eveningUnitPrice,
+          ...(result.bottlePlan ? { bottlePlan: result.bottlePlan } : {}),
+        },
+      });
     } catch (error) { next(error); }
   },
 

@@ -97,6 +97,25 @@ const scheduleSchema = z.object({
   dates: z.array(isoDate).min(1).max(31).optional(),
 });
 
+const bottleCountSchema = z.number().int().min(0).max(20);
+const slotBottlePlanSchema = z.object({
+  bottles: z
+    .object({
+      "500": bottleCountSchema,
+      "750": bottleCountSchema,
+      "1000": bottleCountSchema,
+    })
+    .strict(),
+  totalVolumeMl: z.number().int().nonnegative().optional(),
+  totalBottles: z.number().int().nonnegative().optional(),
+});
+const bottlePlanSchema = z
+  .object({
+    morning: slotBottlePlanSchema,
+    evening: slotBottlePlanSchema,
+  })
+  .strict();
+
 router.post(
   "/recurring",
   authenticate,
@@ -109,9 +128,11 @@ router.post(
       totalPrice: z.number().nonnegative(),
       recurrenceType: z.string(),
       eveningAddressId: z.string().min(1).max(128).optional(),
+      eveningQuantityKey: z.string().min(1).max(64).optional(),
       eveningUnitPrice: z.number().nonnegative().optional(),
       approvedPricingAccepted: z.boolean().optional(),
       quantity: z.string().optional(),
+      bottlePlan: bottlePlanSchema.optional(),
       routineType: z.enum(["morning", "evening", "both"]),
       activationDate: z.number().nullable(),
       endDate: z.number().nullable().optional(),
@@ -138,6 +159,8 @@ router.post(
   validate({ body: z.object({
     addressId: z.string().min(1),
     eveningAddressId: z.string().min(1).optional(),
+    eveningQuantityKey: z.string().min(1).max(64).optional(),
+    bottlePlan: bottlePlanSchema.optional(),
     item: orderItemSchema,
   }) }),
   orderController.quoteSubscriptionPrices,

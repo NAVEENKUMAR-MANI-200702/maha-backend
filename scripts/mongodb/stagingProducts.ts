@@ -27,6 +27,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
     isOutOfStock: false,
     quantities: {
       "500 ml": withFlatPrice(31),
+      "750 ml": withFlatPrice(47),
       "1 L": withFlatPrice(62),
     },
   },
@@ -44,6 +45,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
     isOutOfStock: false,
     quantities: {
       "500 ml": withFlatPrice(39),
+      "750 ml": withFlatPrice(59),
       "1 L": withFlatPrice(78),
     },
   },
@@ -61,6 +63,7 @@ export const STAGING_PRODUCTS: Omit<Product, "createdAt" | "updatedAt">[] = [
     isOutOfStock: false,
     quantities: {
       "500 ml": withFlatPrice(36),
+      "750 ml": withFlatPrice(54),
       "1 L": withFlatPrice(72),
     },
   },

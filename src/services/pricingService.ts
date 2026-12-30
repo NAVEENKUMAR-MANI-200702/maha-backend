@@ -1,6 +1,7 @@
 import { AppError } from "../middleware/errorHandler";
 import {
   Address,
+  DeliveryBottlePlan,
   HubLocation,
   OrderItem,
   OrderPricingSnapshot,
@@ -9,6 +10,10 @@ import {
 import { configRepository } from "../repositories/configRepository";
 import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
+import {
+  priceSlotBottlePlan,
+  resolveBottlePriceFromMap,
+} from "../utils/milkBottles";
 import {
   ADDRESS_DECLINED_MESSAGE,
   buildBasePriceSnapshot,
@@ -211,4 +216,28 @@ export async function priceOrder(
   });
 
   return { address, distanceKm, center, products, items: priced };
+}
+
+/**
+ * Prices one bottle-plan slot strictly from the database product record and address pricing.
+ * Returns null if any selected bottle size has no resolvable price or is unavailable.
+ */
+export function priceBottleSlot(
+  product: Product,
+  bottles: DeliveryBottlePlan["morning"]["bottles"],
+  address: Address,
+  distanceKm: number,
+  center: HubLocation,
+  estimate: boolean,
+): number | null {
+  const snapshot = buildOrderPricingSnapshot(
+    product,
+    distanceKm,
+    center,
+    address,
+    estimate,
+  );
+  return priceSlotBottlePlan(bottles, (sizeMl) =>
+    resolveBottlePriceFromMap(snapshot.quantityPrices, sizeMl),
+  );
 }
