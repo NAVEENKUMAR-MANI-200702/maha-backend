@@ -75,7 +75,9 @@ Resources:
               Resource: !Ref WhatsAppSsmParamArn
             - Effect: Allow
               Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
-              Resource: !Sub 'arn:${AWS::Partition}:s3:::${ExistingMediaBucket}/avatars/*'
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:s3:::${ExistingMediaBucket}/avatars/*'
+                - !Sub 'arn:${AWS::Partition}:s3:::${ExistingMediaBucket}/products/*'
       Events:
         CloseSubscriptionBills:
           Type: ScheduleV2

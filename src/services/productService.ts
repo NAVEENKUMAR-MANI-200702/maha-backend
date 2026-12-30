@@ -6,18 +6,26 @@ import {
   ProductPageResult,
   productRepository,
 } from "../repositories/productRepository";
+import { mediaService } from "./mediaService";
 
 export const productService = {
   async listProducts(): Promise<Product[]> {
     const products = await productRepository.listAll();
     const now = new Date();
-    return products.filter(
+    const active = products.filter(
       (product) => !product.deletedAt || new Date(product.deletedAt) > now,
     );
+    return Promise.all(active.map((p) => mediaService.resolveProductImages(p)));
   },
 
   async listProductsPage(query: ProductPageQuery): Promise<ProductPageResult> {
-    return productRepository.listPage(query);
+    const result = await productRepository.listPage(query);
+    return {
+      ...result,
+      items: await Promise.all(
+        result.items.map((p) => mediaService.resolveProductImages(p)),
+      ),
+    };
   },
 
   async getProductById(productId: string): Promise<Product> {
@@ -25,7 +33,7 @@ export const productService = {
     if (!product) {
       throw new AppError("Product not found", 404, "PRODUCT_NOT_FOUND");
     }
-    return product;
+    return mediaService.resolveProductImages(product);
   },
 
   async createProduct(
@@ -34,25 +42,45 @@ export const productService = {
     const now = new Date().toISOString();
     const product: Product = {
       ...input,
+      mainImage: mediaService.normalizeProductImageForStorage(input.mainImage),
+      ...(input.additionalImages
+        ? {
+            additionalImages: input.additionalImages.map((img) =>
+              mediaService.normalizeProductImageForStorage(img),
+            ),
+          }
+        : {}),
       id: randomUUID(),
       createdAt: now,
       updatedAt: now,
     };
-    return productRepository.create(product);
+    const created = await productRepository.create(product);
+    return mediaService.resolveProductImages(created);
   },
 
   async updateProduct(
     productId: string,
     updates: Partial<Product>,
   ): Promise<Product> {
+    const normalized: Partial<Product> = { ...updates };
+    if (normalized.mainImage !== undefined) {
+      normalized.mainImage = mediaService.normalizeProductImageForStorage(
+        normalized.mainImage,
+      );
+    }
+    if (normalized.additionalImages !== undefined) {
+      normalized.additionalImages = normalized.additionalImages.map((img) =>
+        mediaService.normalizeProductImageForStorage(img),
+      );
+    }
     const updated = await productRepository.update(productId, {
-      ...updates,
+      ...normalized,
       updatedAt: new Date().toISOString(),
     });
     if (!updated) {
       throw new AppError("Product not found", 404, "PRODUCT_NOT_FOUND");
     }
-    return updated;
+    return mediaService.resolveProductImages(updated);
   },
 
   async deleteProduct(productId: string): Promise<void> {

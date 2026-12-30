@@ -11,9 +11,14 @@ import { AppError } from "../middleware/errorHandler";
 
 const MAX_AVATAR_BYTES = 1_048_576; // 1 MiB decoded image limit
 const SIGNED_URL_EXPIRES_SECONDS = 7 * 24 * 60 * 60; // 7 days (SigV4 max)
+const PRODUCT_URL_CACHE_MS = 24 * 60 * 60 * 1000; // Reuse signed URL for 1 day (6+ days validity left)
 
 let cachedClient: S3Client | null = null;
 let cachedRegion = "";
+const signedProductUrlCache = new Map<
+  string,
+  { url: string; refreshAtMs: number }
+>();
 
 function getMediaBucket(): string {
   return (process.env.MEDIA_S3_BUCKET ?? env.MEDIA_S3_BUCKET ?? "").trim();
@@ -241,5 +246,94 @@ export const mediaService = {
     } catch {
       return false;
     }
+  },
+
+  extractProductImageKey(value?: string | null): string | null {
+    const trimmed = value?.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("products/") && !trimmed.includes("..")) {
+      return trimmed.split(/[?#]/)[0];
+    }
+    const bucket = getMediaBucket();
+    if (!bucket) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:") return null;
+      const expectedHosts = new Set([
+        `${bucket}.s3.amazonaws.com`,
+        `${bucket}.s3.${(process.env.AWS_REGION ?? env.AWS_REGION).trim() || "ap-south-1"}.amazonaws.com`,
+      ]);
+      const publicBase = getMediaPublicBaseUrl();
+      if (publicBase) {
+        try {
+          expectedHosts.add(new URL(publicBase).hostname);
+        } catch {
+          // ignore malformed optional public base
+        }
+      }
+      if (!expectedHosts.has(parsed.hostname)) return null;
+      const key = parsed.pathname.replace(/^\/+/, "");
+      if (!key.startsWith("products/") || key.includes("..")) return null;
+      return key;
+    } catch {
+      return null;
+    }
+  },
+
+  normalizeProductImageForStorage(value: string): string {
+    const key = this.extractProductImageKey(value);
+    const bucket = getMediaBucket();
+    if (!key || !bucket) return value;
+    const region = (process.env.AWS_REGION ?? env.AWS_REGION).trim() || "ap-south-1";
+    const publicBase = getMediaPublicBaseUrl();
+    return publicBase
+      ? `${publicBase}/${key}`
+      : `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+  },
+
+  async signProductImageUrl(value?: string | null): Promise<string> {
+    const raw = value?.trim() ?? "";
+    if (!raw) return raw;
+    const key = this.extractProductImageKey(raw);
+    const bucket = getMediaBucket();
+    if (!bucket || !key) return raw;
+    const publicBase = getMediaPublicBaseUrl();
+    if (publicBase) return `${publicBase}/${key}`;
+    const cacheKey = `${bucket}:${key}`;
+    const cached = signedProductUrlCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && cached.refreshAtMs > now) {
+      return cached.url;
+    }
+    const url = await getSignedUrl(
+      getS3Client(),
+      new GetObjectCommand({ Bucket: bucket, Key: key }),
+      { expiresIn: SIGNED_URL_EXPIRES_SECONDS },
+    );
+    signedProductUrlCache.set(cacheKey, {
+      url,
+      refreshAtMs: now + PRODUCT_URL_CACHE_MS,
+    });
+    return url;
+  },
+
+  async resolveProductImages<
+    T extends { mainImage: string; additionalImages?: string[] },
+  >(product: T): Promise<T> {
+    const [mainImage, additionalImages] = await Promise.all([
+      this.signProductImageUrl(product.mainImage),
+      product.additionalImages?.length
+        ? Promise.all(
+            product.additionalImages.map((img) =>
+              this.signProductImageUrl(img),
+            ),
+          )
+        : Promise.resolve(product.additionalImages),
+    ]);
+    return {
+      ...product,
+      mainImage,
+      ...(additionalImages !== undefined ? { additionalImages } : {}),
+    };
   },
 };
