@@ -48,9 +48,10 @@ const imageValueSchema = z
   .refine(
     (val) =>
       val === "" ||
+      /^avatar-[1-8]$/.test(val) ||
       /^https?:\/\/.+$/i.test(val) ||
       /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
-    "Profile photo must be a valid URL or compressed JPEG/PNG/WebP image",
+    "Profile photo must be a valid avatar ID, URL, or compressed JPEG/PNG/WebP image",
   );
 
 const profileAddressSchema = z.object({
