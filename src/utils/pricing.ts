@@ -1,5 +1,5 @@
 import dayjs from "dayjs";
-import { Address, DeliveryStatusValue, Order, Product, QuantityPricing } from "../models/domain";
+import { Address, DeliveryStatusValue, Order, OrderPricingSnapshot, Product, QuantityPricing } from "../models/domain";
 import { priceForDistance } from "./priceRule";
 import { businessToday, isBeforeActivation, istDayStartMs } from "./schedule";
 
@@ -51,6 +51,64 @@ export function liquidPackageMl(quantityKey: string): number | null {
 
 export function priceForLiquidPackage(litrePrice: number, ml: number): number {
   return Math.round(Math.round(litrePrice * 100) * ml / 1000) / 100;
+}
+
+/** The ml of an amount above 1 litre that needs no entry in the product: whole steps of 250 ml, up to 10 litres. Written "1.75 litre" or "1750 ml", so that orders hold no other spellings. */
+export function largeSizeMl(quantityKey: string): number | null {
+  const ml = liquidPackageMl(quantityKey);
+  if (ml === null || ml <= 1000 || ml > 10000 || ml % 250 !== 0) return null;
+  return quantityKey === `${ml / 1000} litre` || quantityKey === `${ml} ml` ? ml : null;
+}
+
+/** The 1 litre price times the litres, rounded up to a full rupee. The app has the same rule (distancePricing.ts). */
+export function priceForLargeSize(litrePrice: number, ml: number): number {
+  return Math.ceil((Math.round(litrePrice * 100) * ml) / 100000);
+}
+
+const keyWithMl = (keys: string[], ml: number) => keys.find((key) => liquidPackageMl(key) === ml);
+
+/**
+ * Where the price of a size comes from: its own entry in the product, or for an amount above
+ * 1 litre the entry of 1 litre (then with `ml`). Null when the product cannot be sold in this size.
+ */
+export function productSizeSource(product: Product, quantityKey: string): { key: string; ml?: number } | null {
+  if (product.quantities?.[quantityKey]) return { key: quantityKey };
+  const ml = largeSizeMl(quantityKey);
+  if (ml === null || !product.isRecurringOrder) return null;
+  const keys = Object.keys(product.quantities ?? {});
+  const listed = keyWithMl(keys, ml);
+  if (listed) return { key: listed };
+  const litre = keyWithMl(keys, 1000);
+  return litre ? { key: litre, ml } : null;
+}
+
+/** The price of a size in a list of saved prices; an amount above 1 litre follows the 1 litre price in it. */
+export function priceFromList(prices: Record<string, number> | undefined, quantityKey: string): number | undefined {
+  if (!prices || prices[quantityKey] !== undefined) return prices?.[quantityKey];
+  const ml = largeSizeMl(quantityKey);
+  if (ml === null) return undefined;
+  const listed = keyWithMl(Object.keys(prices), ml);
+  if (listed) return prices[listed];
+  const litre = keyWithMl(Object.keys(prices), 1000);
+  return litre ? priceForLargeSize(prices[litre], ml) : undefined;
+}
+
+/** The snapshot with a price for each of these amounts above 1 litre. The prices it already has never change. */
+export function withLargeSizes<T extends OrderPricingSnapshot | undefined>(snapshot: T, sizes: string[]): T {
+  if (!snapshot) return snapshot;
+  const missing = sizes.filter((size) => snapshot.quantityPrices[size] === undefined);
+  const added = (prices: Record<string, number> | undefined) =>
+    Object.fromEntries(missing.flatMap((size) => {
+      const price = priceFromList(prices, size);
+      return price === undefined ? [] : [[size, price]];
+    }));
+  const prices = added(snapshot.quantityPrices);
+  if (Object.keys(prices).length === 0) return snapshot;
+  return {
+    ...snapshot,
+    quantityPrices: { ...snapshot.quantityPrices, ...prices },
+    ...(snapshot.basePrices ? { basePrices: { ...snapshot.basePrices, ...added(snapshot.basePrices) } } : {}),
+  };
 }
 
 export function calculateDistanceKm(

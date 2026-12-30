@@ -219,6 +219,37 @@ describe("S3 Profile Image Storage & Presigned Hydration", () => {
     expect(storedObjects.size).toBe(0);
   });
 
+  describe("built-in avatars of the app", () => {
+    const send = (method: "put" | "patch", path: string, body: object) => {
+      const { token } = signAccessToken({ uid: "phone_s3user", role: "user", phoneVerified: true });
+      return request(app)[method](path).set("Authorization", `Bearer ${token}`).send(body);
+    };
+    // As the app sends it: the name and the avatar, no address.
+    const saveProfile = (profileImage: string) =>
+      send("put", "/api/users/me/profile", { fullName: "Dairy Customer", profileImage });
+
+    it.each(["avatar-1", "avatar-3", "avatar-8"])("saves %s with the profile and returns it", async (avatar) => {
+      const res = await saveProfile(avatar);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ fullName: "Dairy Customer", profileImage: avatar });
+      expect(storedUser?.profileImage).toBe(avatar);
+      expect(mediaService.uploadAvatarImage).not.toHaveBeenCalled();
+    });
+
+    it("accepts an avatar in a single update too", async () => {
+      const res = await send("patch", "/api/users/me", { profileImage: "avatar-3" });
+      expect(res.status).toBe(200);
+      expect(res.body.data.profileImage).toBe("avatar-3");
+      expect(storedUser?.profileImage).toBe("avatar-3");
+    });
+
+    it.each(["avatar-0", "avatar-9", "avatar-3x", "xavatar-3"])("refuses the unknown name %s", async (name) => {
+      const res = await saveProfile(name);
+      expect(res.status).toBe(400);
+      expect(storedUser?.profileImage).toBe("");
+    });
+  });
+
   it("rejects spoofed non-image base64 payloads", async () => {
     const fakeDataUri = `data:image/jpeg;base64,${Buffer.from("not-a-jpeg").toString("base64")}`;
     const bucket = process.env.MEDIA_S3_BUCKET;

@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import dayjs from "dayjs";
 import { AppError } from "../middleware/errorHandler";
-import { Address, ChangeRecord, DeliverySlot, Order, UserRole } from "../models/domain";
+import {
+  Address,
+  ChangeRecord,
+  DeliverySlot,
+  Order,
+  OrderPricingSnapshot,
+  UserRole,
+} from "../models/domain";
 import {
   ChangeAlreadyRecordedError,
   OrderConflictError,
@@ -9,7 +16,7 @@ import {
   withOrderRetry,
 } from "../repositories/orderRepository";
 import { userRepository } from "../repositories/userRepository";
-import { ADDRESS_DECLINED_MESSAGE } from "../utils/pricing";
+import { ADDRESS_DECLINED_MESSAGE, largeSizeMl, liquidPackageMl, priceForLargeSize, withLargeSizes } from "../utils/pricing";
 import {
   AddressQuote,
   AddressRecordFields,
@@ -26,12 +33,15 @@ import {
   countDeliveries,
   DayChange,
   isSameAddress,
+  orderUnitPrice,
+  PlanChange,
   sameMapPoint,
   sameTotal,
   scheduledTotalOf,
   settleAddressRequest,
   SettleOutcome,
   sizesForAddressChange,
+  slotQuantityKey,
 } from "../utils/subscriptionChange";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
@@ -39,6 +49,7 @@ import {
   ADDRESS_NOT_FOUND_MESSAGE,
   buildOrderPricingSnapshot,
   priceOrder,
+  priceSizeForOrder,
 } from "./pricingService";
 
 // Changes to a running subscription (plan v6, slice S2): day changes. One request is:
@@ -157,13 +168,18 @@ function messageFor(order: Order, change: DayChange, summary: ChangeSummary): Ch
         `Moved: ${refsText(summary.removed)} to ${dayLabel(change.toDate)}. ${total}`,
         "subscription_changed",
       );
-    case "plan":
+    case "plan": {
+      const sizes = (summary.quantities ?? []).map((entry) =>
+        `${entry.slot} ${entry.before ? `${entry.before} to ` : ""}${entry.after}`);
+      const plan = [FREQUENCY_LABEL[order.schedule?.frequency ?? "daily"], routineLabel(order), ...sizes].join(", ");
+      const onlySizes = sizes.length > 0 && !change.frequency && !change.routineType;
       return {
         title: "Delivery plan updated",
-        body: `${FREQUENCY_LABEL[order.schedule?.frequency ?? "daily"]}, ${routineLabel(order)}, from ${dayLabel(change.fromDate)}. ${total}`,
+        body: `${onlySizes ? `Quantity changed: ${sizes.join(", ")}` : plan}, from ${dayLabel(change.fromDate)}. ${total}`,
         type: "subscription_changed",
         persistInApp: false,
       };
+    }
     case "cancelAddress":
       return updated(
         "The request for a new address was cancelled. We deliver to your current address.",
@@ -346,13 +362,13 @@ async function quoteAddress(
   }
 
   const item = order.orderItems[0];
-  const ownSize = String(item.quantityKey ?? item.quantity);
+  const ownSize = slotQuantityKey(order, edited?.slot ?? "morning");
   let priced;
   try {
     priced = await priceOrder(
       order.userId,
       address.id,
-      sizesForAddressChange(order, now).map((size) => ({
+      sizesForAddressChange(order, now, edited?.slot).map((size) => ({
         productId: item.productId,
         quantityKey: size,
         quantity: size,
@@ -377,7 +393,9 @@ async function quoteAddress(
     pricing: {
       price: own.price,
       ...(own.basePrice !== undefined ? { basePrice: own.basePrice } : {}),
-      snapshot: buildOrderPricingSnapshot(product, priced.distanceKm, priced.center, address),
+      snapshot: buildOrderPricingSnapshot(
+        product, priced.distanceKm, priced.center, address, false, priced.items.map((entry) => entry.quantityKey as string),
+      ),
     },
   };
 }
@@ -446,6 +464,80 @@ export async function notifyEditedAddress(applied: AppliedChange, addressId: str
   await notifyAfterChange(applied.order, change, applied.summary, { uid: applied.order.userId, role: "user" });
 }
 
+/** The order's price snapshot with a price for every new size it has none for; undefined when it has them all. */
+async function snapshotForSizes(order: Order, change: PlanChange): Promise<OrderPricingSnapshot | undefined> {
+  let pricingSnapshot: OrderPricingSnapshot | undefined;
+  for (const slot of ["morning", "evening"] as const) {
+    const size = change.quantities?.[slot];
+    // A separate evening address has only the prices agreed for it, as with one delivery.
+    if (!size || (slot === "evening" && order.eveningPricingSnapshot)) continue;
+    const current = pricingSnapshot ? { ...order, pricingSnapshot } : order;
+    if (orderUnitPrice(current, size, slot) !== null) continue;
+    pricingSnapshot = (await priceSizeForOrder(current, size)).pricingSnapshot;
+  }
+  return pricingSnapshot;
+}
+
+/**
+ * The order with a price for new amounts above 1 litre in its other price lists too: that of a
+ * separate evening address and that of an address that waits for approval.
+ */
+function withLargeSizesEverywhere(order: Order, sizes: string[]): Order {
+  const waiting = order.pendingAddressChange;
+  return {
+    ...order,
+    ...(order.eveningPricingSnapshot
+      ? { eveningPricingSnapshot: withLargeSizes(order.eveningPricingSnapshot, sizes) } : {}),
+    ...(waiting?.pricingSnapshot
+      ? { pendingAddressChange: { ...waiting, pricingSnapshot: withLargeSizes(waiting.pricingSnapshot, sizes) } } : {}),
+  };
+}
+
+/**
+ * Before a waiting address is settled: amounts above 1 litre get the 1 litre price that will
+ * count, the one the admin typed or else the one of the request. They are not in the admin's list.
+ */
+function withReviewedLargeSizes(order: Order, address: Address, now: Date): Order {
+  const waiting = order.pendingAddressChange;
+  if (!waiting || waiting.address.id !== address.id) return order;
+  const sizes = sizesForAddressChange(order, now, waiting.slot).filter((size) => largeSizeMl(size) !== null);
+  if (sizes.length === 0) return order;
+  const reviewed = address.deliveryPricing;
+  const typed = Object.fromEntries([
+    ...(reviewed?.litrePrices?.length ? reviewed.approvedPrices ?? [] : []),
+    ...(reviewed?.overrides ?? []),
+  ].filter((entry) => entry.productId === order.orderItems[0]?.productId).map((entry) => [entry.quantityKey, entry.price]));
+  const litre = Object.keys(typed).find((key) => liquidPackageMl(key) === 1000);
+  // The product may list the same amount under another name ("1750 ml" for "1.75 litre").
+  const sameAmount = Object.fromEntries(sizes.flatMap((size) => {
+    const key = size in typed ? size : Object.keys(typed).find((name) => liquidPackageMl(name) === largeSizeMl(size));
+    return key ? [[size, typed[key]]] : [];
+  }));
+  const before = waiting.pricingSnapshot ??
+    (litre ? (waiting.slot === "evening" ? order.eveningPricingSnapshot : undefined) ?? order.pricingSnapshot : undefined);
+  if (!before) return order;
+  // Only prices that were worked out from the old 1 litre price follow the new one; a listed size keeps its own.
+  const oldLitre = Object.keys(before.quantityPrices).find((key) => liquidPackageMl(key) === 1000);
+  const followsLitre = (size: string) => oldLitre !== undefined &&
+    before.quantityPrices[size] === priceForLargeSize(before.quantityPrices[oldLitre], largeSizeMl(size)!);
+  const replaced = sizes.filter((size) => size in sameAmount ||
+    (litre && size in before.quantityPrices && followsLitre(size)));
+  const without = (prices: Record<string, number>) =>
+    Object.fromEntries(Object.entries(prices).filter(([size]) => !replaced.includes(size)));
+  const pricingSnapshot = withLargeSizes({
+    ...before,
+    quantityPrices: { ...without(before.quantityPrices), ...typed, ...sameAmount },
+    // A typed price has no split into base price and distance amount.
+    ...(before.basePrices ? { basePrices: without(before.basePrices) } : {}),
+  }, sizes);
+  if (pricingSnapshot.basePrices) pricingSnapshot.basePrices = without(pricingSnapshot.basePrices);
+  const own = slotQuantityKey(order, waiting.slot ?? "morning");
+  const price = largeSizeMl(own) !== null ? pricingSnapshot.quantityPrices[own] : undefined;
+  const next = { ...waiting, pricingSnapshot, ...(price !== undefined ? { price } : {}) };
+  if (replaced.includes(own)) delete next.basePrice;
+  return { ...order, pendingAddressChange: next };
+}
+
 /** Works out one change with the pure rules. Nothing is read from the clock here: `now` comes in. */
 async function applyChange(
   order: Order,
@@ -457,7 +549,9 @@ async function applyChange(
   if (change.type === "address") return applyAddress(order, change, now, actor);
   if (change.type === "cancelAddress") return applyCancelAddress(order, now);
   if (change.type === "plan") {
-    const result = applyPlanChange(order, change, now);
+    const sizes = Object.values(change.quantities ?? {}).filter((size) => size !== undefined);
+    const prepared = withLargeSizesEverywhere(order, sizes);
+    const result = applyPlanChange(prepared, change, now, await snapshotForSizes(prepared, change));
     return {
       ...result,
       record: {
@@ -697,7 +791,10 @@ export const subscriptionChangeService = {
       const order = await orderRepository.getById(params.orderId);
       if (!order) return "none" as const;
       const now = new Date();
-      const settled = settleAddressRequest(order, params.address, params.decision, now);
+      const settled = settleAddressRequest(
+        params.decision === "approved" ? withReviewedLargeSizes(order, params.address, now) : order,
+        params.address, params.decision, now,
+      );
       if (!settled) return "none" as const;
       const { type, ...fields } = settled.record;
       const record = buildChangeRecord({

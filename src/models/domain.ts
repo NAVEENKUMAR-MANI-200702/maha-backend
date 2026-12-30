@@ -590,6 +590,7 @@ export interface Order {
   isRecurring: boolean;
   recurrenceType: RecurrenceType;
   quantity?: string;
+  /** Size of the evening deliveries. Only set when it differs from the order's size (the morning). */
   eveningQuantityKey?: string;
   bottlePlan?: DeliveryBottlePlan;
   routineType?: RoutineType;

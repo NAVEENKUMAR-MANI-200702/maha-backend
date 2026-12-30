@@ -17,7 +17,7 @@ import { routeRepository } from "../repositories/routeRepository";
 import { userRepository } from "../repositories/userRepository";
 import { toValidGeoPoint } from "../utils/routeLogistics";
 import {
-  activateApprovedOrder,  
+  activateApprovedOrder,
   ADDRESS_DECLINED_MESSAGE,
   buildQuantityPriceSnapshot,
   calculateScheduledItemsTotal,
@@ -32,6 +32,7 @@ import {
   isRequestOfOwnAddress,
   orderUnitPrice,
   SettleOutcome,
+  slotQuantityKey,
 } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
@@ -388,7 +389,7 @@ export const addressService = {
             const saved = addressForSlot(before, date, slot);
             if (state?.status === 'delivered' && !state.deliveryAddress && saved.id === addressId) {
               state.deliveryAddress = { id: saved.id, ...deliveryFieldsOf(saved) };
-              const size = state.quantityKey ?? String(before.orderItems[0]?.quantityKey ?? before.orderItems[0]?.quantity);
+              const size = state.quantityKey ?? slotQuantityKey(before, slot);
               state.unitPrice ??= orderUnitPrice(before, size, slot) ?? undefined;
             }
           }

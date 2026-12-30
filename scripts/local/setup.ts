@@ -43,6 +43,14 @@ async function main() {
             { minKm: 5, maxKm: null, price: 35 },
           ],
         },
+        "750 ml": {
+          basePrice: 45,
+          highestPrice: 49,
+          distancePricing: [
+            { minKm: 0, maxKm: 5, price: 45 },
+            { minKm: 5, maxKm: null, price: 49 },
+          ],
+        },
         "1 litre": {
           basePrice: 60,
           highestPrice: 65,

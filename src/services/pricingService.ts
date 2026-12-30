@@ -3,6 +3,7 @@ import {
   Address,
   DeliveryBottlePlan,
   HubLocation,
+  Order,
   OrderItem,
   OrderPricingSnapshot,
   Product,
@@ -21,8 +22,12 @@ import {
   calculateDistanceKm,
   defaultSubscriptionPrice,
   liquidPackageMl,
+  priceForLargeSize,
   priceForLiquidPackage,
+  priceFromList,
+  productSizeSource,
   resolveProductQuantityPrice,
+  withLargeSizes,
 } from "../utils/pricing";
 
 // The texts below are also keys in the app's locale files; keep them identical.
@@ -66,7 +71,8 @@ function approvedLitreSizePrice(address: Address | undefined, productId: string,
 /**
  * The prices an order keeps of the product at the distance it was priced for: every
  * available size with its price and base price, the limit and the centre. Used when an
- * order is placed and when its address changes.
+ * order is placed and when its address changes. `sizes`: the sizes the order uses, so that
+ * amounts above 1 litre, which the product does not list, get their price too.
  */
 export function buildOrderPricingSnapshot(
   product: Product,
@@ -74,10 +80,11 @@ export function buildOrderPricingSnapshot(
   center: HubLocation,
   address?: Address,
   estimate = false,
+  sizes: string[] = [],
 ): OrderPricingSnapshot {
   const highestPriceKm = center.highestPriceKm ?? null;
   const basePrices = buildBasePriceSnapshot(product, distanceKm, highestPriceKm);
-  return {
+  const snapshot: OrderPricingSnapshot = {
     distanceKm,
     quantityPrices: estimate
       ? Object.fromEntries(Object.entries(product.quantities).flatMap(([key, pricing]) => {
@@ -97,6 +104,11 @@ export function buildOrderPricingSnapshot(
     highestPriceKm,
     center: snapshotCenter(center),
   };
+  // A listed size that has no price at this distance stays without one.
+  return withLargeSizes(snapshot, sizes.filter((size) => {
+    const source = productSizeSource(product, size);
+    return source !== null && source.key in snapshot.quantityPrices;
+  }));
 }
 
 /**
@@ -132,6 +144,122 @@ export async function getDeliveryDistance(
   return {
     distanceKm: calculateDistanceKm(latitude, longitude, hub.latitude, hub.longitude),
     center: hub,
+  };
+}
+
+/**
+ * The price of a size the running order has no agreed price for: today's product prices at the
+ * stored distance. Returns the order's snapshot with that size added; the prices it already
+ * has never change. Used for one delivery and for all remaining deliveries.
+ */
+export async function priceSizeForOrder(
+  order: Order,
+  quantityKey: string,
+): Promise<{ unitPrice: number; pricingSnapshot: OrderPricingSnapshot }> {
+  const item = order.orderItems?.[0];
+  const snapshot = order.pricingSnapshot;
+  const originalQuantityKey = String(item?.quantityKey ?? item?.quantity ?? "");
+  const productId = item?.productId;
+  if (!productId) {
+    throw new AppError(
+      "The product for this subscription could not be found.",
+      404,
+      "PRODUCT_NOT_FOUND",
+    );
+  }
+
+  const productData = await productRepository.getById(productId);
+  const source = productData && productSizeSource(productData, quantityKey);
+  if (!productData || !source) {
+    throw new AppError(
+      `The ${quantityKey} size is no longer available for this product.`,
+      400,
+      "QUANTITY_UNAVAILABLE",
+    );
+  }
+
+  // The stored distance is used when there is one. Otherwise it is worked out
+  // from the address in the same place as for new orders.
+  let pricingDistanceKm = snapshot?.distanceKm ?? null;
+  let currentCenter: HubLocation | null = null;
+  if (pricingDistanceKm === null) {
+    try {
+      const located = await getDeliveryDistance(order.address);
+      pricingDistanceKm = located.distanceKm;
+      currentCenter = located.center;
+    } catch (error) {
+      if (error instanceof AppError && error.code === "ADDRESS_LOCATION_REQUIRED") {
+        throw new AppError(
+          "This older subscription has no saved delivery distance. Update its address location before changing quantity.",
+          400,
+          "MISSING_LOCATION",
+        );
+      }
+      throw error;
+    }
+  } else {
+    // A missing center must not break a size change when the distance is stored.
+    currentCenter = await configRepository.getHubLocation();
+  }
+  const highestPriceKm = currentCenter?.highestPriceKm ?? null;
+
+  const resolvedPrice = resolveProductQuantityPrice(
+    productData,
+    source.key,
+    pricingDistanceKm,
+    highestPriceKm,
+  );
+  if (resolvedPrice.price === null) {
+    throw new AppError(
+      `No ${quantityKey} price is configured for this delivery distance.`,
+      400,
+      "PRICE_NOT_CONFIGURED",
+    );
+  }
+
+  const currentCatalogPrices = buildQuantityPriceSnapshot(
+    productData,
+    pricingDistanceKm,
+    highestPriceKm,
+  );
+  const currentBasePrices = buildBasePriceSnapshot(productData, pricingDistanceKm, highestPriceKm);
+  const savedPrices = snapshot?.quantityPrices ?? {};
+  const originalPriceStored =
+    Boolean(originalQuantityKey) && Number.isFinite(Number(item?.price));
+  // A base price is written only for sizes priced now, never for a size whose price was already stored.
+  const basePricesPricedNow = Object.fromEntries(
+    Object.entries(currentBasePrices).filter(
+      ([key]) => !(key in savedPrices) && !(originalPriceStored && key === originalQuantityKey),
+    ),
+  );
+  // An amount above 1 litre follows the 1 litre price agreed for this order, if there is one.
+  const agreedPrices = originalPriceStored
+    ? { ...savedPrices, [originalQuantityKey]: Number(item?.price ?? 0) }
+    : savedPrices;
+  const unitPrice = source.ml === undefined
+    ? resolvedPrice.price
+    : priceFromList({ [source.key]: resolvedPrice.price, ...agreedPrices }, quantityKey)
+      ?? priceForLargeSize(resolvedPrice.price, source.ml);
+  const mergedBasePrices = { ...(snapshot?.basePrices ?? {}), ...basePricesPricedNow };
+  return {
+    unitPrice,
+    pricingSnapshot: {
+      ...snapshot,
+      distanceKm: pricingDistanceKm,
+      quantityPrices: {
+        ...currentCatalogPrices,
+        ...savedPrices,
+        ...(originalPriceStored ? { [originalQuantityKey]: Number(item?.price ?? 0) } : {}),
+        [quantityKey]: unitPrice,
+      },
+      ...(Object.keys(mergedBasePrices).length > 0 ? { basePrices: mergedBasePrices } : {}),
+      highestPriceKm: snapshot?.highestPriceKm ?? highestPriceKm,
+      ...(snapshot?.center
+        ? { center: snapshot.center }
+        : currentCenter
+          ? { center: snapshotCenter(currentCenter) }
+          : {}),
+    },
   };
 }
 
@@ -185,23 +313,27 @@ export async function priceOrder(
     }
     const quantityKey =
       item.quantityKey ?? Object.keys(product.quantities ?? {})[0] ?? "";
-    if (!product.quantities?.[quantityKey]) {
+    const source = productSizeSource(product, quantityKey);
+    // Sizes the product does not list are for subscriptions only.
+    if (!source || (mode === "standard" && source.key !== quantityKey)) {
       throw new AppError(ITEM_UNAVAILABLE_MESSAGE, 400, "QUANTITY_UNAVAILABLE");
     }
     const resolved = resolveProductQuantityPrice(
       product,
-      quantityKey,
+      source.key,
       distanceKm,
       highestPriceKm,
     );
+    const { ml } = source;
+    const forSize = (value: number) => (ml === undefined ? value : priceForLargeSize(value, ml));
     const estimate = mode === "estimate" || (mode === "subscription" && address.isApproved !== "approved");
     const matchesSize = (entry: { productId: string; quantityKey: string }) =>
-      entry.productId === product.id && entry.quantityKey === quantityKey;
+      entry.productId === product.id && entry.quantityKey === source.key;
     const reviewedPrice = mode === "standard" ? undefined :
       address.deliveryPricing?.overrides?.find(matchesSize)?.price ??
       address.deliveryPricing?.approvedPrices?.find(matchesSize)?.price ??
-      (resolved.price !== null ? approvedLitreSizePrice(address, product.id, quantityKey) : undefined);
-    const price = estimate ? defaultSubscriptionPrice(product.quantities[quantityKey])
+      (resolved.price !== null ? approvedLitreSizePrice(address, product.id, source.key) : undefined);
+    const price = estimate ? defaultSubscriptionPrice(product.quantities[source.key])
       : (reviewedPrice ?? resolved.price);
     if (price === null) {
       throw new AppError(ITEM_UNAVAILABLE_MESSAGE, 400, "DELIVERY_UNAVAILABLE");
@@ -210,8 +342,8 @@ export async function priceOrder(
       ...item,
       productName: product.name,
       quantityKey,
-      price,
-      ...(!estimate && "basePrice" in resolved && resolved.basePrice !== undefined ? { basePrice: resolved.basePrice } : {}),
+      price: forSize(price),
+      ...(!estimate && "basePrice" in resolved && resolved.basePrice !== undefined ? { basePrice: forSize(resolved.basePrice) } : {}),
     };
   });
 
