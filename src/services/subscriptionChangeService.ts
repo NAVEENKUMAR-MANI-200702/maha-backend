@@ -43,6 +43,13 @@ import {
   sizesForAddressChange,
   slotQuantityKey,
 } from "../utils/subscriptionChange";
+import {
+  BOTTLE_SIZES_ML,
+  type BottleSizeKey,
+  bottleLabelForMl,
+  buildSlotBottlePlan,
+  resolveBottlePriceFromMap,
+} from "../utils/milkBottles";
 import { configService } from "./configService";
 import { notificationService } from "./notificationService";
 import {
@@ -561,9 +568,51 @@ async function applyChange(
       },
     };
   }
-  const result = applyDayChange(order, change, now, options);
+  let preparedOrder = order;
+  if (change.type === "add" && change.bottles) {
+    let slotPlan: ReturnType<typeof buildSlotBottlePlan>;
+    try {
+      slotPlan = buildSlotBottlePlan(change.bottles);
+    } catch (err) {
+      throw new AppError(
+        err instanceof Error ? err.message : "Invalid bottle quantities.",
+        400,
+        "INVALID_QUANTITY",
+      );
+    }
+    if (slotPlan.totalBottles <= 0) {
+      throw new AppError("Please select at least one bottle.", 400, "INVALID_QUANTITY");
+    }
+    const needsSharedSnapshot = change.slots.some(
+      (slot) => !(slot === "evening" && order.eveningPricingSnapshot),
+    );
+    if (needsSharedSnapshot) {
+      let updatedSnapshot = order.pricingSnapshot;
+      for (const sizeMl of BOTTLE_SIZES_ML) {
+        const key = String(sizeMl) as BottleSizeKey;
+        if (slotPlan.bottles[key] <= 0) continue;
+        if (resolveBottlePriceFromMap(updatedSnapshot?.quantityPrices, sizeMl) !== null) {
+          continue;
+        }
+        const priced = await priceSizeForOrder(
+          { ...order, pricingSnapshot: updatedSnapshot },
+          bottleLabelForMl(sizeMl),
+        );
+        updatedSnapshot = priced.pricingSnapshot;
+      }
+      if (updatedSnapshot && updatedSnapshot !== order.pricingSnapshot) {
+        preparedOrder = { ...order, pricingSnapshot: updatedSnapshot };
+      }
+    }
+  }
+  const result = applyDayChange(preparedOrder, change, now, options);
+  const nextOrder =
+    preparedOrder.pricingSnapshot && preparedOrder.pricingSnapshot !== order.pricingSnapshot
+      ? { ...result.order, pricingSnapshot: preparedOrder.pricingSnapshot }
+      : result.order;
   return {
     ...result,
+    order: nextOrder,
     record: change.type === "move" ? { fromDate: change.fromDate, toDate: change.toDate } : {},
   };
 }

@@ -169,6 +169,7 @@ export const orderController = {
         selectedSlotModify: req.body.selectedSlotModify,
         selectedDateModify: req.body.selectedDateModify,
         newQuantity: req.body.newQuantity,
+        bottles: req.body.bottles,
       });
       res.json({ data: order });
     } catch (error) {

@@ -98,14 +98,15 @@ const scheduleSchema = z.object({
 });
 
 const bottleCountSchema = z.number().int().min(0).max(20);
+const bottleCountsSchema = z
+  .object({
+    "500": bottleCountSchema,
+    "750": bottleCountSchema,
+    "1000": bottleCountSchema,
+  })
+  .strict();
 const slotBottlePlanSchema = z.object({
-  bottles: z
-    .object({
-      "500": bottleCountSchema,
-      "750": bottleCountSchema,
-      "1000": bottleCountSchema,
-    })
-    .strict(),
+  bottles: bottleCountsSchema,
   totalVolumeMl: z.number().int().nonnegative().optional(),
   totalBottles: z.number().int().nonnegative().optional(),
 });
@@ -225,11 +226,17 @@ router.patch(
   requireUserProfile,
   requireNotBlocked,
   validate({
-    body: z.object({
-      selectedSlotModify: z.enum(["morning", "evening", "both"]),
-      selectedDateModify: z.string().min(1),
-      newQuantity: z.union([z.number(), z.string()]),
-    }),
+    body: z
+      .object({
+        selectedSlotModify: z.enum(["morning", "evening", "both"]),
+        selectedDateModify: z.string().min(1),
+        newQuantity: z.union([z.number(), z.string()]).optional(),
+        bottles: bottleCountsSchema.optional(),
+      })
+      .refine(
+        (body) => body.bottles !== undefined || body.newQuantity !== undefined,
+        { message: "Either bottles or newQuantity is required." },
+      ),
   }),
   orderController.updateQuantity,
 );
@@ -268,9 +275,15 @@ const dayChangeSchema = z.union([
   z.object({ type: z.literal("address"), addressId: z.string().min(1).max(128) }),
   z.object({ type: z.literal("cancelAddress") }),
   z.object({
-    type: z.union([z.literal("skip"), z.literal("restore"), z.literal("add")]),
+    type: z.union([z.literal("skip"), z.literal("restore")]),
     date: dateText,
     slots: slotList,
+  }),
+  z.object({
+    type: z.literal("add"),
+    date: dateText,
+    slots: slotList,
+    bottles: bottleCountsSchema.optional(),
   }),
   z.object({
     type: z.literal("move"),

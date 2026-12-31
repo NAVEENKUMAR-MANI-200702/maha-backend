@@ -52,7 +52,12 @@ import {
 } from "../utils/subscriptionChange";
 import { notificationService } from "./notificationService";
 import {
+  BOTTLE_SIZES_ML,
+  type BottleCounts,
+  type BottleSizeKey,
+  bottleLabelForMl,
   buildDeliveryBottlePlan,
+  buildSlotBottlePlan,
   formatBottleSummary,
   priceSlotBottlePlan,
   resolveBottlePriceFromMap,
@@ -1137,7 +1142,8 @@ export const orderService = {
     requesterRole: UserRole;
     selectedSlotModify: RoutineType;
     selectedDateModify: string;
-    newQuantity: number | string;
+    newQuantity?: number | string;
+    bottles?: BottleCounts;
   }): Promise<Order> {
     const requester = await userRepository.getProfileById(params.requesterUid);
     const { order, updatedOrder, changedSlots } = await withOrderRetry(async () => {
@@ -1149,13 +1155,35 @@ export const orderService = {
       assertOrderOpen(order);
 
       const item = order.orderItems?.[0];
-      const targetQuantityKey = String(
-        params.newQuantity ?? item?.quantityKey ?? item?.quantity ?? "",
-      );
-      const quantityMl = parseQuantityToMl(targetQuantityKey);
+      let slotBottlePlan: ReturnType<typeof buildSlotBottlePlan> | null = null;
+      if (params.bottles) {
+        try {
+          slotBottlePlan = buildSlotBottlePlan(params.bottles);
+        } catch (err) {
+          throw new AppError(
+            err instanceof Error ? err.message : "Invalid bottle quantities.",
+            400,
+            "INVALID_QUANTITY",
+          );
+        }
+        if (slotBottlePlan.totalBottles <= 0) {
+          throw new AppError(
+            "Please select at least one bottle.",
+            400,
+            "INVALID_QUANTITY",
+          );
+        }
+      }
+      const targetQuantityKey = slotBottlePlan
+        ? formatBottleSummary(slotBottlePlan)
+        : String(params.newQuantity ?? item?.quantityKey ?? item?.quantity ?? "");
+      const quantityMl = slotBottlePlan
+        ? slotBottlePlan.totalVolumeMl
+        : parseQuantityToMl(targetQuantityKey);
       let updatedPricingSnapshot = order.pricingSnapshot;
-      let targetUnitPrice =
-        updatedPricingSnapshot?.quantityPrices?.[targetQuantityKey];
+      let targetUnitPrice = slotBottlePlan
+        ? undefined
+        : updatedPricingSnapshot?.quantityPrices?.[targetQuantityKey];
 
       const effectiveDate = dayjs(params.selectedDateModify).startOf("day");
       const slots =
@@ -1200,25 +1228,79 @@ export const orderService = {
         );
       }
 
-      if (order.eveningPricingSnapshot && eligibleSlots.every(({ slot }) => slot === "evening")) {
-        targetUnitPrice = priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey);
-        if (targetUnitPrice === undefined) {
-          throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
-        }
-      }
-      const originalQuantityKey = String(item?.quantityKey ?? item?.quantity ?? "");
-      if (
-        targetUnitPrice === undefined &&
-        targetQuantityKey === originalQuantityKey &&
-        Number.isFinite(Number(item?.price))
-      ) {
-        targetUnitPrice = Number(item?.price ?? 0);
-      }
+      if (slotBottlePlan) {
+        const resolveFromSnapshot = (
+          snapshot: OrderPricingSnapshot | undefined,
+        ) =>
+          priceSlotBottlePlan(slotBottlePlan.bottles, (sizeMl) =>
+            resolveBottlePriceFromMap(snapshot?.quantityPrices, sizeMl),
+          );
 
-      if (targetUnitPrice === undefined) {
-        const priced = await priceSizeForOrder(order, targetQuantityKey);
-        updatedPricingSnapshot = priced.pricingSnapshot;
-        targetUnitPrice = priced.unitPrice;
+        if (
+          order.eveningPricingSnapshot &&
+          eligibleSlots.every(({ slot }) => slot === "evening")
+        ) {
+          const eveningPrice = resolveFromSnapshot(order.eveningPricingSnapshot);
+          if (eveningPrice === null) {
+            throw new AppError(
+              "This item or size is no longer available.",
+              400,
+              "QUANTITY_UNAVAILABLE",
+            );
+          }
+          targetUnitPrice = eveningPrice;
+        } else {
+          let resolved = resolveFromSnapshot(updatedPricingSnapshot);
+          if (resolved === null) {
+            for (const sizeMl of BOTTLE_SIZES_ML) {
+              const key = String(sizeMl) as BottleSizeKey;
+              if (slotBottlePlan.bottles[key] <= 0) continue;
+              if (
+                resolveBottlePriceFromMap(
+                  updatedPricingSnapshot?.quantityPrices,
+                  sizeMl,
+                ) !== null
+              ) {
+                continue;
+              }
+              const priced = await priceSizeForOrder(
+                { ...order, pricingSnapshot: updatedPricingSnapshot },
+                bottleLabelForMl(sizeMl),
+              );
+              updatedPricingSnapshot = priced.pricingSnapshot;
+            }
+            resolved = resolveFromSnapshot(updatedPricingSnapshot);
+          }
+          if (resolved === null) {
+            throw new AppError(
+              "This item or size is no longer available.",
+              400,
+              "QUANTITY_UNAVAILABLE",
+            );
+          }
+          targetUnitPrice = resolved;
+        }
+      } else {
+        if (order.eveningPricingSnapshot && eligibleSlots.every(({ slot }) => slot === "evening")) {
+          targetUnitPrice = priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey);
+          if (targetUnitPrice === undefined) {
+            throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
+          }
+        }
+        const originalQuantityKey = String(item?.quantityKey ?? item?.quantity ?? "");
+        if (
+          targetUnitPrice === undefined &&
+          targetQuantityKey === originalQuantityKey &&
+          Number.isFinite(Number(item?.price))
+        ) {
+          targetUnitPrice = Number(item?.price ?? 0);
+        }
+
+        if (targetUnitPrice === undefined) {
+          const priced = await priceSizeForOrder(order, targetQuantityKey);
+          updatedPricingSnapshot = priced.pricingSnapshot;
+          targetUnitPrice = priced.unitPrice;
+        }
       }
 
       if (!Number.isFinite(targetUnitPrice) || quantityMl <= 0) {
@@ -1261,8 +1343,19 @@ export const orderService = {
             continue;
           }
 
-          const slotUnitPrice = slot === "evening" && order.eveningPricingSnapshot
-            ? priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey) : targetUnitPrice;
+          const slotUnitPrice =
+            slotBottlePlan
+              ? slot === "evening" && order.eveningPricingSnapshot
+                ? (priceSlotBottlePlan(slotBottlePlan.bottles, (sizeMl) =>
+                    resolveBottlePriceFromMap(
+                      order.eveningPricingSnapshot?.quantityPrices,
+                      sizeMl,
+                    ),
+                  ) ?? undefined)
+                : targetUnitPrice
+              : slot === "evening" && order.eveningPricingSnapshot
+                ? priceFromList(order.eveningPricingSnapshot.quantityPrices, targetQuantityKey)
+                : targetUnitPrice;
           if (slotUnitPrice === undefined) throw new AppError("This item or size is no longer available.", 400, "QUANTITY_UNAVAILABLE");
           const previousQuantity = delivery[slot] ?? 0;
           const previousQuantityKey = String(
@@ -1277,9 +1370,17 @@ export const orderService = {
               item?.price ??
               0,
           );
+          const previousBottles = statusEntry?.bottles;
+          const bottlesChanged = slotBottlePlan
+            ? !previousBottles ||
+              previousBottles["500"] !== slotBottlePlan.bottles["500"] ||
+              previousBottles["750"] !== slotBottlePlan.bottles["750"] ||
+              previousBottles["1000"] !== slotBottlePlan.bottles["1000"]
+            : false;
           const quantityChanged =
             previousQuantity !== quantityMl ||
-            previousQuantityKey !== targetQuantityKey;
+            previousQuantityKey !== targetQuantityKey ||
+            bottlesChanged;
 
           if (quantityChanged) {
             updatedDeliveryDates[dateKey][slot] = quantityMl;
@@ -1294,6 +1395,12 @@ export const orderService = {
             quantity: quantityMl,
             quantityKey: targetQuantityKey,
             unitPrice: slotUnitPrice,
+            ...(slotBottlePlan
+              ? {
+                  bottles: slotBottlePlan.bottles,
+                  totalBottles: slotBottlePlan.totalBottles,
+                }
+              : {}),
             deliveredBy: statusEntry?.deliveredBy ?? "N/A",
             deliveredAt: statusEntry?.deliveredAt ?? null,
             note: statusEntry?.note ?? "N/A",

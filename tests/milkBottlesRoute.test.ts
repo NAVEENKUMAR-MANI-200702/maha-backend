@@ -348,4 +348,143 @@ describe("milk bottlePlan API validation and persistence", () => {
     expect(savedOrder.totalPrice).toBe(176);
     expect(savedOrder.orderItems[0].totalPrice).toBe(176);
   });
+
+  it("PATCH /api/orders/:orderId/quantity updates morning and evening slots with bottle counts and recalculated total", async () => {
+    const futureDate = "2099-10-10";
+    let savedOrder: any = null;
+    const baseOrder: any = {
+      id: "order-bottle-qty-1",
+      userId: "u-1",
+      isRecurring: true,
+      status: "in-progress",
+      routineType: "both",
+      orderItems: [
+        {
+          productId: milkProduct.id,
+          productName: milkProduct.name,
+          quantity: "1 L",
+          quantityKey: "1 L",
+          price: 62,
+          totalPrice: 93,
+        },
+      ],
+      deliveryDates: {
+        [futureDate]: { morning: 1000, evening: 500 },
+      },
+      deliveryStatus: {
+        [futureDate]: {
+          morning: {
+            status: "pending",
+            quantity: 1000,
+            quantityKey: "1 L",
+            unitPrice: 62,
+            bottles: { "500": 0, "750": 0, "1000": 1 },
+            totalBottles: 1,
+            deliveredBy: null,
+            deliveredAt: null,
+            note: null,
+          },
+          evening: {
+            status: "pending",
+            quantity: 500,
+            quantityKey: "500 ml",
+            unitPrice: 31,
+            bottles: { "500": 1, "750": 0, "1000": 0 },
+            totalBottles: 1,
+            deliveredBy: null,
+            deliveredAt: null,
+            note: null,
+          },
+        },
+      },
+      pricingSnapshot: {
+        distanceKm: 2,
+        center: { latitude: 13.08, longitude: 80.27 },
+        quantityPrices: { "500 ml": 31, "750 ml": 47, "1 L": 62 },
+      },
+      paymentId: "pay-1",
+      paymentDetails: { userId: "u-1", amount: 93, method: "cod", paidAt: null, success: false },
+      totalPrice: 93,
+      address: approvedAddress,
+      scheduleVersion: 1,
+    };
+
+    vi.spyOn(orderRepository, "getById").mockImplementation(async () => savedOrder ?? baseOrder);
+    vi.spyOn(orderRepository, "saveOrderWithPaymentAmount").mockImplementation(async (order) => {
+      savedOrder = order;
+    });
+    vi.spyOn(orderRepository, "saveOrder").mockImplementation(async (order) => {
+      savedOrder = order;
+      return order;
+    });
+
+    // Update morning to 500 ml x 1 + 1 L x 2 = 2500 ml (31 + 124 = 155)
+    const morningRes = await invokeApp(app, {
+      method: "PATCH",
+      url: "/api/orders/order-bottle-qty-1/quantity",
+      headers: authHeader,
+      body: {
+        selectedSlotModify: "morning",
+        selectedDateModify: futureDate,
+        bottles: { "500": 1, "750": 0, "1000": 2 },
+      },
+    });
+    expect(morningRes.status).toBe(200);
+    expect(savedOrder.deliveryDates[futureDate].morning).toBe(2500);
+    expect(savedOrder.deliveryStatus[futureDate].morning).toMatchObject({
+      quantity: 2500,
+      bottles: { "500": 1, "750": 0, "1000": 2 },
+      totalBottles: 3,
+      unitPrice: 155,
+    });
+    // Evening stays 31 -> total 155 + 31 = 186
+    expect(savedOrder.totalPrice).toBe(186);
+
+    // Update evening to 500 ml x 1 + 750 ml x 1 = 1250 ml (31 + 47 = 78)
+    const eveningRes = await invokeApp(app, {
+      method: "PATCH",
+      url: "/api/orders/order-bottle-qty-1/quantity",
+      headers: authHeader,
+      body: {
+        selectedSlotModify: "evening",
+        selectedDateModify: futureDate,
+        bottles: { "500": 1, "750": 1, "1000": 0 },
+      },
+    });
+    expect(eveningRes.status).toBe(200);
+    expect(savedOrder.deliveryDates[futureDate].evening).toBe(1250);
+    expect(savedOrder.deliveryStatus[futureDate].evening).toMatchObject({
+      quantity: 1250,
+      bottles: { "500": 1, "750": 1, "1000": 0 },
+      totalBottles: 2,
+      unitPrice: 78,
+    });
+    // 155 + 78 = 233
+    expect(savedOrder.totalPrice).toBe(233);
+  });
+
+  it("PATCH /api/orders/:orderId/quantity rejects empty bottle counts with 400", async () => {
+    vi.spyOn(orderRepository, "getById").mockResolvedValue({
+      id: "order-bottle-qty-2",
+      userId: "u-1",
+      isRecurring: true,
+      status: "in-progress",
+      deliveryDates: { "2099-10-10": { morning: 1000 } },
+      deliveryStatus: { "2099-10-10": { morning: { status: "pending", deliveredBy: null, deliveredAt: null, note: null } } },
+      orderItems: [{ productId: milkProduct.id, quantity: "1 L", quantityKey: "1 L", price: 62, totalPrice: 62 }],
+      address: approvedAddress,
+    } as any);
+
+    const res = await invokeApp(app, {
+      method: "PATCH",
+      url: "/api/orders/order-bottle-qty-2/quantity",
+      headers: authHeader,
+      body: {
+        selectedSlotModify: "morning",
+        selectedDateModify: "2099-10-10",
+        bottles: { "500": 0, "750": 0, "1000": 0 },
+      },
+    });
+    expect(res.status).toBe(400);
+  });
 });

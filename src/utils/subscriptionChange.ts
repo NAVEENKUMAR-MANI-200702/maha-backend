@@ -1,6 +1,7 @@
 import { AppError } from "../middleware/errorHandler";
 import {
   Address,
+  BottleCounts,
   ChangeRecord,
   DeliverySlot,
   DeliveryStatusValue,
@@ -13,6 +14,12 @@ import {
   ScheduleFrequency,
   UserRole,
 } from "../models/domain";
+import {
+  buildSlotBottlePlan,
+  formatBottleSummary,
+  priceSlotBottlePlan,
+  resolveBottlePriceFromMap,
+} from "./milkBottles";
 import {
   activateApprovedOrder,
   buildDefaultSlotStatus,
@@ -41,7 +48,7 @@ export interface SlotRef {
 export type SingleDayChange =
   | { type: "skip"; date: string; slots: DeliverySlot[] }
   | { type: "restore"; date: string; slots: DeliverySlot[] }
-  | { type: "add"; date: string; slots: DeliverySlot[] }
+  | { type: "add"; date: string; slots: DeliverySlot[]; bottles?: BottleCounts }
   | { type: "move"; fromDate: string; toDate: string; slots: DeliverySlot[] };
 
 /** Frequency, time slot and/or size from `fromDate` to the end of the month (R10). One of them is needed. */
@@ -454,19 +461,62 @@ export function applyDayChange(
     }
   } else if (change.type === "add") {
     assertInPeriod(order, change.date);
-    const sizes = new Map(slots.map((slot) => [slot, plannedDelivery(order, slot)]));
+    let slotPlan: ReturnType<typeof buildSlotBottlePlan> | null = null;
+    if (change.bottles) {
+      try {
+        slotPlan = buildSlotBottlePlan(change.bottles);
+      } catch (err) {
+        throw refuse(
+          "INVALID_QUANTITY",
+          400,
+          err instanceof Error ? err.message : "Invalid bottle quantities.",
+        );
+      }
+      if (slotPlan.totalBottles <= 0) {
+        throw refuse("INVALID_QUANTITY", 400, "Please select at least one bottle.");
+      }
+    }
+    const sizes = slotPlan
+      ? null
+      : new Map(slots.map((slot) => [slot, plannedDelivery(order, slot)]));
     for (const slot of slots) {
-      const { quantity, status } = sizes.get(slot)!;
       if (cutoffPassed(change.date, slot)) throw slotLocked();
       const state = slotState(order, change.date, slot);
       if (state === "delivered" || state === "agent_skipped") throw slotLocked();
       if (state === "open") throw slotTaken();
       const target = day(change.date);
-      target.quantities[slot] = quantity;
-      target.states[slot] = {
-        ...status,
-        status: startStatus(order, change.date),
-      };
+      if (slotPlan) {
+        const snapshot =
+          slot === "evening" && order.eveningPricingSnapshot
+            ? order.eveningPricingSnapshot
+            : order.pricingSnapshot;
+        const unitPrice = priceSlotBottlePlan(slotPlan.bottles, (sizeMl) =>
+          resolveBottlePriceFromMap(snapshot?.quantityPrices, sizeMl),
+        );
+        if (unitPrice === null) {
+          throw refuse("QUANTITY_UNAVAILABLE", 400, "This item or size is no longer available.");
+        }
+        const summaryKey = formatBottleSummary(slotPlan);
+        const baseStatus = buildDefaultSlotStatus(
+          slotPlan.totalVolumeMl,
+          summaryKey,
+          unitPrice,
+          slotPlan.bottles,
+          slotPlan.totalBottles,
+        );
+        target.quantities[slot] = slotPlan.totalVolumeMl;
+        target.states[slot] = {
+          ...baseStatus,
+          status: startStatus(order, change.date),
+        };
+      } else {
+        const { quantity, status } = sizes!.get(slot)!;
+        target.quantities[slot] = quantity;
+        target.states[slot] = {
+          ...status,
+          status: startStatus(order, change.date),
+        };
+      }
       clearCancelledFlag(next, change.date, slot);
       added.push({ date: change.date, slot });
     }
