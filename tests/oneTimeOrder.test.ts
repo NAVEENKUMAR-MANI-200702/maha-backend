@@ -161,6 +161,41 @@ describe("placing", () => {
     expect(notifyUser.mock.calls.at(-1)![0].body).toContain("21 Dec 2026");
   });
 
+  const decide = (isApproved: "approved" | "declined") =>
+    addressService.reviewAddressApproval({ userId: UID, addressId: "home", isApproved, orderIds: [] });
+
+  it("the address is declined: cancelled, and nobody owes it any more", async () => {
+    address = { ...home, isApproved: "pending" };
+    await place();
+    await decide("declined");
+    expect(order).toMatchObject({ status: "cancelled", totalPrice: 580, paymentDetails: { amount: 580, success: false } });
+    expect(order.paymentDetails!.cancelledAt).toBe(order.cancelledAt);
+  });
+
+  it("the address is declined, but the order is paid: the payment stays", async () => {
+    address = { ...home, isApproved: "pending" };
+    await place();
+    order.paymentDetails = { ...order.paymentDetails!, success: true };
+    await decide("declined");
+    expect(order.status).toBe("cancelled");
+    expect(order.paymentDetails).not.toHaveProperty("cancelledAt");
+  });
+
+  it("the address is declined, but something was delivered: that is still owed", async () => {
+    address = { ...home, isApproved: "pending" };
+    await place();
+    order.deliveredPrice = 180;
+    await decide("declined");
+    expect(order.paymentDetails).not.toHaveProperty("cancelledAt");
+  });
+
+  it("the address is approved: the payment stays open", async () => {
+    address = { ...home, isApproved: "pending" };
+    await place();
+    await decide("approved");
+    expect(order.paymentDetails).not.toHaveProperty("cancelledAt");
+  });
+
   it("an older app sends no time: accepted as before, without a day and without a row", async () => {
     await place({ routineType: undefined });
     expect(order.status).toBe("in-progress");

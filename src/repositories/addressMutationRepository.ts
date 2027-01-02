@@ -30,8 +30,13 @@ export async function reviewAddressTransaction(userId: string, address: Address,
                 throw new OrderConflictError();
         }
         // Each order must still be pending and unchanged since it was read.
-        for (const order of orders)
+        for (const order of orders) {
             await replaceOrder(order, session, { userId, status: "pending" });
+            // The payment is closed with its order. A missing record does not stop the decision.
+            const cancelledAt = order.status === "cancelled" ? order.paymentDetails?.cancelledAt : undefined;
+            if (cancelledAt && order.paymentId)
+                await (await collection("payments")).updateOne({ id: order.paymentId, success: { $ne: true } }, { $set: { cancelledAt } }, { session });
+        }
         await deliveryRepository.writeScheduleRows(rows, session);
     });
 }

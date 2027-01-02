@@ -968,6 +968,10 @@ export const addressService = {
                 cancelledAt: reviewedAt,
                 cancelledBy: "admin",
                 cancellationReason: declinedReasonText,
+                // Nobody owes an order that never comes. What is paid or already delivered stays as it is.
+                ...(order.paymentDetails && order.paymentDetails.success !== true && !(Number(order.deliveredPrice) > 0)
+                  ? { paymentDetails: { ...order.paymentDetails, cancelledAt: reviewedAt } }
+                  : {}),
               }
             : {}),
         };

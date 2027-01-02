@@ -243,6 +243,45 @@ describe("the save itself, with a made-up collection", () => {
   });
 });
 
+describe("the payment of an order that a declined address cancels", () => {
+  const declined = { ...home, isApproved: "declined", updatedAt: "2026-12-17T04:30:00.000Z" } as Address;
+  const cancelled = (paymentDetails: object | undefined, status = "cancelled") => ({
+    id: "one-1", userId: UID, paymentId: "pay-1", isRecurring: false, status, totalPrice: 580, orderItems: [], address: declined, paymentDetails,
+  }) as unknown as Order;
+  /** Saves the decision and returns what was written to the payments. */
+  const save = async (order: Order, found = 1) => {
+    const other = { replaceOne: vi.fn().mockResolvedValue({ matchedCount: 1 }) };
+    const payments = { updateOne: vi.fn().mockResolvedValue({ matchedCount: found }) };
+    const session = {};
+    vi.spyOn(mongodb, "collection").mockImplementation((async (name: string) => (name === "payments" ? payments : other)) as never);
+    vi.spyOn(mongodb, "withTransaction").mockImplementation((work) => work(session as never));
+    vi.spyOn(deliveryRepository, "writeScheduleRows").mockResolvedValue(undefined as never);
+    const real = await vi.importActual<typeof import("../src/repositories/addressMutationRepository")>("../src/repositories/addressMutationRepository");
+    await real.reviewAddressTransaction(UID, declined, [order], home);
+    for (const [, , options] of payments.updateOne.mock.calls) expect(options.session).toBe(session);
+    return payments.updateOne.mock.calls.map(([filter, update]) => [filter, update]);
+  };
+  const at = "2026-12-17T04:30:00.000Z";
+
+  it("is closed in the same transaction; the amount stays", async () => {
+    expect(await save(cancelled({ amount: 580, success: false, cancelledAt: at }))).toEqual([
+      [{ id: "pay-1", success: { $ne: true } }, { $set: { cancelledAt: at } }],
+    ]);
+  });
+
+  it("a missing payment record does not stop the decision", async () => {
+    await expect(save(cancelled({ amount: 580, success: false, cancelledAt: at }), 0)).resolves.toHaveLength(1);
+  });
+
+  it.each([
+    ["paid", cancelled({ amount: 580, success: true })],
+    ["without a payment yet", cancelled(undefined)],
+    ["started by an approval", cancelled({ amount: 580, success: false }, "in-progress")],
+  ])("%s: no payment is written", async (_name, order) => {
+    expect(await save(order)).toEqual([]);
+  });
+});
+
 describe("ordering on an address that was approved meanwhile", () => {
   it("starts at once with the approved price, although the app still showed the estimate", async () => {
     book.home = { ...home, isApproved: "approved" };
