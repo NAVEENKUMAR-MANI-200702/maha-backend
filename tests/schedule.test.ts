@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildSchedule, businessToday, datesForRule, isRealDate, istDayEndMs, monthEnd, slotCutoffMs } from "../src/utils/schedule";
+import { buildSchedule, businessToday, datesForRule, isRealDate, istDayEndMs, monthEnd, nextDeliveryDate, slotCutoffMs } from "../src/utils/schedule";
 
 // Expected results are the POC worked examples in
 // reports/features/2026-12-17-milk-subscription-schedule/analysis.md section 6.
@@ -141,6 +141,21 @@ describe("slotCutoffMs: morning 05:00 IST, evening 15:30 IST on the delivery day
     // 05:00 IST on the 18th: the business day is the 18th just before and at the cut-off.
     expect(businessToday(new Date(cutoff - 1000))).toBe("2026-12-18");
     expect(businessToday(new Date(cutoff))).toBe("2026-12-18");
+  });
+});
+
+describe("nextDeliveryDate: today until the cut-off, then tomorrow", () => {
+  it.each([
+    ["morning", "2026-12-18T00:00:00", "2026-12-18"],
+    ["morning", "2026-12-18T04:59:59", "2026-12-18"],
+    ["morning", "2026-12-18T05:00:00", "2026-12-19"],
+    ["morning", "2026-12-18T23:59:59", "2026-12-19"],
+    ["evening", "2026-12-18T15:29:59", "2026-12-18"],
+    ["evening", "2026-12-18T15:30:00", "2026-12-19"],
+    ["evening", "2026-12-31T20:00:00", "2027-01-01"],
+    ["morning", "2028-02-28T05:00:00", "2028-02-29"],
+  ] as const)("%s at %s IST: %s", (slot, now, day) => {
+    expect(nextDeliveryDate(slot, new Date(`${now}+05:30`))).toBe(day);
   });
 });
 

@@ -1,7 +1,7 @@
 import dayjs from "dayjs";
-import { Address, DeliveryStatusValue, Order, OrderPricingSnapshot, Product, QuantityPricing } from "../models/domain";
+import { Address, DeliverySlot, DeliveryStatusValue, Order, OrderPricingSnapshot, Product, QuantityPricing } from "../models/domain";
 import { priceForDistance } from "./priceRule";
-import { businessToday, isBeforeActivation, istDayStartMs } from "./schedule";
+import { businessToday, isBeforeActivation, istDayStartMs, nextDeliveryDate } from "./schedule";
 
 export const ADDRESS_DECLINED_MESSAGE =
   "Sorry, delivery is not available to this address. Please contact 9600900258.";
@@ -286,12 +286,49 @@ export function generateAvailableDates(
 
 type DeliveryStatusMap = NonNullable<Order["deliveryStatus"]>;
 
+/** The time of day of a one-time order. Null for subscriptions and for older one-time orders, which have none. */
+export function oneTimeSlotOf(order: Pick<Order, "isRecurring" | "routineType">): DeliverySlot | null {
+  return !order.isRecurring && (order.routineType === "morning" || order.routineType === "evening")
+    ? order.routineType
+    : null;
+}
+
+/** How many pieces a one-time order has. An older text such as "500 g" is one piece. */
+export const pieceCount = (quantity: unknown) => {
+  const count = Number(quantity);
+  return Number.isFinite(count) && count > 0 ? count : 1;
+};
+
+/** A one-time order as one delivery on `date`, in the fields that a subscription uses for its deliveries. */
+export function withOneTimeDelivery(order: Order, date: string): Order {
+  const slot = oneTimeSlotOf(order);
+  if (!slot) return order;
+  const quantity = order.orderItems.reduce((sum, item) => sum + pieceCount(item.quantity), 0);
+  return {
+    ...order,
+    activationDate: istDayStartMs(date),
+    deliveryDates: { [date]: { [slot]: quantity } },
+    deliveryStatus: {
+      [date]: { [slot]: { status: "pending", quantity, deliveredBy: null, deliveredAt: null, note: null } },
+    },
+  };
+}
+
 export function calculateDeliveredMetrics(
   order: Order,
   deliveryStatus: DeliveryStatusMap,
 ) {
   const item = order.orderItems?.[0];
   if (!item) return { quantity: 0, price: 0 };
+
+  // A one-time order comes as a whole: all its products are due, or nothing.
+  const oneTimeSlot = oneTimeSlotOf(order);
+  if (oneTimeSlot) {
+    const delivered = Object.values(deliveryStatus).find((day) => day[oneTimeSlot]?.status === "delivered");
+    return delivered
+      ? { quantity: Number(delivered[oneTimeSlot]?.quantity ?? 0), price: order.totalPrice }
+      : { quantity: 0, price: 0 };
+  }
 
   const packageQuantity = parseQuantityToMl(item.quantity);
   return Object.entries(deliveryStatus).reduce(
@@ -487,10 +524,10 @@ export function activateApprovedOrder(
   now: Date,
 ): { order: Order; activationDate: number } {
   const nowIso = now.toISOString();
-  const activationDate = Math.max(
-    order.requestedStartDate ?? 0,
-    istDayStartMs(businessToday(now)),
-  );
+  const oneTimeSlot = oneTimeSlotOf(order);
+  const activationDate = oneTimeSlot
+    ? istDayStartMs(nextDeliveryDate(oneTimeSlot, now))
+    : Math.max(order.requestedStartDate ?? 0, istDayStartMs(businessToday(now)));
   const deliveryStatus = order.isRecurring
     ? reconcileDeliverySchedule(order, activationDate)
     : order.deliveryStatus;
@@ -508,7 +545,10 @@ export function activateApprovedOrder(
     ...(deliveryStatus ? { deliveryStatus } : {}),
   };
   delete next.requestedStartDate;
-  return { order: next, activationDate };
+  return {
+    order: oneTimeSlot ? withOneTimeDelivery(next, businessToday(new Date(activationDate))) : next,
+    activationDate,
+  };
 }
 
 export function paymentConfirmationBody(

@@ -21,7 +21,7 @@ import {
   StoredAddress,
 } from "../repositories/routeRepository";
 import { userRepository } from "../repositories/userRepository";
-import { parseQuantityToMl } from "../utils/pricing";
+import { oneTimeSlotOf, parseQuantityToMl, pieceCount } from "../utils/pricing";
 import {
   aggregatePackingItems,
   ClusterAddressPoint,
@@ -96,28 +96,30 @@ async function assertValidAgent(agentId: string | null | undefined) {
   return user;
 }
 
-async function getScheduledOrdersForDateSlot(date: string, slot: DeliverySlot): Promise<Order[]> {
+export async function getScheduledOrdersForDateSlot(date: string, slot: DeliverySlot): Promise<Order[]> {
   const [slotEntries, allOrders] = await Promise.all([
     deliveryRepository.listByDateAndSlot(date, slot),
     orderRepository.listAll(),
   ]);
   const slotIds = new Set(slotEntries.map((e) => e.orderId));
-  const recurring = allOrders.filter((o) => {
-    if (!o.isRecurring || !slotIds.has(o.id)) return false;
+  const scheduled = allOrders.filter((o) => {
+    if (!(o.isRecurring || oneTimeSlotOf(o)) || !slotIds.has(o.id)) return false;
     const outcome = getDeliveryOutcome(o, date, slot);
     return outcome !== null && outcome !== "not_activated";
   });
+  // Older one-time orders have no time of day: they go with the morning.
   const oneTime =
     slot === "morning"
       ? allOrders.filter(
           (o) =>
             !o.isRecurring &&
+            !oneTimeSlotOf(o) &&
             o.status !== "cancelled" &&
             (o.address?.isApproved ?? "pending") === "approved" &&
             oneTimeOrderDateIst(o) === date,
         )
       : [];
-  return [...recurring, ...oneTime];
+  return [...scheduled, ...oneTime];
 }
 
 function packingEntriesForOrders(orders: Order[], date: string, slot: DeliverySlot) {
@@ -150,6 +152,7 @@ function packingEntriesForOrders(orders: Order[], date: string, slot: DeliverySl
         packetCount: 1,
       });
     } else {
+      if (oneTimeSlotOf(order) && getDeliveryOutcome(order, date, slot) === "skipped") continue;
       for (const item of order.orderItems ?? []) {
         const unit = detectProductUnit(item.quantity);
         const qty = unit === "unit" ? Number(item.quantity) || 1 : parseQuantityToMl(item.quantity);
@@ -159,7 +162,7 @@ function packingEntriesForOrders(orders: Order[], date: string, slot: DeliverySl
           unit,
           quantity: qty,
           quantityKey: String(item.quantityKey ?? item.quantity ?? "unit"),
-          packetCount: 1,
+          packetCount: pieceCount(item.quantity),
         });
       }
     }
@@ -708,7 +711,8 @@ export const routeService = {
               quantityKey: String(item.quantityKey ?? item.quantity),
               scheduledQuantity: qty,
               unit,
-              status: order.status === "delivered" ? "delivered" : "pending",
+              status: order.status === "delivered" ? "delivered"
+                : oneTimeSlotOf(order) ? (getDeliveryOutcome(order, date, slot) ?? "pending") : "pending",
               isSplitSlot: false,
               assignedAgentName,
               isAgentOverride: Boolean(overrideAgentId),

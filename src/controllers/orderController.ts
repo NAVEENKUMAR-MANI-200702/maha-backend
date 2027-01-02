@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response } from "express";
+import { changeOneTimeOrder } from "../services/oneTimeOrder";
 import { orderService } from "../services/orderService";
 import { subscriptionChangeService } from "../services/subscriptionChangeService";
 
@@ -216,6 +217,20 @@ export const orderController = {
         requesterRole: req.auth!.user!.role,
       });
       res.json({ data: records });
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async changeOneTime(req: Request, res: Response, next: NextFunction) {
+    try {
+      const order = await changeOneTimeOrder({
+        ...req.body,
+        orderId: String(req.params.orderId),
+        requesterUid: req.auth!.uid,
+        requesterRole: req.auth!.user!.role,
+      });
+      res.json({ data: order });
     } catch (error) {
       next(error);
     }

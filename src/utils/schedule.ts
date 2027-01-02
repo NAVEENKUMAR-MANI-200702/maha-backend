@@ -171,3 +171,9 @@ const MINUTE_MS = 60 * 1000;
 export function slotCutoffMs(date: string, slot: DeliverySlot): number {
   return istDayStartMs(date) + CUTOFF_MINUTE_IST[slot] * MINUTE_MS;
 }
+
+/** The next day on which something ordered now can still come: today until the cut-off, then tomorrow. */
+export function nextDeliveryDate(slot: DeliverySlot, now: Date = new Date()): string {
+  const today = businessToday(now);
+  return now.getTime() < slotCutoffMs(today, slot) ? today : ist(today).add(1, "day").format("YYYY-MM-DD");
+}

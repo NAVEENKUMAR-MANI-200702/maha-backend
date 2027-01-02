@@ -9,6 +9,7 @@ import { deliveryService } from "../src/services/deliveryService";
 import { notificationService } from "../src/services/notificationService";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
+import { withOneTimeDelivery } from "../src/utils/pricing";
 import { busy, installMemoryTable, Item, MemoryTable } from "./helpers/memoryTable";
 
 // Safe order saving (plan v6, slice S1). Two requests that read the same order must not
@@ -634,11 +635,21 @@ describe("(i) a new subscription is saved with its rows, in one transaction", ()
     expect(table.where("SCHEDULE#")).toHaveLength(0);
   });
 
-  it("a one-time order has no rows", async () => {
+  it("an older one-time order, without a time of day, has no rows", async () => {
     const order = oneTimeOrder();
     await orderRepository.saveOrderAndPayment(order, order.paymentDetails as never);
     expect(table.where("SCHEDULE#")).toHaveLength(0);
     expect(table.get("ORDER#order-once")).toBeDefined();
+  });
+
+  it("a one-time order with a time of day has one row; another day moves it", async () => {
+    const placed = withOneTimeDelivery({ ...oneTimeOrder(), routineType: "evening" }, "2026-12-20");
+    await orderRepository.saveOrderAndPayment(placed, placed.paymentDetails as never);
+    expect(table.where("SCHEDULE#")).toEqual([expect.objectContaining({ date: "2026-12-20", slot: "evening", slotStatus: "pending" })]);
+
+    const before = storedOrder("order-once");
+    await orderRepository.saveOrder(withOneTimeDelivery({ ...before, routineType: "morning" }, "2026-12-21"), { previous: before });
+    expect(table.where("SCHEDULE#")).toEqual([expect.objectContaining({ date: "2026-12-21", slot: "morning" })]);
   });
 });
 

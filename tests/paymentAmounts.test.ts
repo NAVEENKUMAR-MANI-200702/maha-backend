@@ -457,13 +457,14 @@ describe("M1: cancel with nothing delivered closes the payment", () => {
     expect(storedOrder("order-sub").paymentDetails?.cancelledAt).toBeUndefined();
   });
 
-  it("regression: a one-time order cancel is not closed", async () => {
+  // Until 2027-01-02 it stayed open, and the dashboard counted it as unpaid.
+  it("a cancelled one-time order closes its payment too; the amount stays", async () => {
     seedOrder(oneTimeOrder());
 
     await orderService.cancelOrderCompletely({ orderId: "order-once", requesterUid: UID, requesterRole: "user" });
 
     expect(storedPayment("pay-once").amount).toBe(180);
-    expect(storedPayment("pay-once").cancelledAt).toBeUndefined();
-    expect(storedOrder("order-once").paymentDetails?.cancelledAt).toBeUndefined();
+    expect(storedPayment("pay-once").cancelledAt).toEqual(expect.any(String));
+    expect(storedOrder("order-once").paymentDetails?.cancelledAt).toBe(storedPayment("pay-once").cancelledAt);
   });
 });

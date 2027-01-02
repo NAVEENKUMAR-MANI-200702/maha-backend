@@ -1,6 +1,7 @@
 import { DeliveryScheduleEntry, DeliverySlot, Order, SlotDeliveryStatus } from "../models/domain";
 import { AnyBulkWriteOperation, ClientSession } from "mongodb";
 import { collection } from "../config/mongodb";
+import { oneTimeSlotOf } from "../utils/pricing";
 import { many, page } from "./mongoRepository";
 export function buildScheduleEntriesForOrder(order: Order): DeliveryScheduleEntry[] {
     const entries: DeliveryScheduleEntry[] = [];
@@ -46,9 +47,11 @@ const putRow = (entry: DeliveryScheduleEntry): AnyBulkWriteOperation => ({ repla
  * date or slot is gone. `before` missing means every row is new.
  */
 function buildScheduleRowWrites(before: Order | null | undefined, after: Order): AnyBulkWriteOperation[] {
-    if (!after.isRecurring)
+    // Older one-time orders have no time of day, so they are on no agent's list.
+    const isOnList = (order?: Order | null) => Boolean(order && (order.isRecurring || oneTimeSlotOf(order)));
+    if (!isOnList(after))
         return [];
-    const previous = new Map((before?.isRecurring ? buildScheduleEntriesForOrder(before) : []).map((entry) => [rowId(entry), entry]));
+    const previous = new Map((before && isOnList(before) ? buildScheduleEntriesForOrder(before) : []).map((entry) => [rowId(entry), entry]));
     const writes: AnyBulkWriteOperation[] = [];
     for (const entry of buildScheduleEntriesForOrder(after)) {
         const old = previous.get(rowId(entry));

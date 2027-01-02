@@ -3,7 +3,7 @@ import utc from "dayjs/plugin/utc";
 import { DeliverySlot, Order, RouteAssignment } from "../models/domain";
 import { orderRepository } from "../repositories/orderRepository";
 import { routeRepository } from "../repositories/routeRepository";
-import { parseQuantityToMl } from "../utils/pricing";
+import { oneTimeSlotOf, parseQuantityToMl } from "../utils/pricing";
 import { detectProductUnit } from "../utils/routeLogistics";
 import { businessToday, datesForRule } from "../utils/schedule";
 import { addressForSlot } from "../utils/subscriptionChange";
@@ -318,7 +318,10 @@ export const forecastService = {
         // One-time Dairy order.
         const oDate = oneTimeOrderDateIst(order);
         if (!oDate) continue;
-        const routeId = resolveOrderRouteId(order, oDate, "morning");
+        // Older orders have no time of day: they go with the morning.
+        const slot = oneTimeSlotOf(order) ?? "morning";
+        if (order.deliveryStatus?.[oDate]?.[slot]?.status === "skipped") continue;
+        const routeId = resolveOrderRouteId(order, oDate, slot);
         if (params.routeId && routeId !== params.routeId) continue;
 
         const isApproved = (order.address?.isApproved ?? "pending") === "approved";
@@ -326,7 +329,7 @@ export const forecastService = {
           const unit = detectProductUnit(item.quantity);
           const qty = unit === "unit" ? Number(item.quantity) || 1 : parseQuantityToMl(item.quantity);
           if (isApproved && horizonSet.has(oDate)) {
-            addConfirmed(oDate, "morning", routeId, item.productId, item.productName ?? "Dairy Item", unit, qty);
+            addConfirmed(oDate, slot, routeId, item.productId, item.productName ?? "Dairy Item", unit, qty);
           }
           if (oDate >= histStart && oDate <= today) {
             const key = `${item.productId}|${unit}`;

@@ -13,6 +13,8 @@ import { validate } from "../middleware/validate";
 
 const router = Router();
 
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
 const orderItemSchema = z.object({
   productId: z.string().min(1),
   quantityKey: z.string().optional(),
@@ -77,6 +79,9 @@ router.post(
       orderItems: z.array(orderItemSchema).min(1),
       totalPrice: z.number().nonnegative(),
       activationDate: z.number().nullable(),
+      // Both missing from older apps.
+      routineType: z.enum(["morning", "evening"]).optional(),
+      deliveryDate: isoDate.optional(),
       address: addressSnapshotSchema,
       paymentDetails: paymentDetailsSchema,
     }),
@@ -84,7 +89,26 @@ router.post(
   orderController.placeOneTime,
 );
 
-const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+router.patch(
+  "/:orderId/one-time",
+  authenticate,
+  requireUserProfile,
+  requireNotBlocked,
+  validate({
+    body: z.object({
+      routineType: z.enum(["morning", "evening"]),
+      deliveryDate: isoDate.optional(),
+      revision: z.number().int().min(0).optional(),
+      items: z.array(z.object({
+        productId: z.string().min(1),
+        quantityKey: z.string().optional(),
+        quantity: z.number().int().min(1).max(999),
+      })).min(1),
+    }),
+  }),
+  orderController.changeOneTime,
+);
+
 const scheduleSchema = z.object({
   startDate: isoDate,
   frequency: z.enum(["daily", "alternate", "weekdays", "custom"]),

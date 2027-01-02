@@ -27,8 +27,10 @@ import {
   deliveryFieldsOf,
   generateAvailableDates,
   isDeliveryPlanComplete,
+  oneTimeSlotOf,
   parseQuantityToMl,
   priceFromList,
+  withOneTimeDelivery,
 } from "../utils/pricing";
 import {
   buildSchedule,
@@ -51,6 +53,7 @@ import {
 } from "../utils/subscriptionChange";
 import { type HeldPricingQuote, priceHeldSubscription, sizesOfOrder } from "./heldSubscription";
 import { notificationService } from "./notificationService";
+import { deliveryDayFor, isOneTimeOpen, oneTimeDateOf } from "./oneTimeOrder";
 import {
   BOTTLE_SIZES_ML,
   type BottleCounts,
@@ -228,6 +231,10 @@ export const orderService = {
       orderItems: OrderItem[];
       totalPrice: number;
       activationDate: number | null;
+      /** Missing from older apps: then the order has no day and is on no agent's list. */
+      routineType?: DeliverySlot;
+      /** The day the customer saw, as YYYY-MM-DD. */
+      deliveryDate?: string;
       address: Order["address"];
       paymentDetails: Omit<Payment, "id" | "paidAt">;
     },
@@ -270,7 +277,12 @@ export const orderService = {
 
     const orderId = randomUUID();
     const paymentId = randomUUID();
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    // With an address that still waits, the approval sets the day.
+    const deliveryDate = payload.routineType && address.isApproved === "approved"
+      ? deliveryDayFor(payload.routineType, payload.deliveryDate, now)
+      : null;
 
     const payment: Payment = {
       ...payload.paymentDetails,
@@ -282,7 +294,7 @@ export const orderService = {
       createdAt: nowIso,
     };
 
-    const order: Order = {
+    const placed: Order = {
       id: orderId,
       userId: uid,
       orderItems,
@@ -290,6 +302,7 @@ export const orderService = {
       deliveredQuantity: 0,
       deliveredPrice: 0,
       orderDate: nowIso,
+      ...(payload.routineType ? { routineType: payload.routineType } : {}),
       status: address.isApproved === "approved" ? "in-progress" : "pending",
       requestedStartDate: payload.activationDate ?? null,
       activationDate:
@@ -310,6 +323,8 @@ export const orderService = {
       paymentId,
       paymentDetails: payment,
     };
+
+    const order = deliveryDate ? withOneTimeDelivery(placed, deliveryDate) : placed;
 
     await orderRepository.saveOrderAndPayment(order, payment);
 
@@ -871,6 +886,33 @@ export const orderService = {
         throw new AppError("This order is not active.", 409, "ORDER_NOT_ACTIVE");
       }
 
+      // A one-time order has one delivery: its own day and time count, not the ones that were sent.
+      const oneTimeSlot = oneTimeSlotOf(order);
+      const oneTimeDate = oneTimeDateOf(order);
+      if (oneTimeSlot && oneTimeDate) {
+        if (order.status === "delivered") return { order, updatedOrder: order, isFinalDelivery: true, formattedDate: oneTimeDate };
+        const nowIso = new Date().toISOString();
+        const planned = withOneTimeDelivery(order, oneTimeDate);
+        const deliveryStatus: NonNullable<Order["deliveryStatus"]> = {
+          [oneTimeDate]: {
+            [oneTimeSlot]: {
+              ...order.deliveryStatus?.[oneTimeDate]?.[oneTimeSlot],
+              ...planned.deliveryStatus![oneTimeDate][oneTimeSlot]!,
+              status: "delivered", deliveredBy: params.delivererId, deliveredAt: nowIso, note: "delivered",
+            },
+          },
+        };
+        const { quantity, price } = calculateDeliveredMetrics(planned, deliveryStatus);
+        const updatedOrder: Order = {
+          ...planned, deliveryStatus,
+          deliveredDates: { [oneTimeDate]: { [oneTimeSlot]: true } },
+          deliveredBy: params.delivererId, deliveredQuantity: quantity, deliveredPrice: price,
+          status: "delivered", completedAt: nowIso, updatedAt: nowIso,
+        };
+        await orderRepository.saveOrder(updatedOrder, { previous: order });
+        return { order, updatedOrder, isFinalDelivery: true, formattedDate: oneTimeDate };
+      }
+
       const formattedDate = dayjs(params.dateString).format("YYYY-MM-DD");
       // A delivery moved to another day is not delivered here: that would bill it twice.
       const requestedSlots =
@@ -1429,12 +1471,19 @@ export const orderService = {
       assertOrderAccess(order, params.requesterUid, params.requesterRole);
 
       if (order.billingClosedAt) throw new AppError("The monthly bill is already closed.", 409, "BILL_CLOSED");
+      if (!order.isRecurring && order.status === "delivered") {
+        throw new AppError("This order has already been delivered.", 409, "ORDER_DELIVERED");
+      }
+      if (!order.isRecurring && params.requesterRole !== "admin" && !isOneTimeOpen(order, new Date())) {
+        throw new AppError("This order can no longer be cancelled. Please contact us.", 409, "SLOT_LOCKED");
+      }
       const nowIso = new Date().toISOString();
       const delivered = Number(order.deliveredPrice ?? 0);
       const deliveredTotal = Number.isFinite(delivered) ? Math.round(delivered * 100) / 100 : 0;
       const reduce = order.isRecurring && !order.billingFromDeliveries;
       const paid = order.paymentDetails?.success === true;
-      const closePayment = reduce && !paid && deliveredTotal <= 0;
+      // A cancelled one-time order keeps its total, but nobody owes it any more.
+      const closePayment = (reduce || !order.isRecurring) && !paid && deliveredTotal <= 0;
       const paymentCancelledAt = closePayment
         ? (order.paymentDetails?.cancelledAt ?? nowIso)
         : undefined;
@@ -1458,18 +1507,20 @@ export const orderService = {
                   }
                 : {}),
             }
-          : {}),
+          : closePayment && order.paymentDetails
+            ? { paymentDetails: { ...order.paymentDetails, cancelledAt: paymentCancelledAt } }
+            : {}),
         status: "cancelled",
         cancelledAt: nowIso,
         cancelledBy: params.requesterRole === "admin" ? "admin" : "user",
         updatedAt: nowIso,
       };
 
-      if (reduce && !paid && order.paymentId) {
+      if ((reduce ? !paid : closePayment) && order.paymentId) {
         await orderRepository.saveOrderWithPaymentAmount(
           updatedOrder,
           order.paymentId,
-          deliveredTotal,
+          reduce ? deliveredTotal : (order.paymentDetails?.amount ?? order.totalPrice),
           paymentCancelledAt,
           { previous: order },
         );
@@ -1488,8 +1539,10 @@ export const orderService = {
         .join(", ");
 
       await notificationService.notifyAdmins({
-        title: `${userName} - Subscription Cancelled`,
-        body: `${userName} cancelled ${productNames} subscription.`,
+        title: `${userName} - ${order.isRecurring ? "Subscription" : "Order"} Cancelled`,
+        body: order.isRecurring
+          ? `${userName} cancelled ${productNames} subscription.`
+          : `${userName} cancelled the order of ${productNames}.`,
         type: "order_fully_cancelled",
         orderId: order.id,
       });
@@ -1498,7 +1551,7 @@ export const orderService = {
         userId: order.userId,
         userToken: customer?.notificationToken,
         title: "Order Cancelled ❌",
-        body: `Your order (ID: ${order.id}) has been cancelled. Future deliveries are stopped. We're here if you need anything else.`,
+        body: `Your order (ID: ${order.id}) has been cancelled.${order.isRecurring ? " Future deliveries are stopped." : ""} We're here if you need anything else.`,
         type: "order_cancelled",
         orderId: order.id,
         persistInApp: false,

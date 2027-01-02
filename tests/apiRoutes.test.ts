@@ -8,6 +8,7 @@ import { orderRepository } from "../src/repositories/orderRepository";
 import { userRepository } from "../src/repositories/userRepository";
 import { addressService } from "../src/services/addressService";
 import { deliveryService } from "../src/services/deliveryService";
+import * as oneTimeOrder from "../src/services/oneTimeOrder";
 import { orderService } from "../src/services/orderService";
 import { paymentService } from "../src/services/paymentService";
 import { subscriptionChangeService } from "../src/services/subscriptionChangeService";
@@ -524,6 +525,37 @@ describe("Express API routes", () => {
     expect(payload).not.toHaveProperty("paymentId");
     expect(payload).not.toHaveProperty("paidAt");
     expect(payload.totalPrice).toBe(180);
+  });
+
+  it("the time and the day of a one-time order reach the service; anything else is refused", async () => {
+    signInAs("user");
+    const place = vi.spyOn(orderService, "placeOneTimeOrder").mockResolvedValue({ id: "o-1" } as never);
+    const post = (extra: object) => invokeApp(app, {
+      method: "POST", url: "/api/orders/one-time", headers: authHeader, body: { ...oneTimeBody, ...extra },
+    });
+    expect((await post({ routineType: "evening", deliveryDate: "2026-12-18" })).status).toBe(201);
+    expect(place.mock.calls[0][1]).toMatchObject({ routineType: "evening", deliveryDate: "2026-12-18" });
+    for (const extra of [{ routineType: "both" }, { routineType: "evening", deliveryDate: "tomorrow" }]) {
+      expect((await post(extra)).status).toBe(400);
+    }
+    expect(place).toHaveBeenCalledTimes(1);
+  });
+
+  it("PATCH /api/orders/:id/one-time: needs a login, whole numbers and an unblocked user", async () => {
+    const change = vi.spyOn(oneTimeOrder, "changeOneTimeOrder").mockResolvedValue({ id: "o-1" } as never);
+    const body = { routineType: "morning", revision: 2, items: [{ productId: "p1", quantityKey: "200 g", quantity: 2 }] };
+    const patch = (sent: object, headers: Record<string, string> = authHeader) =>
+      invokeApp(app, { method: "PATCH", url: "/api/orders/o-1/one-time", headers, body: sent });
+    expect((await patch(body, {})).status).toBe(401);
+    signInAs("user", true);
+    expect((await patch(body)).status).toBe(403);
+    signInAs("user");
+    for (const wrong of [{ items: [] }, { routineType: "both" }, { items: [{ ...body.items[0], quantity: 0 }] }, { items: [{ ...body.items[0], quantity: 1.5 }] }]) {
+      expect((await patch({ ...body, ...wrong })).status).toBe(400);
+    }
+    expect(change).not.toHaveBeenCalled();
+    expect((await patch(body)).status).toBe(200);
+    expect(change).toHaveBeenCalledWith({ ...body, orderId: "o-1", requesterUid: "u-1", requesterRole: "user" });
   });
 
   it("app payload contract: the exact subscription body built by checkout.tsx is accepted", async () => {

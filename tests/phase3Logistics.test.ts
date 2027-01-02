@@ -225,9 +225,24 @@ describe("Phase 3 demand forecasting (zero paid AI)", () => {
         address: { id: "addr1", isApproved: "approved", routeId: "r1" },
         orderItems: [{ productId: "pnr", productName: "Fresh Paneer", quantity: "250 g", price: 110, totalPrice: 110 }],
       } as any,
+      ...(["pending", "skipped"] as const).map((status) => ({
+        id: `evening-curd-${status}`,
+        userId: "u1",
+        isRecurring: false,
+        status: "in-progress",
+        routineType: "evening",
+        activationDate: istDayStartMs(tomorrow),
+        address: { id: "addr1", isApproved: "approved", routeId: "r1" },
+        orderItems: [{ productId: "curd", productName: "Curd", quantityKey: "1 kg", quantity: 3, price: 90, totalPrice: 270 }],
+        deliveryStatus: { [tomorrow]: { evening: { status, quantity: 3, deliveredBy: null, deliveredAt: null, note: null } } },
+      }) as any),
     ]);
 
     const fc = await forecastService.getDemandForecast({ days: 7, bufferPct: 10 });
+    // A one-time order with a time of day counts there; a skipped one does not count.
+    const curd = fc.products.find((p) => p.productId === "curd")!;
+    expect(curd.confirmedTotalQty).toBe(3);
+    expect(curd).toMatchObject({ confirmedEveningQty: 3, confirmedMorningQty: 0 });
     // Cow milk: 7 days minus 1 skipped (tomorrow) = 6 days; dayAfter overridden 1500ml => 5*1000 + 1500 = 6500ml
     const cow = fc.products.find((p) => p.productId === "cow")!;
     expect(cow.confirmedTotalQty).toBe(6500);

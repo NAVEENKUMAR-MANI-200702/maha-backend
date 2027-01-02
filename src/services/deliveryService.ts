@@ -25,6 +25,7 @@ import {
   calculateScheduledItemsTotal,
   isDeliveryPlanComplete,
   parseQuantityToMl,
+  pieceCount,
 } from "../utils/pricing";
 import { isBeforeActivation } from "../utils/schedule";
 import { addressForSlot } from "../utils/subscriptionChange";
@@ -103,7 +104,9 @@ async function notifyDeliveryCustomers(params: {
           customerOrders.flatMap((order) => {
             const qty = getScheduledQuantity(order, params.date, params.slot);
             return (order.orderItems ?? []).map((item, idx) =>
-              idx === 0 && qty > 0
+              !order.isRecurring
+                ? `${item.productName ?? "Product"} (${[item.quantityKey, pieceCount(item.quantity)].filter(Boolean).join(" x ")})`
+                : idx === 0 && qty > 0
                 ? `${item.productName ?? "Product"} (${formatDeliveryQuantity(qty, item.quantity)})`
                 : item.productName ?? "Product",
             );
@@ -427,38 +430,44 @@ export const deliveryService = {
       agentAgg.set(agentKey, existingAgent);
 
       if (outcome === "skipped") continue;
-      const item = order.orderItems?.[0];
-      if (!item) continue;
-      const qty = getScheduledQuantity(order, date, slot) ||
-        Number(order.deliveryStatus?.[date]?.[slot]?.quantity ?? 0) ||
-        parseQuantityToMl(item.quantity);
-      const sizeKey =
-        order.deliveryStatus?.[date]?.[slot]?.quantityKey ??
-        String(item.quantityKey ?? item.quantity ?? "default");
-      const unit = detectUnit(item.quantity);
-      const existingProduct = productAgg.get(item.productId) ?? {
-        productId: item.productId,
-        productName: item.productName ?? "Product",
-        unit,
-        totalQuantity: 0,
-        pendingQuantity: 0,
-        deliveredQuantity: 0,
-        packetCount: 0,
-        pendingCount: 0,
-        deliveredCount: 0,
-        sizes: new Map<string, number>(),
-      };
-      existingProduct.totalQuantity += qty;
-      existingProduct.packetCount += 1;
-      if (outcome === "pending") {
-        existingProduct.pendingQuantity += qty;
-        existingProduct.pendingCount += 1;
-      } else if (outcome === "delivered") {
-        existingProduct.deliveredQuantity += qty;
-        existingProduct.deliveredCount += 1;
+      // A subscription is one bottle or pack a delivery; a one-time order has pieces of every item.
+      for (const item of order.isRecurring ? (order.orderItems ?? []).slice(0, 1) : (order.orderItems ?? [])) {
+        const packets = order.isRecurring ? 1 : pieceCount(item.quantity);
+        const qty = order.isRecurring
+          ? getScheduledQuantity(order, date, slot) ||
+            Number(order.deliveryStatus?.[date]?.[slot]?.quantity ?? 0) ||
+            parseQuantityToMl(item.quantity)
+          : packets;
+        const sizeKey =
+          order.deliveryStatus?.[date]?.[slot]?.quantityKey ??
+          String(item.quantityKey ?? item.quantity ?? "default");
+        const unit = order.isRecurring ? detectUnit(item.quantity) : "unit";
+        // Pieces and millilitres of the same product are never added up.
+        const key = `${item.productId}|${unit}`;
+        const existingProduct = productAgg.get(key) ?? {
+          productId: item.productId,
+          productName: item.productName ?? "Product",
+          unit,
+          totalQuantity: 0,
+          pendingQuantity: 0,
+          deliveredQuantity: 0,
+          packetCount: 0,
+          pendingCount: 0,
+          deliveredCount: 0,
+          sizes: new Map<string, number>(),
+        };
+        existingProduct.totalQuantity += qty;
+        existingProduct.packetCount += packets;
+        if (outcome === "pending") {
+          existingProduct.pendingQuantity += qty;
+          existingProduct.pendingCount += packets;
+        } else if (outcome === "delivered") {
+          existingProduct.deliveredQuantity += qty;
+          existingProduct.deliveredCount += packets;
+        }
+        existingProduct.sizes.set(sizeKey, (existingProduct.sizes.get(sizeKey) ?? 0) + packets);
+        productAgg.set(key, existingProduct);
       }
-      existingProduct.sizes.set(sizeKey, (existingProduct.sizes.get(sizeKey) ?? 0) + 1);
-      productAgg.set(item.productId, existingProduct);
     }
 
     return {
@@ -679,7 +688,8 @@ export const deliveryService = {
               },
             }
           : {}),
-        ...(isComplete || !order.isRecurring
+        // A skipped one-time order stays open: an admin restores, delivers or cancels it.
+        ...(isComplete || (!order.isRecurring && params.outcome === "delivered")
           ? { status: "delivered", completedAt: nowIso }
           : {}),
         updatedAt: nowIso,
