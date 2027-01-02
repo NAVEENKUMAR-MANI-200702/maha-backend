@@ -332,13 +332,13 @@ describe("plan change, time slot from a date (D20)", () => {
 
   it("today at 10:00: the closed morning stays, the evening of today is changed", () => {
     const result = plan(build(), { fromDate: date(9), routineType: "evening" });
-    // The morning of the 9th is closed (cut-off 01:00) and stays a delivery.
+    // The morning of the 9th is closed (cut-off 05:00) and stays a delivery.
     expect(result.order.deliveryDates![date(9)].morning).toBe(500);
     expect(result.order.deliveryStatus![date(9)].morning?.status).toBe("pending");
     expect(open(result.order, "evening")).toEqual(range(9, 31));
     expect(open(result.order, "morning")).toEqual([9]);
-    // After 14:00 the evening of the 9th is closed too and is not created.
-    const later = plan(build(), { fromDate: date(9), routineType: "evening" }, new Date("2026-12-09T08:30:00Z"));
+    // From 15:30 the evening of the 9th is closed too and is not created.
+    const later = plan(build(), { fromDate: date(9), routineType: "evening" }, new Date("2026-12-09T10:00:00Z"));
     expect(later.order.deliveryDates![date(9)].evening).toBeUndefined();
     expect(open(later.order, "evening")).toEqual(range(10, 31));
   });
@@ -442,9 +442,9 @@ describe("plan change, refusals", () => {
   });
 
   it("nothing left to deliver after the change is LAST_DELIVERY", () => {
-    // 31 Dec 15:00 IST: both cut-offs of the 31st are over and the 31st was delivered.
+    // 31 Dec 16:00 IST: both cut-offs of the 31st are over and the 31st was delivered.
     const order = build({ delivered: range(1, 31) });
-    const after = new Date("2026-12-31T09:30:00Z");
+    const after = new Date("2026-12-31T10:30:00Z");
     expect(refusal(() => plan(order, { fromDate: date(31), routineType: "evening" }, after))).toMatchObject({ code: "LAST_DELIVERY", statusCode: 400 });
   });
 });

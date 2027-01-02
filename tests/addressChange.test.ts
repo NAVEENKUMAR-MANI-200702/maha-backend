@@ -1200,7 +1200,7 @@ describe("address change on a running subscription", () => {
       expect(addressForSlot(saved, JAN(10), "morning").id).toBe("addr-a");
       expect(addressForSlot(saved, JAN(10), "evening").id).toBe("addr-b");
       // The cut-off second itself counts as closed (cutoff <= replacedAt).
-      const edge = { ...saved, previousAddresses: [{ ...saved.previousAddresses![0], replacedAt: new Date("2027-01-10T08:30:00Z").toISOString() }] };
+      const edge = { ...saved, previousAddresses: [{ ...saved.previousAddresses![0], replacedAt: new Date("2027-01-10T10:00:00Z").toISOString() }] };
       expect(addressForSlot(edge, JAN(10), "evening").id).toBe("addr-a");
     });
 

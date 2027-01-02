@@ -102,19 +102,19 @@ const refused = (run: () => unknown) => {
 const skip = (order: Order, date: string, slots: ("morning" | "evening")[], now = NOW) =>
   applyDayChange(order, { type: "skip", date, slots }, now);
 
-describe("cut-off (R1): morning closes 01:00 IST, evening 14:00 IST, on the delivery day", () => {
+describe("cut-off (R1): morning closes 05:00 IST, evening 15:30 IST, on the delivery day", () => {
   const order = base();
   order.deliveryDates!["2026-12-18"].evening = 500;
   order.deliveryStatus!["2026-12-18"].evening = pendingSlot();
 
-  it("morning: 00:59:59 is open, 01:00:00 is closed", () => {
-    expect(isSlotFixed(order, "2026-12-18", "morning", ist("2026-12-18T00:59:59"))).toBe(false);
-    expect(isSlotFixed(order, "2026-12-18", "morning", ist("2026-12-18T01:00:00"))).toBe(true);
+  it("morning: 04:59:59 is open, 05:00:00 is closed", () => {
+    expect(isSlotFixed(order, "2026-12-18", "morning", ist("2026-12-18T04:59:59"))).toBe(false);
+    expect(isSlotFixed(order, "2026-12-18", "morning", ist("2026-12-18T05:00:00"))).toBe(true);
   });
 
-  it("evening: 13:59:59 is open, 14:00:00 is closed", () => {
-    expect(isSlotFixed(order, "2026-12-18", "evening", ist("2026-12-18T13:59:59"))).toBe(false);
-    expect(isSlotFixed(order, "2026-12-18", "evening", ist("2026-12-18T14:00:00"))).toBe(true);
+  it("evening: 15:29:59 is open, 15:30:00 is closed", () => {
+    expect(isSlotFixed(order, "2026-12-18", "evening", ist("2026-12-18T15:29:59"))).toBe(false);
+    expect(isSlotFixed(order, "2026-12-18", "evening", ist("2026-12-18T15:30:00"))).toBe(true);
   });
 
   it("is checked per slot, not per day: at 10:00 the morning is fixed and the evening is not", () => {
@@ -265,7 +265,7 @@ describe("restore (R8)", () => {
 
   it("after the cut-off a skipped slot cannot be restored", () => {
     const skipped = skip(base(), "2026-12-18", ["morning"]).order;
-    expect(refused(() => applyDayChange(skipped, { type: "restore", date: "2026-12-18", slots: ["morning"] }, ist("2026-12-18T02:00:00")))).toMatchObject({ code: "SLOT_LOCKED" });
+    expect(refused(() => applyDayChange(skipped, { type: "restore", date: "2026-12-18", slots: ["morning"] }, ist("2026-12-18T06:00:00")))).toMatchObject({ code: "SLOT_LOCKED" });
   });
 
   it("clears an old cancelledDates flag of that slot", () => {
@@ -320,10 +320,13 @@ describe("add (R6, R8, D19)", () => {
     expect(summary.added).toEqual([{ date: "2026-12-20", slot: "evening" }]);
   });
 
-  it("today's evening may be added at 13:00 but not at 14:00", () => {
-    const at13 = ist("2026-12-17T13:00:00");
-    expect(applyDayChange(base(), { type: "add", date: "2026-12-17", slots: ["evening"] }, at13).changed).toBe(true);
-    expect(refused(() => applyDayChange(base(), { type: "add", date: "2026-12-17", slots: ["evening"] }, ist("2026-12-17T14:00:00")))).toMatchObject({ code: "SLOT_LOCKED" });
+  it("today's evening may be added until 15:30, also when the morning was delivered", () => {
+    const order = base();
+    order.deliveryDates!["2026-12-17"] = { morning: 500 };
+    order.deliveryStatus!["2026-12-17"] = { morning: { ...pendingSlot(), status: "delivered" } };
+    const add = (at: string) => applyDayChange(order, { type: "add", date: "2026-12-17", slots: ["evening"] }, ist(at));
+    expect(add("2026-12-17T15:29:59").changed).toBe(true);
+    expect(refused(() => add("2026-12-17T15:30:00"))).toMatchObject({ code: "SLOT_LOCKED" });
   });
 
   it("a slot that already has an open delivery is SLOT_TAKEN", () => {

@@ -22,7 +22,6 @@ import { productRepository } from "../repositories/productRepository";
 import { userRepository } from "../repositories/userRepository";
 import {
   buildDefaultSlotStatus,
-  activateApprovedOrder,
   calculateDeliveredMetrics,
   calculateScheduledItemsTotal,
   deliveryFieldsOf,
@@ -50,6 +49,7 @@ import {
   scheduledTotalOf,
   withScheduledTotal,
 } from "../utils/subscriptionChange";
+import { type HeldPricingQuote, priceHeldSubscription, sizesOfOrder } from "./heldSubscription";
 import { notificationService } from "./notificationService";
 import {
   BOTTLE_SIZES_ML,
@@ -75,23 +75,6 @@ import { subscriptionChangeService } from "./subscriptionChangeService";
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 const TOTAL_TOLERANCE = 0.01;
-
-/** Every size an order uses: its own, that of the evening and those of single deliveries. */
-const sizesOfOrder = (order: Order): string[] => {
-  const item = order.orderItems[0];
-  return [...new Set([
-    item.quantityKey ?? String(item.quantity),
-    order.eveningQuantityKey,
-    ...Object.values(order.deliveryStatus ?? {}).flatMap((day) => [day.morning?.quantityKey, day.evening?.quantityKey]),
-  ].filter((size): size is string => Boolean(size)))];
-};
-type HeldPricingQuote = {
-  order: Order;
-  ready: boolean;
-  next?: Order;
-  breakdown?: Record<DeliverySlot, Record<string, { unitPrice: number; deliveries: number }>>;
-  firstDelivery?: { date: string; slot: DeliverySlot };
-};
 
 /** Adds the reason to every subscription on hold. Each address is read once; other orders stay as they are. */
 async function withHolds(orders: Order[], now = Date.now()): Promise<OrderWithHold[]> {
@@ -435,7 +418,8 @@ export const orderService = {
       payload.address.id,
       requestedItem,
       effectiveRoutine === "both" ? payload.eveningAddressId : undefined,
-      payload.approvedPricingAccepted === false,
+      // An address approved while the customer still saw the estimate counts as approved.
+      false,
       normalizedBottlePlan,
       effectiveRoutine === "both" ? payload.eveningQuantityKey : undefined,
     );
@@ -454,8 +438,9 @@ export const orderService = {
         ? morningSummary!
         : eveningSummary!
       : (pricedItem.quantityKey as string);
+    // Who ordered at the estimate gets the approved price; only an approved price shown before must still be right.
     if (
-      approved &&
+      approved && payload.approvedPricingAccepted !== false &&
       (Math.abs(unitPrice - Number(sentItem.price)) > TOTAL_TOLERANCE ||
         ((evening || eveningQuantityKey || (normalizedBottlePlan && effectiveRoutine === "both")) &&
           (payload.eveningUnitPrice === undefined ||
@@ -662,7 +647,10 @@ export const orderService = {
         reason: "EMPTY_SCHEDULE",
       });
     }
-    if (approved && Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE) {
+    if (
+      approved && payload.approvedPricingAccepted !== false &&
+      Math.abs(serverTotal - payload.totalPrice) > TOTAL_TOLERANCE
+    ) {
       throw new AppError(
         "Schedule changed, please review again",
         409,
@@ -830,6 +818,8 @@ export const orderService = {
     };
   },
 
+  // The approval starts a subscription by itself. This and `acceptSubscriptionPricing` are only
+  // for older app versions, which still show a button.
   async quoteHeldSubscription(uid: string, orderId: string, now = new Date()): Promise<HeldPricingQuote> {
     const order = await orderRepository.getById(orderId);
     if (!order || order.userId !== uid) throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
@@ -840,70 +830,7 @@ export const orderService = {
       userRepository.getAddressById(uid, order.address.id),
       order.eveningAddress ? userRepository.getAddressById(uid, order.eveningAddress.id) : null,
     ]);
-    const withAddresses = { ...order, address: address ?? order.address, eveningAddress: evening ?? order.eveningAddress };
-    if (address?.isApproved !== "approved" || (order.eveningAddress && evening?.isApproved !== "approved")) {
-      return { order: withAddresses, ready: false };
-    }
-
-    const item = order.orderItems[0];
-    const product = (await productRepository.getByIds([item.productId]))[0];
-    if (!product || product.isOutOfStock || (product.deletedAt && new Date(product.deletedAt) <= now)) {
-      throw new AppError("This item or size is no longer available.", 409, "PRODUCT_NOT_FOUND");
-    }
-    const snapshotFor = async (saved: Address) => {
-      const { distanceKm, center } = saved.deliveryPricing ?? await getDeliveryDistance(saved);
-      return buildOrderPricingSnapshot(product, distanceKm, center, saved, false, sizesOfOrder(order));
-    };
-    const [pricingSnapshot, eveningPricingSnapshot] = await Promise.all([
-      snapshotFor(address),
-      evening ? snapshotFor(evening) : undefined,
-    ]);
-    const activated = activateApprovedOrder(withAddresses, address, now).order;
-    let remaining = 0;
-    let firstDelivery: HeldPricingQuote["firstDelivery"];
-    const breakdown = { morning: {} as Record<string, { unitPrice: number; deliveries: number }>,
-      evening: {} as Record<string, { unitPrice: number; deliveries: number }> };
-    for (const [date, day] of Object.entries(activated.deliveryStatus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
-      for (const slot of ["morning", "evening"] as const) {
-        const status = day[slot];
-        if (status?.status !== "pending") continue;
-        if (slotCutoffMs(date, slot) <= now.getTime()) {
-          status.status = "not_activated";
-          continue;
-        }
-        const key = status.quantityKey ?? String(item.quantity);
-        const snapshot = slot === "evening" && eveningPricingSnapshot ? eveningPricingSnapshot : pricingSnapshot;
-        const price = status.bottles
-          ? priceSlotBottlePlan(status.bottles, (sizeMl) =>
-              resolveBottlePriceFromMap(snapshot.quantityPrices, sizeMl),
-            )
-          : (snapshot.quantityPrices[key] ?? null);
-        if (price === null || price === undefined) throw new AppError("Delivery is unavailable for this size.", 409, "DELIVERY_UNAVAILABLE");
-        status.unitPrice = price;
-        breakdown[slot][key] ??= { unitPrice: price, deliveries: 0 };
-        breakdown[slot][key].deliveries++;
-        remaining++;
-        firstDelivery ??= { date, slot };
-      }
-    }
-    const totalPrice = calculateScheduledItemsTotal(activated) ?? 0;
-    const morningRef = order.bottlePlan?.morning.totalBottles
-      ? order.bottlePlan.morning
-      : order.bottlePlan?.evening.totalBottles
-        ? order.bottlePlan.evening
-        : null;
-    const unitPrice = morningRef
-      ? priceSlotBottlePlan(morningRef.bottles, (sizeMl) =>
-          resolveBottlePriceFromMap(pricingSnapshot.quantityPrices, sizeMl),
-        )
-      : pricingSnapshot.quantityPrices[item.quantityKey ?? String(item.quantity)];
-    const next = {
-      ...activated, pricingSnapshot, eveningPricingSnapshot, totalPrice,
-      orderItems: [{ ...item, price: unitPrice ?? item.price, totalPrice }],
-      pricingAcceptanceRequired: false,
-      scheduleVersion: (order.scheduleVersion ?? 0) + 1,
-    };
-    return { order: withAddresses, ready: remaining > 0, next, breakdown, firstDelivery };
+    return priceHeldSubscription(order, address, evening, now);
   },
 
   async acceptSubscriptionPricing(uid: string, orderId: string, quote: string) {

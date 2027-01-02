@@ -319,7 +319,7 @@ describe("day changes on a real MongoDB engine", () => {
 
   it("after the cut-off the change is refused and nothing is saved", async () => {
     const { id } = await seedSubscription();
-    vi.setSystemTime(new Date("2026-12-09T19:30:00Z")); // 10 Dec 01:00 IST
+    vi.setSystemTime(new Date("2026-12-09T23:30:00Z")); // 10 Dec 05:00 IST
     await expect(change(id, { type: "skip", date: "2026-12-10", slots: ["morning"] })).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
     expect((await orderRepository.getById(id))!.revision).toBeUndefined();
     expect(await orderRepository.listChanges(id)).toHaveLength(0);

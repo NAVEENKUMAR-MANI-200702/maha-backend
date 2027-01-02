@@ -591,8 +591,8 @@ describe("marking a moved delivery as delivered", () => {
 });
 
 describe("cut-off second, closed order, other user", () => {
-  const MORNING_CUTOFF = "2026-12-18T19:30:00Z"; // 01:00 IST on the 19th
-  const EVENING_CUTOFF = "2026-12-19T08:30:00Z"; // 14:00 IST on the 19th
+  const MORNING_CUTOFF = "2026-12-18T23:30:00Z"; // 05:00 IST on the 19th
+  const EVENING_CUTOFF = "2026-12-19T10:00:00Z"; // 15:30 IST on the 19th
 
   it.each([
     ["morning", MORNING_CUTOFF],

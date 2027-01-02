@@ -121,24 +121,24 @@ describe("India time when the engine's date text cannot be read back", () => {
   });
 });
 
-describe("slotCutoffMs (D9): morning 01:00 IST, evening 14:00 IST on the delivery day", () => {
+describe("slotCutoffMs: morning 05:00 IST, evening 15:30 IST on the delivery day", () => {
   it("returns the instant, independent of the process zone", () => {
-    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-18T01:00:00+05:30"));
-    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T14:00:00+05:30"));
-    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-17T19:30:00Z"));
-    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T08:30:00Z"));
+    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-18T05:00:00+05:30"));
+    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T15:30:00+05:30"));
+    expect(slotCutoffMs("2026-12-18", "morning")).toBe(Date.parse("2026-12-17T23:30:00Z"));
+    expect(slotCutoffMs("2026-12-18", "evening")).toBe(Date.parse("2026-12-18T10:00:00Z"));
   });
 
   it("is the same across a month and a year end", () => {
-    expect(slotCutoffMs("2026-12-31", "evening")).toBe(Date.parse("2026-12-31T08:30:00Z"));
-    expect(slotCutoffMs("2027-01-01", "morning")).toBe(Date.parse("2026-12-31T19:30:00Z"));
-    expect(slotCutoffMs("2028-02-29", "morning")).toBe(Date.parse("2028-02-28T19:30:00Z"));
+    expect(slotCutoffMs("2026-12-31", "evening")).toBe(Date.parse("2026-12-31T10:00:00Z"));
+    expect(slotCutoffMs("2027-01-01", "morning")).toBe(Date.parse("2026-12-31T23:30:00Z"));
+    expect(slotCutoffMs("2028-02-29", "morning")).toBe(Date.parse("2028-02-28T23:30:00Z"));
   });
 
   it("open means now < cut-off: the last second is open, the cut-off second is not", () => {
     const cutoff = slotCutoffMs("2026-12-18", "morning");
-    expect(cutoff).toBe(Date.parse("2026-12-17T19:30:00Z"));
-    // 01:00 IST on the 18th: the business day is the 18th just before and at the cut-off.
+    expect(cutoff).toBe(Date.parse("2026-12-17T23:30:00Z"));
+    // 05:00 IST on the 18th: the business day is the 18th just before and at the cut-off.
     expect(businessToday(new Date(cutoff - 1000))).toBe("2026-12-18");
     expect(businessToday(new Date(cutoff))).toBe("2026-12-18");
   });

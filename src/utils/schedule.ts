@@ -158,16 +158,16 @@ export function istDayEndMs(date: string): number {
   return ist(date).endOf("day").valueOf() - IST_OFFSET_MS;
 }
 
-// Changes to a delivery close at a fixed time of the delivery day (decision D9). The only
-// place these hours are written.
-const CUTOFF_HOUR_IST: Record<DeliverySlot, number> = { morning: 1, evening: 14 };
-const HOUR_MS = 60 * 60 * 1000;
+// Changes to a delivery close at a fixed time of the delivery day. The only place these
+// times are written: minutes after IST midnight.
+const CUTOFF_MINUTE_IST: Record<DeliverySlot, number> = { morning: 5 * 60, evening: 15 * 60 + 30 };
+const MINUTE_MS = 60 * 1000;
 
 /**
- * The instant at which a delivery slot can no longer be changed: 01:00 IST on the day for
- * the morning, 14:00 IST for the evening. A slot is open while `now < slotCutoffMs(...)`.
- * IST has no daylight saving, so adding hours to IST midnight is exact.
+ * The instant at which a delivery slot can no longer be changed: 05:00 IST on the day for
+ * the morning, 15:30 IST for the evening. A slot is open while `now < slotCutoffMs(...)`.
+ * IST has no daylight saving, so adding minutes to IST midnight is exact.
  */
 export function slotCutoffMs(date: string, slot: DeliverySlot): number {
-  return istDayStartMs(date) + CUTOFF_HOUR_IST[slot] * HOUR_MS;
+  return istDayStartMs(date) + CUTOFF_MINUTE_IST[slot] * MINUTE_MS;
 }

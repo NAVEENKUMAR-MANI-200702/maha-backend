@@ -345,7 +345,7 @@ describe("cut-off, order state and history (plan v6, S2)", () => {
 
   it("after the cut-off of the slot the change is refused (409 SLOT_LOCKED), nothing saved", async () => {
     load(makeOrder());
-    vi.setSystemTime(new Date("2026-12-19T19:30:00Z")); // 20 Dec 01:00 IST: the morning is closed
+    vi.setSystemTime(new Date("2026-12-19T23:30:00Z")); // 20 Dec 05:00 IST: the morning is closed
     await expect(change("500 ml")).rejects.toMatchObject({ statusCode: 409, code: "SLOT_LOCKED" });
     expect(saveWithAmount).not.toHaveBeenCalled();
     expect(saveOrder).not.toHaveBeenCalled();
@@ -353,7 +353,7 @@ describe("cut-off, order state and history (plan v6, S2)", () => {
 
   it("one second before the cut-off it still works", async () => {
     load(makeOrder({ pricingSnapshot: { ...litreSnapshot(), quantityPrices: { "1 litre": 62, "500 ml": 31 } } }));
-    vi.setSystemTime(new Date("2026-12-19T19:29:59Z")); // 20 Dec 00:59:59 IST
+    vi.setSystemTime(new Date("2026-12-19T23:29:59Z")); // 20 Dec 04:59:59 IST
     const updated = await change("500 ml");
     expect(updated.deliveryStatus?.[DAY]?.morning).toMatchObject({ quantityKey: "500 ml", unitPrice: 31 });
   });

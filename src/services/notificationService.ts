@@ -20,7 +20,8 @@ const retryable = (status: number) => status === 429 || status >= 500;
  */
 export async function sendExpoNotification(
   expoPushToken: string | undefined | null,
-  data: { title?: string; body?: string },
+  /** `data` goes to the app with the push, so that it can load what changed. */
+  data: { title?: string; body?: string; data?: Record<string, unknown> },
   options: { retry?: boolean } = {},
 ): Promise<boolean> {
   if (!expoPushToken) return false;
@@ -32,7 +33,7 @@ export async function sendExpoNotification(
     channelId: "default",
     title: data.title ?? "From Mahaas",
     body: data.body ?? "Checkout the new deals!",
-    data: { customData: "optional" },
+    data: data.data ?? { customData: "optional" },
   };
 
   const tries = options.retry ? 1 + pushRuntime.retryDelaysMs.length : 1;
@@ -112,7 +113,16 @@ export const notificationService = {
 
     const pushSent = await sendExpoNotification(
       params.userToken,
-      { title: params.title, body: params.body },
+      {
+        title: params.title,
+        body: params.body,
+        data: {
+          type: params.type,
+          ...(params.orderId ? { orderId: params.orderId } : {}),
+          ...(params.addressId ? { addressId: params.addressId } : {}),
+          ...(params.orderIds ? { orderIds: params.orderIds } : {}),
+        },
+      },
       { retry: params.retry },
     );
 

@@ -60,18 +60,18 @@ describe("why a subscription is on hold", () => {
   });
 
   it("ended when every cut-off has passed, one minute before it is still open", async () => {
-    vi.setSystemTime(new Date("2026-12-29T00:59:00+05:30"));
+    vi.setSystemTime(new Date("2026-12-29T04:59:00+05:30"));
     expect(await holdOf(held())).toEqual({ state: "accept" });
-    vi.setSystemTime(new Date("2026-12-29T01:00:00+05:30"));
+    vi.setSystemTime(new Date("2026-12-29T05:00:00+05:30"));
     expect(await holdOf(held())).toEqual({ state: "ended" });
   });
 
-  it("evening: open until 14:00; skipped days alone do not keep it open", async () => {
+  it("evening: open until 15:30; skipped days alone do not keep it open", async () => {
     const evening = held({ deliveryStatus: { "2026-12-28": { morning: { ...slot(), status: "skipped" }, evening: slot() },
       "2026-12-29": { morning: { ...slot(), status: "skipped" } } } });
-    vi.setSystemTime(new Date("2026-12-28T13:59:00+05:30"));
+    vi.setSystemTime(new Date("2026-12-28T15:29:00+05:30"));
     expect(await holdOf(evening)).toEqual({ state: "accept" });
-    vi.setSystemTime(new Date("2026-12-28T14:00:00+05:30"));
+    vi.setSystemTime(new Date("2026-12-28T15:30:00+05:30"));
     expect(await holdOf(evening)).toEqual({ state: "ended" });
   });
 
@@ -95,7 +95,7 @@ describe("why a subscription is on hold", () => {
 });
 
 it("the price answer names the first delivery that can still come; accepting stores no reason", async () => {
-  vi.setSystemTime(new Date("2026-12-28T02:00:00+05:30")); // the 28th is closed
+  vi.setSystemTime(new Date("2026-12-28T06:00:00+05:30")); // the morning of the 28th is closed
   vi.spyOn(orderRepository, "getById").mockResolvedValue(held());
   vi.spyOn(productRepository, "getByIds").mockResolvedValue([{ id: "milk", name: "Milk", quantities: {
     "500 ml": { maxDistanceKm: 20, distancePricing: [{ minKm: 0, maxKm: 20, price: 30 }] },

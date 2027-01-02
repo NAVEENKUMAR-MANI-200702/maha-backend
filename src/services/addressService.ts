@@ -36,6 +36,7 @@ import {
 } from "../utils/subscriptionChange";
 import { businessToday } from "../utils/schedule";
 import { configService } from "./configService";
+import { type HeldStart, isHeldSubscription, startHeldSubscription } from "./heldSubscription";
 import { notificationService } from "./notificationService";
 import {
   AppliedChange,
@@ -161,14 +162,13 @@ async function notifyAddressDecision(
   decision: AddressApprovalStatus,
   processedOrderIds: string[],
   requestResults: SettledRequest[],
-  activationDates: number[],
+  approvedText: string,
   adminName?: string,
   declineReasonCode?: DeclineReasonCode | null,
   declineNote?: string | null,
 ) {
   const isApproved = decision === "approved";
   const isDeclined = decision === "declined";
-  const firstActivationDate = activationDates.length ? Math.min(...activationDates) : null;
   const cancelled = isDeclined && processedOrderIds.length > 0;
   const declinedMessage = formatDeclineMessage(declineReasonCode, declineNote);
 
@@ -185,9 +185,7 @@ async function notifyAddressDecision(
           ? "Address not approved"
           : "Address approval updated";
     const body = isApproved
-      ? firstActivationDate
-        ? `Your address is approved. Your orders will start from ${dayjs(businessToday(new Date(firstActivationDate))).format("DD MMM YYYY")}.`
-        : "Your address has been approved. Open any subscription on hold to review and accept its pricing."
+      ? approvedText
       : isDeclined
         ? declinedMessage
         : "Your address is waiting for approval.";
@@ -204,6 +202,7 @@ async function notifyAddressDecision(
             type: isDeclined ? "address_declined" : "address_approval",
             addressId: address.id,
             orderIds: processedOrderIds,
+            retry: isApproved,
           });
         } catch (error) {
           console.warn("Address approval notification failed:", error);
@@ -222,6 +221,47 @@ async function notifyAddressDecision(
     );
   }
   await Promise.allSettled(sends);
+}
+
+const ADDRESS_APPROVED_TEXT = "Your address has been approved.";
+
+/** What the customer reads after an approval: the first delivery day, or why nothing starts. */
+function approvedMessage(held: HeldStart[], activationDates: number[]): string {
+  const firstDates = held.flatMap((entry) => (entry.state === "started" ? [entry.firstDate] : []));
+  const otherDates = activationDates.map((value) => businessToday(new Date(value)));
+  const [first] = [...firstDates, ...otherDates].sort();
+  if (first) {
+    const day = dayjs(first).format("DD MMM YYYY");
+    return otherDates.length > 0 || firstDates.length > 1
+      ? `Your address is approved. Your orders will start from ${day}.`
+      : `Your address is approved. Your subscription starts on ${day}.`;
+  }
+  if (held.some(({ state }) => state === "waiting")) {
+    return "Your address is approved. Your subscription starts when your other delivery address is approved too.";
+  }
+  if (held.some(({ state }) => state === "declined")) {
+    return "Your address is approved, but we cannot deliver to the other address of your subscription. Please change it.";
+  }
+  const blocked = held.find((entry) => entry.state === "blocked");
+  return blocked
+    ? `Your address is approved, but your subscription could not start. ${blocked.reason} Open it to see what you can do.`
+    : ADDRESS_APPROVED_TEXT;
+}
+
+/** The approval itself succeeded, so without this message no admin would know that an order did not start. */
+async function notifyAdminsNotStarted(blocked: { orderId: string; reason: string }[]): Promise<void> {
+  for (const { orderId, reason } of blocked) {
+    try {
+      await notificationService.notifyAdmins({
+        title: "Subscription could not start",
+        body: `The address is approved, but the subscription could not start. ${reason} Order ID: ${orderId}`,
+        type: "subscription_not_started",
+        orderId,
+      });
+    } catch (error) {
+      console.warn("Admin notification about a subscription that did not start failed:", error);
+    }
+  }
 }
 
 const addressInUse = () =>
@@ -741,7 +781,7 @@ export const addressService = {
           params.reviewedBy,
         );
         if (finished.length > 0) {
-          await notifyAddressDecision(userId, address, isApproved, [], results, [], params.reviewedBy?.name);
+          await notifyAddressDecision(userId, address, isApproved, [], results, ADDRESS_APPROVED_TEXT, params.reviewedBy?.name);
           return { address, processedOrderIds: [], activationDates: [], addressChangeOrderIds: finished };
         }
       }
@@ -759,6 +799,10 @@ export const addressService = {
         order.address?.id === addressId &&
         (order.address?.isApproved ?? "pending") === "pending" &&
         order.status === "pending",
+    );
+    const heldOrders = fetchedOrders.filter((order) =>
+      order.userId === userId && isHeldSubscription(order) &&
+      (order.address?.id === addressId || order.eveningAddress?.id === addressId),
     );
 
     const activationDates: number[] = [];
@@ -870,6 +914,34 @@ export const addressService = {
       updatedAt: reviewedAt,
     };
 
+    // Subscriptions on hold start now if their other address, when they have one, is approved too.
+    const otherAddresses = new Map<string, Address>();
+    const heldStarts: HeldStart[] = [];
+    const notStarted: { orderId: string; reason: string }[] = [];
+    if (isAddressApproved) {
+      const now = new Date(reviewedAt);
+      const currentAddress = async (id: string): Promise<Address | null> => {
+        if (id === addressId) return updatedAddress;
+        const known = otherAddresses.get(id);
+        if (known) return known;
+        const other = await userRepository.getAddressById(userId, id);
+        if (other) otherAddresses.set(id, other);
+        return other;
+      };
+      for (const order of heldOrders) {
+        const start = await startHeldSubscription(
+          order,
+          await currentAddress(order.address.id),
+          order.eveningAddress ? await currentAddress(order.eveningAddress.id) : null,
+          now,
+        );
+        heldStarts.push(start);
+        if (start.state === "blocked") notStarted.push({ orderId: order.id, reason: start.reason });
+        if (start.state !== "started") continue;
+        processedOrderIds.push(order.id);
+        updatedOrders.push(start.order);
+      }
+    }
 
     for (const order of eligibleOrders) {
       processedOrderIds.push(order.id);
@@ -906,7 +978,7 @@ export const addressService = {
 
     // Address, orders and their agent-list rows are saved together. An order that changed
     // or stopped being pending refuses the whole approval (409).
-    await reviewAddressTransaction(userId, updatedAddress, updatedOrders, address);
+    await reviewAddressTransaction(userId, updatedAddress, updatedOrders, address, [...otherAddresses.values()]);
 
     // Record authoritative effective-dated route assignment when assigned at approval.
     if (assignedRoute) {
@@ -942,13 +1014,14 @@ export const addressService = {
       params.reviewedBy,
     );
 
+    await notifyAdminsNotStarted(notStarted);
     await notifyAddressDecision(
       userId,
       updatedAddress,
       isApproved,
       processedOrderIds,
       requestResults,
-      activationDates,
+      approvedMessage(heldStarts, activationDates),
       params.reviewedBy?.name,
       declineReasonCode,
       declineNote,
